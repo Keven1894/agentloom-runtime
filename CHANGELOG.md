@@ -17,8 +17,10 @@
 
   When the service is unreachable, commands warn and continue, and `checkpoint`
   spools locally (`agentloom-session spool flush`). A refused token stops the
-  command. Archive reads over the service stay admin-only until the archive is
-  scoped per agent. With `AGENTLOOM_SESSION_URL` unset, nothing changes. See
+  command. Archive reads (list, load, search, record) are filtered to the token's
+  agent. Query embedding happens on the service, so clients need no embedding
+  key. The transcript redactor knows the token format. With
+  `AGENTLOOM_SESSION_URL` unset, nothing changes. See
   `docs/memory/session-service.md`.
 
 - **Lanes** — two machines can work in one repository at the same time. Session

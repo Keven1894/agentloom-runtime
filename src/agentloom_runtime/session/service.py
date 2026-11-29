@@ -50,7 +50,8 @@ MAX_BODY_BYTES = 32 * 1024 * 1024  # a redacted transcript can be large
 #: session   - argument ``session_id`` must name one of the agent's sessions
 #: workspace - read-only workspace lookups; results filtered to the agent
 #: upload    - write a transcript as the token's agent, into its own session
-#: deferred  - admin only until per-agent archive scoping exists (plan C-4)
+#: archive   - read the archive filtered to the token's agent
+#: archive_record - one transcript record; must belong to the token's agent
 #: admin     - maintenance; admin only
 POLICY: dict[str, str] = {
     "open_session": "identity",
@@ -70,11 +71,11 @@ POLICY: dict[str, str] = {
     "list_workspace_aliases": "workspace",
     "get_workspace_session_tree": "workspace",
     "store_transcript": "upload",
-    "count_transcripts": "deferred",
-    "list_transcripts": "deferred",
-    "get_transcript_record": "deferred",
-    "load_transcript": "deferred",
-    "search_archive": "deferred",
+    "count_transcripts": "archive",
+    "list_transcripts": "archive",
+    "get_transcript_record": "archive_record",
+    "load_transcript": "archive",
+    "search_archive": "archive",
     "add_workspace_alias": "admin",
     "index_workspace": "admin",
     "compact_embeddings": "admin",
@@ -94,7 +95,13 @@ class Denied(Exception):
 class SessionService:
     """Authentication, authorization, execution and audit, independent of HTTP."""
 
-    def __init__(self, tokens: TokenStore, audit: AuditSink, store: Optional[ModuleType] = None):
+    def __init__(
+        self,
+        tokens: TokenStore,
+        audit: AuditSink,
+        store: Optional[ModuleType] = None,
+        embed_query: Optional[Callable[..., Optional[list[float]]]] = None,
+    ):
         if store is None:
             from agentloom_runtime.session import store as default_store
 
@@ -102,6 +109,22 @@ class SessionService:
         self.tokens = tokens
         self.audit = audit
         self.store = store
+        self._embed_query = embed_query
+
+    def embed(self, query: str, model: Optional[str]) -> Optional[list[float]]:
+        """Query embedding on the service, so clients need no embedding key.
+
+        Advisory: any failure returns None and the search runs lexically.
+        """
+        try:
+            if self._embed_query is None:
+                from agentloom_runtime.memory.embedding_provider import embed_query
+
+                self._embed_query = embed_query
+            return self._embed_query(query, model=model)
+        except Exception as exc:  # noqa: BLE001
+            print(f"warning: service-side query embedding failed: {exc}", file=sys.stderr)
+            return None
 
     # -- entry point -------------------------------------------------------
 
@@ -166,6 +189,10 @@ class SessionService:
 
     def _authorize(self, principal: Principal, op: str, args: dict[str, Any]) -> Callable[..., Any]:
         fn = getattr(self.store, op)
+        if op == "search_archive":
+            # Transport-only flag: the client skipped local embedding.
+            if args.pop("server_embed", False) and not args.get("query_vec"):
+                args["query_vec"] = self.embed(str(args.get("query") or ""), args.get("model"))
         if principal.is_admin:
             return fn
         kind = POLICY[op]
@@ -185,12 +212,14 @@ class SessionService:
             if args.get("session_id"):
                 self._require_own_session(principal, args["session_id"])
             return fn
-        if kind == "deferred":
-            raise Denied(
-                HTTPStatus.FORBIDDEN,
-                "not_available_remotely",
-                f"{op} is not yet available to agent tokens over the service",
-            )
+        if kind == "archive":
+            args["agent_id"] = principal.agent_id
+            return fn
+        if kind == "archive_record":
+            record = self.store.get_transcript_record(args.get("transcript_id"))
+            if record is None or record.agent_id != principal.agent_id:
+                raise Denied(HTTPStatus.FORBIDDEN, "not_your_transcript")
+            return fn
         raise Denied(HTTPStatus.FORBIDDEN, "admin_only", op)
 
     def _filter(self, principal: Principal, op: str, value: Any) -> Any:

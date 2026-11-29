@@ -224,16 +224,26 @@ def tool_session_search(arguments: dict[str, Any]) -> str:
     from agentloom_runtime.memory.embedding_provider import embed_query, get_embedding_model
 
     model = get_embedding_model()
-    query_vec = None if lexical_only else embed_query(query, model=model)
-
-    hits = store.search_archive(
-        query,
-        workspace_key=workspace_key,
-        since=since,
-        limit=limit,
-        query_vec=query_vec,
-        model=model,
-    )
+    if store.mode == "remote":
+        # The session service embeds the query; no embedding key needed here.
+        hits = store.search_archive(
+            query,
+            workspace_key=workspace_key,
+            since=since,
+            limit=limit,
+            model=model,
+            server_embed=not lexical_only,
+        )
+    else:
+        query_vec = None if lexical_only else embed_query(query, model=model)
+        hits = store.search_archive(
+            query,
+            workspace_key=workspace_key,
+            since=since,
+            limit=limit,
+            query_vec=query_vec,
+            model=model,
+        )
     if not hits:
         return f"No matching archived conversation snippets found for query: '{query}'"
 

@@ -117,7 +117,26 @@ class FakeStore:
         return "t-1", True
 
     def search_archive(self, query, **kw):
+        self._log("search_archive", query=query, **kw)
         return []
+
+    def list_transcripts(self, **kw):
+        self._log("list_transcripts", **kw)
+        return []
+
+    def count_transcripts(self, **kw):
+        self._log("count_transcripts", **kw)
+        return 0
+
+    def load_transcript(self, **kw):
+        self._log("load_transcript", **kw)
+        return None
+
+    def get_transcript_record(self, transcript_id):
+        owners = {"t-alice": "alice", "t-bob": "bob"}
+        if transcript_id not in owners:
+            return None
+        return SimpleNamespace(transcript_id=transcript_id, agent_id=owners[transcript_id], to_dict=lambda: {})
 
     def index_workspace(self, workspace_key, **kw):
         return {"chunks": 0}
@@ -222,10 +241,41 @@ def test_forking_from_another_agents_session_is_refused(world):
     assert status == 403 and body["error"]["code"] == "not_your_session"
 
 
-def test_archive_reads_wait_for_per_agent_scoping(world):
-    status, body = world.service.handle(world.alice, "search_archive", {"query": "anything"})
-    assert status == 403 and body["error"]["code"] == "not_available_remotely"
-    assert world.service.handle(world.admin, "search_archive", {"query": "anything"})[0] == 200
+def test_archive_reads_are_scoped_to_the_token_agent(world):
+    for op, args in (
+        ("search_archive", {"query": "q", "agent_id": "bob"}),
+        ("list_transcripts", {"workspace_key": "w", "agent_id": "bob"}),
+        ("count_transcripts", {"workspace_key": "w"}),
+        ("load_transcript", {"source_ref": "r", "agent_id": "bob"}),
+    ):
+        status, _ = world.service.handle(world.alice, op, args)
+        assert status == 200, op
+        assert world.store.calls[-1][0] == op and world.store.calls[-1][1]["agent_id"] == "alice", op
+
+
+def test_another_agents_transcript_record_is_refused(world):
+    status, body = world.service.handle(world.alice, "get_transcript_record", {"transcript_id": "t-bob"})
+    assert status == 403 and body["error"]["code"] == "not_your_transcript"
+    assert world.service.handle(world.alice, "get_transcript_record", {"transcript_id": "t-nope"})[0] == 403
+    assert world.service.handle(world.admin, "get_transcript_record", {"transcript_id": "t-bob"})[0] == 200
+
+
+def test_the_service_embeds_the_query_when_asked(world):
+    seen = []
+    world.service._embed_query = lambda q, model=None: seen.append((q, model)) or [0.1, 0.2]
+    world.service.handle(world.alice, "search_archive", {"query": "rain", "model": "m", "server_embed": True})
+    assert seen == [("rain", "m")] and world.store.calls[-1][1]["query_vec"] == [0.1, 0.2]
+    world.service.handle(world.alice, "search_archive", {"query": "rain", "model": "m"})
+    assert "query_vec" not in world.store.calls[-1][1]
+
+
+def test_a_failed_service_embedding_falls_back_to_lexical(world):
+    def broken(q, model=None):
+        raise RuntimeError("no key")
+
+    world.service._embed_query = broken
+    status, _ = world.service.handle(world.alice, "search_archive", {"query": "rain", "model": "m", "server_embed": True})
+    assert status == 200 and world.store.calls[-1][1]["query_vec"] is None
 
 
 def test_maintenance_is_admin_only(world):
@@ -400,3 +450,49 @@ def test_cli_stops_on_a_refused_token(live, monkeypatch, tmp_path, capsys):
     monkeypatch.setenv("AGENTLOOM_SESSION_TOKEN", "als_000000000000_" + "0" * 64)
     code = cli.main(["resume", "--agent", "alice", "--workspace", "w", "--path", str(tmp_path)])
     assert code == 1 and "refused" in capsys.readouterr().err
+
+
+# --------------------------------------------------------------------------
+# store-level archive scoping and token redaction
+# --------------------------------------------------------------------------
+
+
+def test_a_scoped_archive_search_filters_by_transcript_owner_and_skips_channels(monkeypatch):
+    from agentloom_runtime.session import store
+
+    captured = {}
+
+    def fake_rows(clauses, params, vector_columns, query, workspace_key):
+        captured["clauses"], captured["params"] = list(clauses), list(params)
+        return []
+
+    monkeypatch.setattr(store, "_search_mode", lambda: "channels")
+    monkeypatch.setattr(store, "_search_channels", lambda *a, **k: pytest.fail("channels bypass the agent filter"))
+    monkeypatch.setattr(store, "_load_search_rows", fake_rows)
+    store.search_archive("rain", workspace_key="w", agent_id="alice")
+    assert any("SELECT transcript_id FROM session_transcripts WHERE agent_id = ?" in c for c in captured["clauses"])
+    assert captured["params"][-1] == "alice"
+
+
+def test_session_tokens_are_redacted_from_transcripts():
+    from agentloom_runtime.session.transcript import redact
+
+    fake = "_".join(["als", "0123456789ab", "f" * 64])  # shape only, never a real token
+    for text in (f"my token is {fake}", f"AGENTLOOM_SESSION_TOKEN={fake}"):
+        cleaned, hits = redact(text)
+        assert fake not in cleaned and hits >= 1
+
+
+def test_remote_positional_calls_match_the_local_store_signatures():
+    import inspect
+
+    from agentloom_runtime.session import store
+    from agentloom_runtime.session.remote import positional_names
+
+    for op in codec.OPERATIONS:
+        expected = tuple(
+            p.name for p in inspect.signature(getattr(store, op)).parameters.values()
+            if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)
+        )
+        assert positional_names(op) == expected, op
+    assert positional_names("store_transcript")[:2] == ("doc", "workspace_key")

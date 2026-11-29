@@ -61,11 +61,25 @@ Session memory is advisory to the agent's work; authorization is not.
 | session | `checkpoint`, `list_checkpoints`, `list_decisions`, `park_session`, `close_session`, `set_session_title`, `get_session_lineage`, `hours_since_last_checkpoint`, `live_hosts`, `get_session` | The session must belong to the token's agent. An unknown id and someone else's id get the same 403, so existence is not confirmed. |
 | workspace | `resolve_workspace_key`, `list_workspace_aliases`, `get_workspace_session_tree` | Read-only; the tree is pruned to the agent's own sessions. |
 | upload | `store_transcript` | Written as the token's agent, into its own session. Transcripts are redacted on the client before upload. |
-| deferred | `list_transcripts`, `count_transcripts`, `get_transcript_record`, `load_transcript`, `search_archive` | Admin only until the archive is scoped per agent. |
+| archive | `list_transcripts`, `count_transcripts`, `load_transcript`, `search_archive` | Filtered to the token's agent. Archive chunks carry no agent column, so search scopes through the owning transcript, and a scoped search always uses the scan rather than the channel search. |
+| archive record | `get_transcript_record` | The transcript must belong to the token's agent. |
 | admin | `add_workspace_alias`, `index_workspace`, `compact_embeddings`, `backfill_content_cjk` | Admin only. |
 
 An `admin` token may act on every session. Give it to the deployment operator,
 not to agents.
+
+## Archive search without an embedding key
+
+In remote mode `agentloom-session search` and the MCP `session_search` tool do
+not embed the query locally. They send `server_embed`, and the service embeds the
+query with its own provider configuration. If that fails, the search runs
+lexically. Clients need no embedding API key.
+
+## Tokens never reach the archive
+
+Transcripts are redacted on the client before upload, and the redactor knows this
+service's token format (`als_<token_id>_<secret>`). A token pasted into a
+conversation is stored as `[redacted:session-token]`.
 
 ## Running the service
 

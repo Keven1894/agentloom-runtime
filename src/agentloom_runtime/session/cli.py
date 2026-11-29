@@ -519,15 +519,26 @@ def cmd_search(args: argparse.Namespace) -> int:
     from agentloom_runtime.memory.embedding_provider import embed_query, get_embedding_model
 
     model = get_embedding_model()
-    query_vec = None if args.lexical else embed_query(args.query, model=model)
-    hits = store.search_archive(
-        args.query,
-        workspace_key=workspace_key,
-        since=args.since,
-        limit=args.limit,
-        query_vec=query_vec,
-        model=model,
-    )
+    if store.mode == "remote":
+        # The service embeds the query, so this machine needs no embedding key.
+        hits = store.search_archive(
+            args.query,
+            workspace_key=workspace_key,
+            since=args.since,
+            limit=args.limit,
+            model=model,
+            server_embed=not args.lexical,
+        )
+    else:
+        query_vec = None if args.lexical else embed_query(args.query, model=model)
+        hits = store.search_archive(
+            args.query,
+            workspace_key=workspace_key,
+            since=args.since,
+            limit=args.limit,
+            query_vec=query_vec,
+            model=model,
+        )
     lines = []
     for hit in hits:
         lines.append(

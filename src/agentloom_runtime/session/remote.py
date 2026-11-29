@@ -102,38 +102,29 @@ class RemoteStore:
         raise AttributeError(name)
 
     def _positional(self, op: str, args: tuple, kwargs: dict[str, Any]) -> Any:
-        """Accept the positional calls the CLI makes (e.g. ``resume(a, o, w)``)."""
+        """Accept positional calls exactly as the local store does."""
         if args:
-            names = _POSITIONAL.get(op)
-            if names is None or len(args) > len(names):
-                raise TypeError(f"{op} does not accept {len(args)} positional arguments remotely")
+            names = positional_names(op)
+            if len(args) > len(names):
+                raise TypeError(f"{op} takes at most {len(names)} positional arguments")
             kwargs = {**dict(zip(names, args)), **kwargs}
         return self.call(op, **kwargs)
 
 
-#: Positional parameter names, in store order, for operations the CLI or MCP
-#: call positionally. Keyword calls need no entry.
-_POSITIONAL: dict[str, tuple[str, ...]] = {
-    "open_session": ("agent_id", "operator_id", "workspace_key", "title", "host"),
-    "resume": ("agent_id", "operator_id", "workspace_key"),
-    "checkpoint": ("session_id",),
-    "list_checkpoints": ("session_id", "limit"),
-    "hours_since_last_checkpoint": ("session_id",),
-    "list_decisions": ("session_id", "limit", "include_lineage"),
-    "set_session_title": ("session_id", "title"),
-    "park_session": ("session_id",),
-    "close_session": ("session_id",),
-    "get_session_lineage": ("session_id",),
-    "get_session": ("session_id",),
-    "live_hosts": ("session_id", "exclude_host", "within_minutes"),
-    "resolve_workspace_key": ("workspace_key",),
-    "get_workspace_session_tree": ("workspace_key",),
-    "add_workspace_alias": ("alias_key", "canonical_key", "note", "migrate_existing"),
-    "store_transcript": ("doc",),
-    "get_transcript_record": ("transcript_id",),
-    "search_archive": ("query",),
-    "index_workspace": ("workspace_key",),
-}
+def positional_names(op: str) -> tuple[str, ...]:
+    """Positional parameter names of the local store function, in order.
+
+    Read from the real signature rather than kept in a table, so the remote
+    client cannot drift from the store it stands in for.
+    """
+    import inspect
+
+    from agentloom_runtime.session import store as local
+
+    params = inspect.signature(getattr(local, op)).parameters.values()
+    return tuple(
+        p.name for p in params if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)
+    )
 
 
 # --------------------------------------------------------------------------
