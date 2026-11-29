@@ -496,3 +496,66 @@ def test_remote_positional_calls_match_the_local_store_signatures():
         )
         assert positional_names(op) == expected, op
     assert positional_names("store_transcript")[:2] == ("doc", "workspace_key")
+
+
+# --------------------------------------------------------------------------
+# one clock: the database's (regression for the 2026-11-29 time-zone skew)
+# --------------------------------------------------------------------------
+
+
+class _FakeConn:
+    """Captures SQL; answers SELECTs with one preset row."""
+
+    def __init__(self, log, row=None):
+        self.log, self.row = log, row
+
+    def execute(self, sql, params=None):
+        self.log.append((" ".join(sql.split()), list(params or [])))
+        return self
+
+    def fetchone(self):
+        return self.row
+
+    def fetchall(self):
+        return [self.row] if self.row else []
+
+    def commit(self):
+        pass
+
+    def close(self):
+        pass
+
+
+def test_db_token_store_and_audit_write_times_with_the_database_clock(monkeypatch):
+    from agentloom_runtime.session import tokens as tk
+
+    log = []
+    row = {"token_id": "abc", "agent_id": "alice", "secret_sha256": "x" * 64, "scopes": "agent",
+           "created_at": None, "expires_at": None, "revoked_at": None, "last_used_at": None,
+           "note": None, "db_clock": datetime(2026, 1, 1, 12, 0)}
+    monkeypatch.setattr(tk, "connect", lambda: _FakeConn(log, row))
+    store = tk.DbTokenStore()
+    store.issue("alice", expires_days=14)
+    store.revoke("abc")
+    store.touch("abc")
+    tk.DbAuditSink().record({"token_id": "abc", "agent_id": "alice", "op": "resume", "status": 200})
+    writes = [(sql, params) for sql, params in log if not sql.startswith("SELECT")]
+    assert len(writes) == 4
+    for sql, params in writes:
+        assert "CURRENT_TIMESTAMP" in sql, sql
+        assert not any(isinstance(p, datetime) for p in params), (sql, params)
+    assert "DATE_ADD(CURRENT_TIMESTAMP, INTERVAL ? DAY)" in writes[0][0] and 14 in writes[0][1]
+    assert any("CURRENT_TIMESTAMP AS db_clock" in sql for sql, _ in log if sql.startswith("SELECT"))
+
+
+def test_expiry_is_judged_by_the_store_clock_not_the_process_clock():
+    """The service container ran on UTC, five hours ahead of the database."""
+    store = MemoryTokenStore()
+    token, row = store.issue("alice")
+    process_now = datetime.now()
+    # Process clock says valid; the store's clock says expired -> expired.
+    row.expires_at, row.clock = process_now + timedelta(hours=3), process_now + timedelta(hours=3, minutes=1)
+    assert verify(store, token) == (None, "expired")
+    # Process clock (five hours ahead) says expired; the store's clock says valid -> valid.
+    row.expires_at, row.clock = process_now - timedelta(hours=3), process_now - timedelta(hours=4)
+    assert verify(store, token)[0].agent_id == "alice"

@@ -80,6 +80,9 @@ class TokenRow:
     revoked_at: Optional[datetime] = None
     last_used_at: Optional[datetime] = None
     note: Optional[str] = None
+    # The store's clock when the row was read. Expiry is judged against this,
+    # never against the clock of whichever process happens to verify.
+    clock: Optional[datetime] = None
 
     def public(self) -> dict[str, Any]:
         """Everything except the digest, for listings."""
@@ -118,7 +121,14 @@ def check_token(row: Optional[TokenRow], secret: str, now: datetime) -> tuple[Op
 
 class TokenStore(Protocol):
     def get(self, token_id: str) -> Optional[TokenRow]: ...
-    def issue(self, agent_id: str, scopes: frozenset, expires_at: Optional[datetime], note: Optional[str]) -> tuple[str, TokenRow]: ...
+    def issue(
+        self,
+        agent_id: str,
+        scopes: frozenset,
+        expires_at: Optional[datetime] = None,
+        note: Optional[str] = None,
+        expires_days: Optional[int] = None,
+    ) -> tuple[str, TokenRow]: ...
     def revoke(self, token_id: str) -> bool: ...
     def list(self, agent_id: Optional[str] = None) -> list[TokenRow]: ...
     def touch(self, token_id: str) -> None: ...
@@ -129,7 +139,11 @@ def verify(store: TokenStore, token: str, now: Optional[datetime] = None) -> tup
     if parsed is None:
         return None, "malformed"
     token_id, secret = parsed
-    principal, reason = check_token(store.get(token_id), secret, now or datetime.now())
+    row = store.get(token_id)
+    # One clock for every time column: the store's. The service, the admin CLI
+    # and the database can sit in different time zones.
+    clock = now or (row.clock if row is not None and row.clock is not None else datetime.now())
+    principal, reason = check_token(row, secret, clock)
     if principal is not None:
         try:
             store.touch(token_id)
@@ -147,8 +161,10 @@ class MemoryTokenStore:
     def get(self, token_id: str) -> Optional[TokenRow]:
         return self.rows.get(token_id)
 
-    def issue(self, agent_id, scopes=frozenset({SCOPE_AGENT}), expires_at=None, note=None):
+    def issue(self, agent_id, scopes=frozenset({SCOPE_AGENT}), expires_at=None, note=None, expires_days=None):
         plaintext, token_id, digest = new_token()
+        if expires_days:
+            expires_at = datetime.now() + timedelta(days=expires_days)
         row = TokenRow(token_id, agent_id, digest, frozenset(scopes), datetime.now(), expires_at, None, None, note)
         self.rows[token_id] = row
         return plaintext, row
@@ -186,47 +202,66 @@ def _row(r: Any) -> TokenRow:
         revoked_at=r["revoked_at"],
         last_used_at=r["last_used_at"],
         note=r["note"],
+        clock=_col(r, "db_clock"),
     )
 
 
+def _col(r: Any, name: str) -> Any:
+    try:
+        return r[name]
+    except (KeyError, IndexError, TypeError):
+        return None
+
+
 class DbTokenStore:
-    """Tokens in ``session_service_tokens`` (migration 023)."""
+    """Tokens in ``session_service_tokens`` (migration 023).
+
+    Every time column is written and judged with the **database clock**
+    (``CURRENT_TIMESTAMP``), the same convention as the session store. The
+    service may run in a container on UTC while the database and the operator
+    are on local time; mixing those clocks made tokens expire hours early and
+    stamped last-used times in the future.
+    """
 
     def get(self, token_id: str) -> Optional[TokenRow]:
         conn = connect()
         try:
             r = conn.execute(
-                f"SELECT {_TOKEN_COLUMNS} FROM session_service_tokens WHERE token_id = ?",
+                f"SELECT {_TOKEN_COLUMNS}, CURRENT_TIMESTAMP AS db_clock "
+                "FROM session_service_tokens WHERE token_id = ?",
                 [token_id],
             ).fetchone()
             return _row(r) if r else None
         finally:
             conn.close()
 
-    def issue(self, agent_id, scopes=frozenset({SCOPE_AGENT}), expires_at=None, note=None):
+    def issue(self, agent_id, scopes=frozenset({SCOPE_AGENT}), expires_at=None, note=None, expires_days=None):
         plaintext, token_id, digest = new_token()
         scope_text = ",".join(sorted(frozenset(scopes) & KNOWN_SCOPES)) or SCOPE_AGENT
-        now = datetime.now()
+        if expires_days:
+            expiry_sql, expiry_param = "DATE_ADD(CURRENT_TIMESTAMP, INTERVAL ? DAY)", int(expires_days)
+        else:
+            expiry_sql, expiry_param = "?", expires_at
         conn = connect()
         try:
             conn.execute(
                 "INSERT INTO session_service_tokens "
                 "(token_id, agent_id, secret_sha256, scopes, created_at, expires_at, note) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?)",
-                [token_id, agent_id, digest, scope_text, now, expires_at, note],
+                f"VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP, {expiry_sql}, ?)",
+                [token_id, agent_id, digest, scope_text, expiry_param, note],
             )
             conn.commit()
         finally:
             conn.close()
-        return plaintext, TokenRow(token_id, agent_id, digest, _scopes_from_text(scope_text), now, expires_at, None, None, note)
+        return plaintext, self.get(token_id)
 
     def revoke(self, token_id: str) -> bool:
         conn = connect()
         try:
             cur = conn.execute(
-                "UPDATE session_service_tokens SET revoked_at = ? "
+                "UPDATE session_service_tokens SET revoked_at = CURRENT_TIMESTAMP "
                 "WHERE token_id = ? AND revoked_at IS NULL",
-                [datetime.now(), token_id],
+                [token_id],
             )
             conn.commit()
             return bool(getattr(cur, "rowcount", 0))
@@ -254,16 +289,12 @@ class DbTokenStore:
         conn = connect()
         try:
             conn.execute(
-                "UPDATE session_service_tokens SET last_used_at = ? WHERE token_id = ?",
-                [datetime.now(), token_id],
+                "UPDATE session_service_tokens SET last_used_at = CURRENT_TIMESTAMP WHERE token_id = ?",
+                [token_id],
             )
             conn.commit()
         finally:
             conn.close()
-
-
-def expiry_from_days(days: Optional[int]) -> Optional[datetime]:
-    return datetime.now() + timedelta(days=days) if days else None
 
 
 # --------------------------------------------------------------------------
@@ -297,10 +328,9 @@ class DbAuditSink:
                 conn.execute(
                     "INSERT INTO session_service_audit "
                     "(audit_id, occurred_at, token_id, agent_id, op, status, session_id, detail) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    "VALUES (?, CURRENT_TIMESTAMP, ?, ?, ?, ?, ?, ?)",
                     [
                         uuid.uuid4().hex,
-                        datetime.now(),
                         entry.get("token_id"),
                         entry.get("agent_id"),
                         entry.get("op"),
