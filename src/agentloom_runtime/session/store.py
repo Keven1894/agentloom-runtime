@@ -475,6 +475,15 @@ def live_hosts(
         conn.close()
 
 
+def get_session(session_id: str) -> Optional[SessionRecord]:
+    """One session by id, or None. Used to check ownership before acting on it."""
+    conn = connect()
+    try:
+        return _fetch_session(conn, session_id)
+    finally:
+        conn.close()
+
+
 def list_session_hosts(session_id: str) -> list[dict[str, Any]]:
     """Every machine ever seen in a session, newest activity first."""
     conn = connect()

@@ -15,7 +15,9 @@ from pathlib import Path
 from typing import Any, Optional
 
 from agentloom_runtime.config import load_env
-from agentloom_runtime.session import store
+from agentloom_runtime.session.backend import RemoteUnsupported, store
+from agentloom_runtime.session.codec import RemoteAuthError, RemoteUnavailable
+from agentloom_runtime.session.remote import Spool
 from agentloom_runtime.session.identity import (
     detect_host_context,
     detect_workspace_key,
@@ -196,6 +198,74 @@ def _archive_sources(
             }
         )
     return archived
+
+
+def cmd_checkpoint_or_spool(args: argparse.Namespace) -> int:
+    """``checkpoint`` as registered on the command line: spool when offline."""
+    try:
+        return cmd_checkpoint(args)
+    except RemoteUnavailable as exc:
+        return _spool_checkpoint(args, exc)
+
+
+def _spool_checkpoint(args: argparse.Namespace, exc: RemoteUnavailable) -> int:
+    """The session service is unreachable: keep the resume point locally.
+
+    Session memory is advisory, so this never fails the caller. The entry
+    carries the identity and lane rather than a session id, because only the
+    service can resolve the session; ``agentloom-session spool flush`` replays it.
+    """
+    import os
+
+    if args.auto:
+        print(f"warning: {exc}. --auto needs the previous checkpoint; nothing spooled.", file=sys.stderr)
+        return 0
+    agent_id = args.agent or os.environ.get(DEFAULT_AGENT_ENV)
+    if not agent_id:
+        raise SystemExit("error: no agent id. Pass --agent or set AGENTLOOM_AGENT_ID.")
+    workspace_path = Path(args.path) if args.path else Path.cwd()
+    vcs = collect_vcs_state(workspace_path) if not args.no_vcs else None
+    path = Spool().add(
+        {
+            "identity": {
+                "agent_id": agent_id,
+                "operator_id": resolve_operator_id(args.operator),
+                "workspace_key": args.workspace or detect_workspace_key(Path(args.path) if args.path else None),
+                "lane": _lane(args),
+            },
+            "checkpoint": {
+                "next_action": args.next,
+                "open_plan_path": args.plan,
+                "vcs_head": vcs.head if vcs else None,
+                "vcs_branch": vcs.branch if vcs else None,
+                "vcs_status_summary": vcs.status_summary if vcs else None,
+                "decisions": args.decision or None,
+                "transcript_citations": list(args.cite or []) or None,
+                "payload": _checkpoint_payload(args),
+                "host": detect_host_context(Path(args.path) if args.path else None),
+            },
+        }
+    )
+    _emit(
+        {"spooled": str(path)},
+        f"warning: {exc}\ncheckpoint spooled locally at {path}; "
+        "run 'agentloom-session spool flush' when the service is reachable",
+        args.json,
+    )
+    return 0
+
+
+def cmd_spool(args: argparse.Namespace) -> int:
+    spool = Spool()
+    if args.action == "flush":
+        if store.mode != "remote":
+            raise SystemExit("error: spool flush needs AGENTLOOM_SESSION_URL (remote mode).")
+        results = spool.flush(store.remote())
+        _emit(results, f"replayed {len(results)} spooled checkpoint(s)", args.json)
+        return 0
+    entries = [str(p) for p in spool.entries()]
+    _emit(entries, "\n".join(entries) if entries else "spool is empty", args.json)
+    return 0
 
 
 def cmd_checkpoint(args: argparse.Namespace) -> int:
@@ -979,7 +1049,7 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="do not archive and cite this host's current transcript",
     )
-    p.set_defaults(func=cmd_checkpoint)
+    p.set_defaults(func=cmd_checkpoint_or_spool)
 
     p = sub.add_parser("archive", help="capture this host's conversation transcripts")
     _add_common(p)
@@ -1102,6 +1172,14 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--session", help="explicit session id")
     p.set_defaults(func=cmd_park)
 
+    p = sub.add_parser(
+        "spool",
+        help="checkpoints kept locally while the session service was unreachable",
+    )
+    _add_common(p)
+    p.add_argument("action", nargs="?", choices=["list", "flush"], default="list")
+    p.set_defaults(func=cmd_spool)
+
     p = sub.add_parser("close", help="close a session")
     _add_common(p)
     p.add_argument("--session", help="explicit session id")
@@ -1156,7 +1234,19 @@ def main(argv: Optional[list[str]] = None) -> int:
     # AGENTLOOM_AGENT_ID set in a repository's .env would be invisible and
     # every command would need an explicit --agent.
     load_env(Path(args.path) if getattr(args, "path", None) else None)
-    return int(args.func(args))
+    try:
+        return int(args.func(args))
+    except RemoteUnavailable as exc:
+        # Session memory is advisory to the agent's work: say so and carry on.
+        print(f"warning: {exc}. Continuing without session memory.", file=sys.stderr)
+        return 0
+    except RemoteAuthError as exc:
+        # An authority failure is not an outage; it must stop, not be ignored.
+        print(f"error: session service refused the request: {exc}", file=sys.stderr)
+        return 1
+    except RemoteUnsupported as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":

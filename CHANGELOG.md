@@ -4,6 +4,23 @@
 
 ### Added
 
+- **Session service** — remote session memory without database credentials
+  (`agentloom-session-service`, `agentloom-session-admin`; migration 023). A
+  small HTTP service becomes the only holder of database credentials. Clients
+  keep the same `agentloom-session` commands and set `AGENTLOOM_SESSION_URL` and
+  a personal `AGENTLOOM_SESSION_TOKEN` instead of `AGENTLOOM_DB_*`.
+
+  The service takes the agent from the token, never from the request. It
+  enforces a per-operation policy: an agent acts only on its own sessions, and
+  forking from or uploading into someone else's session is refused. It audits
+  every call. Tokens are stored as digests and can be rotated or revoked.
+
+  When the service is unreachable, commands warn and continue, and `checkpoint`
+  spools locally (`agentloom-session spool flush`). A refused token stops the
+  command. Archive reads over the service stay admin-only until the archive is
+  scoped per agent. With `AGENTLOOM_SESSION_URL` unset, nothing changes. See
+  `docs/memory/session-service.md`.
+
 - **Lanes** — two machines can work in one repository at the same time. Session
   identity was `(agent, operator, workspace)`, with a generated `open_key`
   enforcing one open session per identity. That is correct for a handoff, and

@@ -90,6 +90,7 @@ MIGRATIONS: tuple[Migration, ...] = (
     Migration("020_session_transcript_chunk_fulltext.sql", "session", "full-text candidate index on archive chunks"),
     Migration("021_session_transcript_chunk_cjk.sql", "session", "n-gram full-text index over CJK runs"),
     Migration("022_query_embedding_cache.sql", "session", "exact cache for query embeddings"),
+    Migration("023_session_service.sql", "session", "session service tokens and audit trail"),
 )
 
 

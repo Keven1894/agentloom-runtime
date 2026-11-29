@@ -1,0 +1,402 @@
+"""Session service: tokens, authorization, the wire format, and offline behavior.
+
+No database is needed. The service runs over an in-memory fake store and an
+in-memory token store, and the HTTP tests bind to an ephemeral local port.
+
+The isolation test comes with its own instrument check: a deliberately broken
+service must make it fail. A leak test that cannot fail proves nothing.
+"""
+
+from __future__ import annotations
+
+import json
+import socket
+import threading
+from datetime import datetime, timedelta
+from types import SimpleNamespace
+
+import pytest
+
+from agentloom_runtime.session import backend, codec
+from agentloom_runtime.session import cli
+from agentloom_runtime.session.codec import RemoteAuthError, RemoteUnavailable
+from agentloom_runtime.session.identity import HostContext
+from agentloom_runtime.session.remote import RemoteStore, Spool
+from agentloom_runtime.session.service import POLICY, SessionService, serve
+from agentloom_runtime.session.store import ResumePack, SessionInUseError, SessionRecord
+from agentloom_runtime.session.tokens import (
+    SCOPE_ADMIN,
+    MemoryAuditSink,
+    MemoryTokenStore,
+    parse_token,
+    verify,
+)
+from agentloom_runtime.session.transcript import TranscriptDocument
+
+HOST = HostContext(host_hint="host-a", ide_hint="editor", workspace_path_hint="/work/widget")
+
+# --------------------------------------------------------------------------
+# fixtures
+# --------------------------------------------------------------------------
+
+
+def _record(session_id: str, agent_id: str, parent: str | None = None) -> SessionRecord:
+    return SessionRecord(
+        session_id=session_id,
+        agent_id=agent_id,
+        operator_id="op",
+        workspace_key="example.org/team/widget",
+        status="open",
+        parent_session_id=parent,
+    )
+
+
+class FakeStore:
+    """Just enough of the store for authorization and wire-format tests."""
+
+    def __init__(self) -> None:
+        self.sessions = {
+            "s-alice": _record("s-alice", "alice"),
+            "s-alice-child": _record("s-alice-child", "alice", parent="s-alice"),
+            "s-bob": _record("s-bob", "bob"),
+        }
+        self.calls: list[tuple[str, dict]] = []
+
+    def _log(self, name, **kw):
+        self.calls.append((name, kw))
+
+    def get_session(self, session_id):
+        return self.sessions.get(session_id)
+
+    def resolve_workspace_key(self, workspace_key):
+        return workspace_key
+
+    def resume(self, agent_id, operator_id, workspace_key, lane="default", host=None, peek=False):
+        self._log("resume", agent_id=agent_id, lane=lane, host=host, peek=peek)
+        for s in self.sessions.values():
+            if s.agent_id == agent_id and s.parent_session_id is None:
+                return ResumePack(session=s, checkpoint={"next_action": "carry on"})
+        return None
+
+    def open_session(self, agent_id, operator_id, workspace_key, title=None, host=None,
+                     parent_session_id=None, fork_checkpoint_id=None, fork_reason=None,
+                     lane="default", force=False):
+        self._log("open_session", agent_id=agent_id, parent_session_id=parent_session_id)
+        if title == "collide":
+            raise SessionInUseError("s-alice", [{"host": "host-b", "last_seen_at": "now"}])
+        return self.sessions.get(f"s-{agent_id}") or _record(f"s-{agent_id}", agent_id), False
+
+    def search_sessions(self, agent_id=None, **kw):
+        self._log("search_sessions", agent_id=agent_id)
+        return [s for s in self.sessions.values() if s.agent_id == agent_id]
+
+    def checkpoint(self, session_id, **kw):
+        self._log("checkpoint", session_id=session_id, **kw)
+        return f"cp-{len(self.calls)}"
+
+    def list_checkpoints(self, session_id, limit=10):
+        return [{"next_action": "x"}]
+
+    def hours_since_last_checkpoint(self, session_id):
+        return 1.5
+
+    def get_session_lineage(self, session_id):
+        return {
+            "session": self.sessions[session_id].to_dict(),
+            "ancestors": [self.sessions["s-bob"].to_dict()],
+            "children": [self.sessions["s-alice-child"].to_dict(), self.sessions["s-bob"].to_dict()],
+        }
+
+    def get_workspace_session_tree(self, workspace_key):
+        alice = {**self.sessions["s-alice"].to_dict(), "children": [{**self.sessions["s-alice-child"].to_dict(), "children": []}]}
+        bob = {**self.sessions["s-bob"].to_dict(), "children": []}
+        return [alice, bob]
+
+    def store_transcript(self, doc, workspace_key, session_id=None, agent_id=None, operator_id=None, occurred_at=None):
+        self._log("store_transcript", agent_id=agent_id, session_id=session_id, turns=len(doc.turns))
+        return "t-1", True
+
+    def search_archive(self, query, **kw):
+        return []
+
+    def index_workspace(self, workspace_key, **kw):
+        return {"chunks": 0}
+
+
+@pytest.fixture()
+def world():
+    tokens = MemoryTokenStore()
+    audit = MemoryAuditSink()
+    fake = FakeStore()
+    service = SessionService(tokens, audit, store=fake)
+    alice, _ = tokens.issue("alice")
+    bob, _ = tokens.issue("bob")
+    admin, _ = tokens.issue("keeper", scopes=frozenset({SCOPE_ADMIN}))
+    return SimpleNamespace(service=service, tokens=tokens, audit=audit, store=fake, alice=alice, bob=bob, admin=admin)
+
+
+# --------------------------------------------------------------------------
+# tokens
+# --------------------------------------------------------------------------
+
+
+def test_token_has_a_recognizable_prefix_and_only_its_digest_is_stored():
+    store = MemoryTokenStore()
+    plaintext, row = store.issue("alice")
+    token_id, secret = parse_token(plaintext)
+    assert plaintext.startswith("als_") and token_id == row.token_id
+    assert secret not in json.dumps(row.public()) and row.secret_sha256 != secret
+    assert "secret_sha256" not in row.public()
+
+
+@pytest.mark.parametrize("mutate,reason", [
+    (lambda t, s: "garbage", "malformed"),
+    (lambda t, s: t[:-1] + ("0" if t[-1] != "0" else "1"), "bad_secret"),
+    (lambda t, s: "als_ffffffffffff_" + "0" * 64, "unknown_token"),
+])
+def test_bad_tokens_are_rejected_with_a_reason(mutate, reason):
+    store = MemoryTokenStore()
+    token, _ = store.issue("alice")
+    principal, why = verify(store, mutate(token, store))
+    assert principal is None and why == reason
+
+
+def test_revoked_and_expired_tokens_are_rejected():
+    store = MemoryTokenStore()
+    token, row = store.issue("alice")
+    assert verify(store, token)[0].agent_id == "alice"
+    store.revoke(row.token_id)
+    assert verify(store, token) == (None, "revoked")
+    old, _ = store.issue("alice", expires_at=datetime.now() - timedelta(minutes=1))
+    assert verify(store, old) == (None, "expired")
+
+
+# --------------------------------------------------------------------------
+# authorization
+# --------------------------------------------------------------------------
+
+
+def test_every_remote_operation_has_a_policy():
+    assert set(POLICY) == set(codec.OPERATIONS)
+
+
+def test_agent_is_taken_from_the_token_not_the_request(world):
+    status, body = world.service.handle(world.alice, "resume", {"agent_id": "bob", "operator_id": "op", "workspace_key": "w"})
+    assert status == 200
+    assert world.store.calls[-1] == ("resume", {"agent_id": "alice", "lane": "default", "host": None, "peek": False})
+    assert body["result"]["session"]["session_id"] == "s-alice"
+
+
+def leaks(service: SessionService, attacker_token: str, victim_session: str) -> bool:
+    """True if a token can write a checkpoint into another agent's session."""
+    status, _ = service.handle(attacker_token, "checkpoint", {"session_id": victim_session, "next_action": "x"})
+    return status == 200
+
+
+def test_an_agent_cannot_touch_another_agents_session(world):
+    assert not leaks(world.service, world.alice, "s-bob")
+    status, body = world.service.handle(world.alice, "list_checkpoints", {"session_id": "s-bob"})
+    assert status == 403 and body["error"]["code"] == "not_your_session"
+    # Own session works; an unknown id gets the same answer as someone else's.
+    assert world.service.handle(world.alice, "checkpoint", {"session_id": "s-alice", "next_action": "x"})[0] == 200
+    assert world.service.handle(world.alice, "checkpoint", {"session_id": "s-nobody"})[1]["error"]["code"] == "not_your_session"
+
+
+def test_the_isolation_test_can_fail():
+    """Instrument check: without the ownership check, `leaks` must say so."""
+
+    class Broken(SessionService):
+        def _require_own_session(self, principal, session_id):
+            return None
+
+    tokens = MemoryTokenStore()
+    alice, _ = tokens.issue("alice")
+    assert leaks(Broken(tokens, MemoryAuditSink(), store=FakeStore()), alice, "s-bob")
+
+
+def test_forking_from_another_agents_session_is_refused(world):
+    status, body = world.service.handle(
+        world.alice, "open_session",
+        {"agent_id": "alice", "operator_id": "op", "workspace_key": "w", "parent_session_id": "s-bob"},
+    )
+    assert status == 403 and body["error"]["code"] == "not_your_session"
+
+
+def test_archive_reads_wait_for_per_agent_scoping(world):
+    status, body = world.service.handle(world.alice, "search_archive", {"query": "anything"})
+    assert status == 403 and body["error"]["code"] == "not_available_remotely"
+    assert world.service.handle(world.admin, "search_archive", {"query": "anything"})[0] == 200
+
+
+def test_maintenance_is_admin_only(world):
+    assert world.service.handle(world.alice, "index_workspace", {"workspace_key": "w", "model": "m"})[1]["error"]["code"] == "admin_only"
+    assert world.service.handle(world.admin, "index_workspace", {"workspace_key": "w", "model": "m"})[0] == 200
+
+
+def test_workspace_tree_and_lineage_are_pruned_to_the_caller(world):
+    _, body = world.service.handle(world.alice, "get_workspace_session_tree", {"workspace_key": "w"})
+    assert [n["session_id"] for n in body["result"]] == ["s-alice"]
+    _, body = world.service.handle(world.admin, "get_workspace_session_tree", {"workspace_key": "w"})
+    assert {n["session_id"] for n in body["result"]} == {"s-alice", "s-bob"}
+    _, body = world.service.handle(world.alice, "get_session_lineage", {"session_id": "s-alice"})
+    assert body["result"]["ancestors"] == []
+    assert [c["session_id"] for c in body["result"]["children"]] == ["s-alice-child"]
+
+
+def test_transcript_upload_is_written_as_the_token_agent(world):
+    doc = TranscriptDocument(source_host="editor", source_ref="ref-1")
+    args = codec.encode_args({"doc": doc, "workspace_key": "w", "session_id": "s-alice", "agent_id": "bob"})
+    status, body = world.service.handle(world.alice, "store_transcript", args)
+    assert status == 200 and body["result"] == ["t-1", True]
+    assert world.store.calls[-1][1]["agent_id"] == "alice"
+    args["session_id"] = "s-bob"
+    assert world.service.handle(world.alice, "store_transcript", args)[0] == 403
+
+
+def test_rejected_token_gives_no_reason_but_the_audit_keeps_it(world):
+    world.tokens.revoke(parse_token(world.alice)[0])
+    status, body = world.service.handle(world.alice, "resume", {"operator_id": "op", "workspace_key": "w"})
+    assert status == 401 and body["error"] == {"code": "invalid_token", "message": ""}
+    assert world.audit.entries[-1]["detail"] == "invalid_token:revoked"
+
+
+def test_every_call_is_audited(world):
+    world.service.handle(world.alice, "checkpoint", {"session_id": "s-bob"})
+    entry = world.audit.entries[-1]
+    assert entry["agent_id"] == "alice" and entry["op"] == "checkpoint" and entry["status"] == 403
+    assert entry["session_id"] == "s-bob"
+
+
+# --------------------------------------------------------------------------
+# over HTTP
+# --------------------------------------------------------------------------
+
+
+@pytest.fixture()
+def live(world):
+    server = serve(world.service, "127.0.0.1", 0)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    url = f"http://127.0.0.1:{server.server_address[1]}"
+    try:
+        yield SimpleNamespace(**vars(world), url=url)
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_remote_store_round_trips_typed_results(live):
+    remote = RemoteStore(live.url, live.alice)
+    assert remote.health()["ok"] is True
+    pack = remote.resume("ignored", "op", "w", lane="default", host=HOST)
+    assert isinstance(pack, ResumePack) and pack.session.session_id == "s-alice"
+    assert live.store.calls[-1][1]["host"] == HOST
+    session, created = remote.open_session("alice", "op", "w")
+    assert isinstance(session, SessionRecord) and created is False
+    assert remote.checkpoint("s-alice", next_action="ship it", decisions=["d1"], host=HOST).startswith("cp-")
+
+
+def test_remote_errors_come_back_as_the_local_types(live):
+    remote = RemoteStore(live.url, live.alice)
+    with pytest.raises(RemoteAuthError) as denied:
+        remote.checkpoint("s-bob", next_action="x")
+    assert denied.value.status == 403
+    with pytest.raises(SessionInUseError) as in_use:
+        remote.open_session("alice", "op", "w", title="collide")
+    assert in_use.value.hosts[0]["host"] == "host-b"
+    with pytest.raises(RemoteAuthError) as bad:
+        RemoteStore(live.url, "als_000000000000_" + "0" * 64).resume("a", "op", "w")
+    assert bad.value.status == 401
+
+
+def _closed_port() -> int:
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def test_an_unreachable_service_is_an_outage_not_an_auth_error():
+    remote = RemoteStore(f"http://127.0.0.1:{_closed_port()}", "als_000000000000_" + "0" * 64, timeout=2)
+    with pytest.raises(RemoteUnavailable):
+        remote.resume("a", "op", "w")
+
+
+def test_spooled_checkpoints_replay_into_the_resolved_session(live, tmp_path):
+    spool = Spool(tmp_path)
+    spool.add({
+        "identity": {"agent_id": "alice", "operator_id": "op", "workspace_key": "w", "lane": "default"},
+        "checkpoint": {"next_action": "written offline", "decisions": ["d"], "host": HOST},
+    })
+    results = spool.flush(RemoteStore(live.url, live.alice))
+    assert results[0]["session_id"] == "s-alice" and spool.entries() == []
+    name, kw = live.store.calls[-1]
+    assert name == "checkpoint" and kw["next_action"] == "written offline" and kw["host"] == HOST
+
+
+# --------------------------------------------------------------------------
+# backend selection and the CLI
+# --------------------------------------------------------------------------
+
+
+def test_backend_is_local_unless_a_service_url_is_set(monkeypatch):
+    from agentloom_runtime.session import store as local
+
+    monkeypatch.delenv("AGENTLOOM_SESSION_URL", raising=False)
+    assert backend.store.mode == "local"
+    assert backend.store.resume is local.resume
+    monkeypatch.setenv("AGENTLOOM_SESSION_URL", "http://127.0.0.1:9")
+    monkeypatch.setenv("AGENTLOOM_SESSION_TOKEN", "als_x_y")
+    assert backend.store.mode == "remote"
+    assert backend.store.resume is not local.resume
+    assert backend.store.render_resume_pack is local.render_resume_pack  # pure: stays local
+    assert backend.store.SessionInUseError is SessionInUseError
+    with pytest.raises(backend.RemoteUnsupported):
+        backend.store.set_transcript_title
+
+
+def test_cli_spools_a_checkpoint_when_the_service_is_down(monkeypatch, tmp_path, capsys):
+    monkeypatch.setenv("AGENTLOOM_SESSION_URL", f"http://127.0.0.1:{_closed_port()}")
+    monkeypatch.setenv("AGENTLOOM_SESSION_TOKEN", "als_000000000000_" + "0" * 64)
+    monkeypatch.setenv("AGENTLOOM_SESSION_TIMEOUT", "2")
+    monkeypatch.setenv("AGENTLOOM_SESSION_SPOOL", str(tmp_path))
+    code = cli.main([
+        "checkpoint", "--agent", "alice", "--workspace", "example.org/team/widget",
+        "--next", "keep going", "--no-archive", "--no-vcs", "--path", str(tmp_path),
+    ])
+    assert code == 0
+    files = list(tmp_path.glob("*.json"))
+    assert len(files) == 1
+    entry = json.loads(files[0].read_text(encoding="utf-8"))
+    assert entry["identity"]["agent_id"] == "alice"
+    assert entry["checkpoint"]["next_action"] == "keep going"
+    assert "spooled" in capsys.readouterr().out
+
+
+def test_cli_warns_and_continues_when_the_service_is_down(monkeypatch, tmp_path, capsys):
+    monkeypatch.setenv("AGENTLOOM_SESSION_URL", f"http://127.0.0.1:{_closed_port()}")
+    monkeypatch.setenv("AGENTLOOM_SESSION_TOKEN", "als_000000000000_" + "0" * 64)
+    monkeypatch.setenv("AGENTLOOM_SESSION_TIMEOUT", "2")
+    code = cli.main(["resume", "--agent", "alice", "--workspace", "w", "--path", str(tmp_path)])
+    assert code == 0 and "Continuing without session memory" in capsys.readouterr().err
+
+
+def test_admin_rotate_issues_before_it_revokes(capsys):
+    from agentloom_runtime.session import admin
+
+    tokens = MemoryTokenStore()
+    old_plain, old_row = tokens.issue("alice", note="laptop")
+    assert admin.main(["token", "rotate", old_row.token_id, "--json"], tokens=tokens) == 0
+    new = json.loads(capsys.readouterr().out)
+    assert new["agent_id"] == "alice" and new["replaces"] == old_row.token_id
+    assert verify(tokens, old_plain) == (None, "revoked")
+    assert verify(tokens, new["token"])[0].agent_id == "alice"
+    assert admin.main(["token", "list"], tokens=tokens) == 0
+    listing = capsys.readouterr().out
+    assert new["token"] not in listing and old_plain not in listing
+
+
+def test_cli_stops_on_a_refused_token(live, monkeypatch, tmp_path, capsys):
+    monkeypatch.setenv("AGENTLOOM_SESSION_URL", live.url)
+    monkeypatch.setenv("AGENTLOOM_SESSION_TOKEN", "als_000000000000_" + "0" * 64)
+    code = cli.main(["resume", "--agent", "alice", "--workspace", "w", "--path", str(tmp_path)])
+    assert code == 1 and "refused" in capsys.readouterr().err

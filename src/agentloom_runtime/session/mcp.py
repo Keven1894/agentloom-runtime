@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from agentloom_runtime.config import load_env
-from agentloom_runtime.session import store
+from agentloom_runtime.session.backend import store
 from agentloom_runtime.session.identity import (
     detect_host_context,
     detect_workspace_key,

@@ -40,6 +40,8 @@ embeddings = [
 [project.scripts]
 agentloom-session = "agentloom_runtime.session.cli:main"
 agentloom-session-mcp = "agentloom_runtime.session.mcp:main"
+agentloom-session-service = "agentloom_runtime.session.service:main"
+agentloom-session-admin = "agentloom_runtime.session.admin:main"
 agentloom-hostrules = "agentloom_runtime.hostrules.cli:main"
 
 [project.urls]
