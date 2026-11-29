@@ -475,6 +475,15 @@ def live_hosts(
         conn.close()
 
 
+def get_session(session_id: str) -> Optional[SessionRecord]:
+    """One session by id, or None. Used to check ownership before acting on it."""
+    conn = connect()
+    try:
+        return _fetch_session(conn, session_id)
+    finally:
+        conn.close()
+
+
 def list_session_hosts(session_id: str) -> list[dict[str, Any]]:
     """Every machine ever seen in a session, newest activity first."""
     conn = connect()
@@ -1471,6 +1480,7 @@ def count_transcripts(
     workspace_key: Optional[str] = None,
     session_id: Optional[str] = None,
     source_ref: Optional[str] = None,
+    agent_id: Optional[str] = None,
 ) -> int:
     """Return the total number of archived transcripts matching the filters."""
     clauses: list[str] = []
@@ -1479,6 +1489,7 @@ def count_transcripts(
         ("workspace_key", workspace_key),
         ("session_id", session_id),
         ("source_ref", source_ref),
+        ("agent_id", agent_id),
     ):
         if value:
             clauses.append(f"{column} = ?")
@@ -1504,6 +1515,7 @@ def list_transcripts(
     source_ref: Optional[str] = None,
     limit: int = 20,
     offset: int = 0,
+    agent_id: Optional[str] = None,
 ) -> list[TranscriptRecord]:
     clauses: list[str] = []
     params: list[Any] = []
@@ -1511,6 +1523,7 @@ def list_transcripts(
         ("workspace_key", workspace_key),
         ("session_id", session_id),
         ("source_ref", source_ref),
+        ("agent_id", agent_id),
     ):
         if value:
             clauses.append(f"{column} = ?")
@@ -1638,6 +1651,7 @@ def load_transcript(
     transcript_id: Optional[str] = None,
     source_ref: Optional[str] = None,
     workspace_key: Optional[str] = None,
+    agent_id: Optional[str] = None,
 ) -> Optional[TranscriptDocument]:
     """Fetch and decompress one archived conversation.
 
@@ -1652,6 +1666,8 @@ def load_transcript(
         where, params = "WHERE workspace_key = ?", [workspace_key]
     else:
         raise ValueError("one of transcript_id, source_ref, or workspace_key is required")
+    if agent_id:
+        where, params = f"{where} AND agent_id = ?", [*params, agent_id]
 
     conn = connect()
     try:
@@ -2353,13 +2369,18 @@ def search_archive(
     limit: int = 8,
     query_vec: Optional[list[float]] = None,
     model: Optional[str] = None,
+    agent_id: Optional[str] = None,
 ) -> list[ArchiveHit]:
-    """Locate conversations. Returns pointers; does not load transcript bodies."""
+    """Locate conversations. Returns pointers; does not load transcript bodies.
+
+    ``agent_id`` restricts hits to that agent's transcripts. The channel search
+    does not take extra predicates, so a scoped search always uses the scan.
+    """
     query = (query or "").strip()
     if not query:
         return []
 
-    if workspace_key and _search_mode() == "channels":
+    if workspace_key and not agent_id and _search_mode() == "channels":
         hits = _search_channels(
             query,
             workspace_key=workspace_key,
@@ -2382,6 +2403,12 @@ def search_archive(
     if model:
         clauses.append("embedding_model = ?")
         params.append(model)
+    if agent_id:
+        # Chunks carry no agent column; scope through their transcript.
+        clauses.append(
+            "transcript_id IN (SELECT transcript_id FROM session_transcripts WHERE agent_id = ?)"
+        )
+        params.append(agent_id)
 
     vector_columns = ", embedding_f32, embedding_dim" if query_vec else ""
     rows = _load_search_rows(

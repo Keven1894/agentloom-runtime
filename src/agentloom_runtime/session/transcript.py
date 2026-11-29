@@ -54,6 +54,8 @@ REDACTION_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("api-key", re.compile(r"\bsk-[A-Za-z0-9_\-]{16,}")),
     ("api-key", re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr|github_pat)_[A-Za-z0-9_]{16,}")),
     ("api-key", re.compile(r"\bxox[abprs]-[A-Za-z0-9\-]{10,}")),
+    # This runtime's own session-service tokens (``als_<token_id>_<secret>``).
+    ("session-token", re.compile(r"\bals_[0-9a-f]{6,32}_[0-9a-f]{32,128}\b")),
     ("api-key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
     ("bearer", re.compile(r"(?i)\b(?:bearer|authorization:\s*bearer)\s+([A-Za-z0-9._\-]{16,})")),
     # user:password@host in any URL-ish string.

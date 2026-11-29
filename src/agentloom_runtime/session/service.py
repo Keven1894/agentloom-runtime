@@ -1,0 +1,329 @@
+"""Session service: remote access to session memory without database credentials.
+
+Remote clients send ``{"op": ..., "args": {...}}`` with a personal token. The
+service is the only process that holds database credentials. For every call:
+
+1. **Authenticate**: the token resolves to a :class:`Principal`. The agent is
+   taken from the token, never from the request.
+2. **Authorize**: the operation's policy (:data:`POLICY`) decides what the
+   principal may touch. Agents act only on their own sessions; admin acts on
+   any session and may run maintenance.
+3. **Execute** through the ordinary store functions.
+4. **Audit** the call.
+
+Failure direction follows recoverability. Authentication and authorization fail
+closed (401/403). The audit trail is a record, not a gate.
+
+Run with ``agentloom-session-service``. It binds to 127.0.0.1 by default; put a
+TLS-terminating reverse proxy in front of it before exposing it on a network.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+import time
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from types import ModuleType
+from typing import Any, Callable, Optional
+
+from agentloom_runtime.session import codec
+from agentloom_runtime.session.tokens import (
+    AuditSink,
+    Principal,
+    TokenStore,
+    verify,
+)
+
+SERVICE_VERSION = "1"
+MAX_BODY_BYTES = 32 * 1024 * 1024  # a redacted transcript can be large
+
+# --------------------------------------------------------------------------
+# policy
+# --------------------------------------------------------------------------
+
+#: How each remote operation is authorized for a non-admin agent.
+#:
+#: identity  - the agent is forced to the token's agent
+#: session   - argument ``session_id`` must name one of the agent's sessions
+#: workspace - read-only workspace lookups; results filtered to the agent
+#: upload    - write a transcript as the token's agent, into its own session
+#: archive   - read the archive filtered to the token's agent
+#: archive_record - one transcript record; must belong to the token's agent
+#: admin     - maintenance; admin only
+POLICY: dict[str, str] = {
+    "open_session": "identity",
+    "resume": "identity",
+    "search_sessions": "identity",
+    "get_session": "session",
+    "checkpoint": "session",
+    "list_checkpoints": "session",
+    "hours_since_last_checkpoint": "session",
+    "list_decisions": "session",
+    "set_session_title": "session",
+    "park_session": "session",
+    "close_session": "session",
+    "get_session_lineage": "session",
+    "live_hosts": "session",
+    "resolve_workspace_key": "workspace",
+    "list_workspace_aliases": "workspace",
+    "get_workspace_session_tree": "workspace",
+    "store_transcript": "upload",
+    "count_transcripts": "archive",
+    "list_transcripts": "archive",
+    "get_transcript_record": "archive_record",
+    "load_transcript": "archive",
+    "search_archive": "archive",
+    "add_workspace_alias": "admin",
+    "index_workspace": "admin",
+    "compact_embeddings": "admin",
+    "backfill_content_cjk": "admin",
+}
+
+assert set(POLICY) == set(codec.OPERATIONS), "every remote operation needs a policy"
+
+
+class Denied(Exception):
+    def __init__(self, status: int, code: str, message: str = ""):
+        self.status = status
+        self.code = code
+        super().__init__(message or code)
+
+
+class SessionService:
+    """Authentication, authorization, execution and audit, independent of HTTP."""
+
+    def __init__(
+        self,
+        tokens: TokenStore,
+        audit: AuditSink,
+        store: Optional[ModuleType] = None,
+        embed_query: Optional[Callable[..., Optional[list[float]]]] = None,
+    ):
+        if store is None:
+            from agentloom_runtime.session import store as default_store
+
+            store = default_store
+        self.tokens = tokens
+        self.audit = audit
+        self.store = store
+        self._embed_query = embed_query
+
+    def embed(self, query: str, model: Optional[str]) -> Optional[list[float]]:
+        """Query embedding on the service, so clients need no embedding key.
+
+        Advisory: any failure returns None and the search runs lexically.
+        """
+        try:
+            if self._embed_query is None:
+                from agentloom_runtime.memory.embedding_provider import embed_query
+
+                self._embed_query = embed_query
+            return self._embed_query(query, model=model)
+        except Exception as exc:  # noqa: BLE001
+            print(f"warning: service-side query embedding failed: {exc}", file=sys.stderr)
+            return None
+
+    # -- entry point -------------------------------------------------------
+
+    def handle(self, token: Optional[str], op: str, args: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        started = time.perf_counter()
+        principal: Optional[Principal] = None
+        session_id = (args or {}).get("session_id")
+        detail = ""
+        try:
+            principal, reason = verify(self.tokens, token or "")
+            if principal is None:
+                raise Denied(HTTPStatus.UNAUTHORIZED, "invalid_token", reason)
+            if op not in POLICY:
+                raise Denied(HTTPStatus.BAD_REQUEST, "unknown_operation", op)
+            call_args = codec.decode_args(args or {})
+            fn = self._authorize(principal, op, call_args)
+            value = fn(**call_args)
+            value = self._filter(principal, op, value)
+            body = {"ok": True, "result": codec.encode_result(op, value)}
+            status = HTTPStatus.OK
+        except Denied as exc:
+            # A rejected token gets no reason (expired? revoked? unknown?), so a
+            # caller cannot probe the token table. The audit trail keeps it.
+            message = "" if exc.status == HTTPStatus.UNAUTHORIZED else str(exc)
+            status, body = exc.status, {"ok": False, "error": {"code": exc.code, "message": message}}
+            detail = f"{exc.code}:{exc}"
+        except TypeError as exc:
+            status, body = HTTPStatus.BAD_REQUEST, {"ok": False, "error": {"code": "bad_arguments", "message": str(exc)}}
+            detail = "bad_arguments"
+        except Exception as exc:  # noqa: BLE001 - store errors travel to the client typed
+            status, body = HTTPStatus.CONFLICT, {"ok": False, "error": codec.encode_error(exc)}
+            detail = type(exc).__name__
+        self.audit.record(
+            {
+                "token_id": principal.token_id if principal else None,
+                "agent_id": principal.agent_id if principal else None,
+                "op": op,
+                "status": int(status),
+                "session_id": session_id,
+                "detail": detail,
+                "elapsed_ms": int((time.perf_counter() - started) * 1000),
+            }
+        )
+        return int(status), body
+
+    # -- authorization -----------------------------------------------------
+
+    def _owner(self, session_id: Optional[str]) -> Optional[str]:
+        if not session_id:
+            return None
+        record = self.store.get_session(session_id)
+        return record.agent_id if record else None
+
+    def _require_own_session(self, principal: Principal, session_id: Optional[str]) -> None:
+        if not session_id:
+            raise Denied(HTTPStatus.BAD_REQUEST, "missing_session_id")
+        owner = self._owner(session_id)
+        # An unknown id and someone else's id get the same answer, so the
+        # service does not confirm that another agent's session exists.
+        if owner is None or owner != principal.agent_id:
+            raise Denied(HTTPStatus.FORBIDDEN, "not_your_session")
+
+    def _authorize(self, principal: Principal, op: str, args: dict[str, Any]) -> Callable[..., Any]:
+        fn = getattr(self.store, op)
+        if op == "search_archive":
+            # Transport-only flag: the client skipped local embedding.
+            if args.pop("server_embed", False) and not args.get("query_vec"):
+                args["query_vec"] = self.embed(str(args.get("query") or ""), args.get("model"))
+        if principal.is_admin:
+            return fn
+        kind = POLICY[op]
+        if kind == "identity":
+            args["agent_id"] = principal.agent_id
+            for key in ("parent_session_id",):
+                if args.get(key):
+                    self._require_own_session(principal, args[key])
+            return fn
+        if kind == "session":
+            self._require_own_session(principal, args.get("session_id"))
+            return fn
+        if kind == "workspace":
+            return fn
+        if kind == "upload":
+            args["agent_id"] = principal.agent_id
+            if args.get("session_id"):
+                self._require_own_session(principal, args["session_id"])
+            return fn
+        if kind == "archive":
+            args["agent_id"] = principal.agent_id
+            return fn
+        if kind == "archive_record":
+            record = self.store.get_transcript_record(args.get("transcript_id"))
+            if record is None or record.agent_id != principal.agent_id:
+                raise Denied(HTTPStatus.FORBIDDEN, "not_your_transcript")
+            return fn
+        raise Denied(HTTPStatus.FORBIDDEN, "admin_only", op)
+
+    def _filter(self, principal: Principal, op: str, value: Any) -> Any:
+        """Trim results that can mention other agents' sessions."""
+        if principal.is_admin:
+            return value
+        if op == "get_workspace_session_tree":
+            return _prune_tree(value, principal.agent_id)
+        if op == "get_session_lineage" and isinstance(value, dict):
+            value = dict(value)
+            value["children"] = [c for c in value.get("children") or [] if c.get("agent_id") == principal.agent_id]
+            value["ancestors"] = [a for a in value.get("ancestors") or [] if a.get("agent_id") == principal.agent_id]
+        return value
+
+
+def _prune_tree(nodes: Any, agent_id: str) -> Any:
+    if not isinstance(nodes, list):
+        return nodes
+    kept = []
+    for node in nodes:
+        if not isinstance(node, dict):
+            continue
+        session = node.get("session") if isinstance(node.get("session"), dict) else node
+        if session.get("agent_id") != agent_id:
+            continue
+        node = dict(node)
+        if isinstance(node.get("children"), list):
+            node["children"] = _prune_tree(node["children"], agent_id)
+        kept.append(node)
+    return kept
+
+
+# --------------------------------------------------------------------------
+# HTTP
+# --------------------------------------------------------------------------
+
+
+def make_handler(service: SessionService) -> type[BaseHTTPRequestHandler]:
+    class Handler(BaseHTTPRequestHandler):
+        server_version = f"agentloom-session-service/{SERVICE_VERSION}"
+
+        def log_message(self, fmt: str, *args: Any) -> None:  # quiet by default
+            return
+
+        def _send(self, status: int, body: dict[str, Any]) -> None:
+            data = json.dumps(body, ensure_ascii=False, default=str).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(data)
+
+        def do_GET(self) -> None:  # noqa: N802
+            if self.path.rstrip("/") == "/v1/health":
+                self._send(200, {"ok": True, "service": "agentloom-session", "version": SERVICE_VERSION})
+            else:
+                self._send(404, {"ok": False, "error": {"code": "not_found"}})
+
+        def do_POST(self) -> None:  # noqa: N802
+            if self.path.rstrip("/") != "/v1/call":
+                self._send(404, {"ok": False, "error": {"code": "not_found"}})
+                return
+            length = int(self.headers.get("Content-Length") or 0)
+            if length <= 0 or length > MAX_BODY_BYTES:
+                self._send(413 if length > MAX_BODY_BYTES else 400, {"ok": False, "error": {"code": "bad_body"}})
+                return
+            try:
+                request = json.loads(self.rfile.read(length).decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                self._send(400, {"ok": False, "error": {"code": "bad_json"}})
+                return
+            auth = self.headers.get("Authorization") or ""
+            token = auth[7:].strip() if auth.lower().startswith("bearer ") else None
+            status, body = service.handle(token, str(request.get("op") or ""), request.get("args") or {})
+            self._send(status, body)
+
+    return Handler
+
+
+def serve(service: SessionService, host: str = "127.0.0.1", port: int = 8791) -> ThreadingHTTPServer:
+    """Create (but do not start) the HTTP server."""
+    return ThreadingHTTPServer((host, port), make_handler(service))
+
+
+def main(argv: Optional[list[str]] = None) -> int:
+    from agentloom_runtime.config import load_env
+    from agentloom_runtime.session.tokens import DbAuditSink, DbTokenStore
+
+    parser = argparse.ArgumentParser(prog="agentloom-session-service", description=__doc__.split("\n\n")[0])
+    parser.add_argument("--host", default="127.0.0.1", help="bind address (default 127.0.0.1)")
+    parser.add_argument("--port", type=int, default=8791)
+    args = parser.parse_args(argv)
+    load_env()
+    server = serve(SessionService(DbTokenStore(), DbAuditSink()), args.host, args.port)
+    print(f"agentloom-session-service listening on http://{args.host}:{args.port}", file=sys.stderr)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
