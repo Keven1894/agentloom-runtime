@@ -14,7 +14,7 @@ Three things, and nothing else:
 
 | Piece | What it is |
 |---|---|
-| Eight tables | Sessions, checkpoints, per-host activity, the conversation archive, and its locator |
+| Ten tables | Sessions, checkpoints, per-host activity, the conversation archive and its locator, batch-job traces, workspace aliases, and a query-embedding cache (two more if you run the optional session service) |
 | `agentloom-session` | A console script — the portability floor, since every host can run a shell command |
 | A bootstrap instruction | One line in your agent's rule file telling it to resume first |
 

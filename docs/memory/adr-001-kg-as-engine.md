@@ -106,5 +106,5 @@ expand context; node attributes feed gates and prompt assembly.
 
 ## Related
 
-- [`three-layer-memory-architecture.md`](three-layer-memory-architecture.md)
+- [`memory-architecture.md`](memory-architecture.md)
 - [`kg-sync-and-maintenance.md`](kg-sync-and-maintenance.md)

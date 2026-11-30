@@ -5,7 +5,7 @@
 
 ## Purpose
 
-The three-layer memory model answers what the organization *knows*, what the
+The other three memory tiers ([memory architecture](memory-architecture.md)) answer what the organization *knows*, what the
 team is *doing*, and what was *planned*. None of those answer a question a
 developer asks every morning:
 
@@ -217,9 +217,12 @@ resume, the state was never really in Layer 0.
 
 ## Data model
 
-Five tables plus a locator (`migrations/mysql/004_session_memory.sql`,
-`005_session_transcripts.sql`, `006_session_transcript_index.sql`), then
-additive migrations for listing copy, locale, batch-job traces, and lanes:
+Ten tables, created by `migrations/mysql/004_session_memory.sql` through
+`022_query_embedding_cache.sql` (the core three, then additive migrations for the
+locator, listing copy, locale, batch-job traces, lanes, workspace aliases and the
+query-embedding cache). The optional [session service](session-service.md) adds two
+more (`023_session_service.sql`). The `session_turns` table of early versions was
+dropped in `018`.
 
 | Table | Holds |
 |---|---|
@@ -230,6 +233,9 @@ additive migrations for listing copy, locale, batch-job traces, and lanes:
 | `session_transcript_chunks` | search index over the archive: session-level nodes + overlapping prose windows (human/agent text only). Embeddings optional; lexical search works without them. `locale` (`original` / `en` / `es`) is part of the unique key so translated overlays do not collide with the original. |
 | `session_job_runs` | one invocation of a long-running job over the archive (host, models, filters) |
 | `session_job_items` | per-transcript job state, keyed `(job_kind, transcript_id)`, fingerprinted against the archive body |
+| `session_job_events` | append-only events of a job run (progress, retries, failures), for its trace |
+| `workspace_aliases` | maps an old workspace key to its current one (a renamed or moved remote), resolved one hop, never in a cycle |
+| `query_embedding_cache` | embeddings of recent search queries, so a repeated question does not pay for a second embedding call |
 | `session_job_events` | append-only typed events, monotonic `seq` within a run |
 
 `session_transcripts.presentation_json` (migration 013) is an optional overlay:
@@ -412,5 +418,5 @@ previous ranker's top 5, which is overlap, not relevance, and is no longer used.
 
 - [`memory-reconstruction.md`](memory-reconstruction.md) — the mechanism behind this contract, in diagrams: reconstruction vs. migration, identity derivation, the cross-machine lifecycle, and the retrieval cost ladder.
 - [Effect gating](https://github.com/Keven1894/AgentLoom/blob/main/docs/builder/execution/effect-gating.md) (AgentLoom) — lanes and liveness as deployed, the two banners, and the master/follower execution boundary.
-- [`three-layer-memory-architecture.md`](three-layer-memory-architecture.md) — layers 1–3 and the retrieval router.
+- [`memory-architecture.md`](memory-architecture.md) — the four tiers, the store catalog and federated retrieval.
 - [`kg-sync-and-maintenance.md`](kg-sync-and-maintenance.md) — the file → database sync contract.

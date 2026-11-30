@@ -167,7 +167,7 @@ knowledge-sync/update plan.
 ## Which memory layer gets what
 
 These artifacts do not all belong in the same memory layer (see
-[`../memory/three-layer-memory-architecture.md`](../memory/three-layer-memory-architecture.md)):
+[`../memory/memory-architecture.md`](../memory/memory-architecture.md)):
 
 - **Curated knowledge:** this playbook, stable per-agent architecture docs,
   reusable skills/behaviors distilled from repeated patterns.

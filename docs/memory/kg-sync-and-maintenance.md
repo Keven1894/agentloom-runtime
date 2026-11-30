@@ -134,6 +134,25 @@ A minimal sync surface is three responsibilities:
 3. **Back up + write atomically.** On `--commit`, back up the database first,
    then apply all inserts/updates/deletes inside one transaction.
 
+### Graph sync: `kg_nodes` and `kg_edges`
+
+On `--commit`, the rebuild also syncs the graph structure itself
+(`kg/sync/graph_sync.py`), so the runtime can follow links without reading the
+JSON files:
+
+- **Nodes are versioned, never deleted.** Each node has at most one *current* row
+  (`superseded_at IS NULL`; a generated unique key enforces it). When a node's
+  content hash changes, its current row gets a `superseded_at` timestamp and a new
+  row is inserted with `valid_from` set. A node removed from the JSON graphs is
+  superseded the same way, so history stays queryable. (Stub nodes created for
+  shared documents are preserved.)
+- **Edges are rewritten** from the JSON graphs on every sync, except structural
+  edges (`graph = 'structural'`), which are derived separately.
+- Unchanged nodes (same hash) are skipped.
+
+"Current" therefore means `superseded_at IS NULL`; a query that forgets that
+condition reads history as if it were the present.
+
 ### Validation
 
 A separate read-only validator reports: row coverage vs collected chunks,
@@ -153,5 +172,5 @@ row count, before trusting the layer.
 
 ## Related
 
-- [`three-layer-memory-architecture.md`](three-layer-memory-architecture.md)
+- [`memory-architecture.md`](memory-architecture.md)
 - [`adr-001-kg-as-engine.md`](adr-001-kg-as-engine.md)

@@ -315,7 +315,7 @@ retrieval pipeline that serves them.
 
 | Doc | What it covers |
 |-----|----------------|
-| [`docs/memory/three-layer-memory-architecture.md`](docs/memory/three-layer-memory-architecture.md) | The layered memory model: curated knowledge, management state, and plan/provenance — with a retrieval router and freshness rules. |
+| [`docs/memory/memory-architecture.md`](docs/memory/memory-architecture.md) | The memory model: four tiers (working session, curated knowledge, management state, plan/provenance), a store catalog with a legal set per caller, and federated retrieval. |
 | [`docs/memory/layer-0-session-memory.md`](docs/memory/layer-0-session-memory.md) | Cross-host working-session continuity: checkpoints vs. the transcript archive, why not to write the editor's chat database, the host-neutrality invariants, and the host adapter contract. |
 | [`docs/memory/memory-reconstruction.md`](docs/memory/memory-reconstruction.md) | **Start here for Layer 0.** The mechanism behind cross-machine continuity, in five diagrams: why identity is derived rather than transferred, how the VCS remote becomes a session key, what happens across two machines, and the three-tier retrieval cost ladder. |
 | [`docs/memory/adopting-layer-0.md`](docs/memory/adopting-layer-0.md) | **Mounting Layer 0 on your own agent**, without the CORE schema or any particular editor: install, schema, self-check, the bootstrap instruction, and how to add a reader for a host that is not yet supported. |
