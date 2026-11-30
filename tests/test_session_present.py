@@ -124,10 +124,10 @@ def test_parse_json_object_recovers_dropped_closing_quote():
 
 
 def test_parse_json_object_repairs_invalid_backslash_escapes():
-    raw = r'{"1": "path C:\projects\envistor-data and \env file"}'
+    raw = r'{"1": "path C:\projects\widget and \env file"}'
 
     assert parse_json_object(raw) == {
-        "1": r"path C:\projects\envistor-data and \env file"
+        "1": r"path C:\projects\widget and \env file"
     }
 
 

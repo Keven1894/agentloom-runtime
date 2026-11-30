@@ -44,15 +44,15 @@ def test_get_database_settings_from_database_url(monkeypatch):
 
 
 def _row() -> HybridRow:
-    return HybridRow(["schema", "table", "rows"], ["agentloom_prod", "agent_sessions", 2])
+    return HybridRow(["schema", "table", "rows"], ["example_db", "agent_sessions", 2])
 
 
 def test_row_is_addressable_by_name_and_position():
     row = _row()
-    assert row["schema"] == "agentloom_prod"
-    assert row[0] == "agentloom_prod"
+    assert row["schema"] == "example_db"
+    assert row[0] == "example_db"
     assert row[-1] == 2
-    assert row[0:2] == ("agentloom_prod", "agent_sessions")
+    assert row[0:2] == ("example_db", "agent_sessions")
 
 
 def test_unpacking_a_row_yields_values_not_column_names():
@@ -62,15 +62,15 @@ def test_unpacking_a_row_yields_values_not_column_names():
     to the variables and everything downstream looked plausible.
     """
     schema, table, rows = _row()
-    assert (schema, table, rows) == ("agentloom_prod", "agent_sessions", 2)
-    assert list(_row()) == ["agentloom_prod", "agent_sessions", 2]
+    assert (schema, table, rows) == ("example_db", "agent_sessions", 2)
+    assert list(_row()) == ["example_db", "agent_sessions", 2]
 
 
 def test_row_still_behaves_as_a_mapping():
     row = _row()
     assert "schema" in row, "membership stays key-based: 'is there such a column'"
     assert dict(row) == {
-        "schema": "agentloom_prod",
+        "schema": "example_db",
         "table": "agent_sessions",
         "rows": 2,
     }

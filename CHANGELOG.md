@@ -2,6 +2,45 @@
 
 ## Unreleased
 
+## 0.2.0 — 2026-11-30
+
+Everything since 0.1.0: Layer 0 grew lanes, an archive locator with
+presentation overlays, workspace aliases, a session service, and the framework
+review of November 2026 added effect gating and rewrote the memory documents.
+
+### Added (framework review, November 2026)
+
+- **Effect gating** (`agentloom_runtime.execution`): `RoleResolver` decides once
+  per process whether it is the master of record for an agent, from a registry
+  the deployment supplies; unreachable or unclaimed registry means follower (fail
+  closed); follower can be forced, master cannot. `EffectGate` refuses outbound
+  effects on a follower before any handler runs (`check_tool` at the dispatch
+  boundary, `gated` / `block_if_follower` on the sending code). Extracted from
+  the reference deployment, where it is enforced. See
+  `docs/execution/effect-gating.md`.
+- **Session MCP tool descriptions from configuration**: a deployment words them in
+  `.agentloom/session-tools.json` (or `AGENTLOOM_SESSION_TOOLS`); no deployment
+  edits this package's source any more.
+- README: *Layer 0 in five steps*, including the session-service path.
+
+### Changed (framework review, November 2026)
+
+- **Memory documents**: `memory-architecture.md` (four tiers, store catalog and
+  legal set, federated retrieval) replaces the three-layer model and its
+  single-entry router; the old file is a pointer. Layer 0 docs list all ten
+  tables; identity includes the lane; graph sync and `superseded_at` versioning
+  are documented.
+- **Release scanner** keeps generic rules only; institution, people, host and
+  database patterns load from a private config (`--config` / `OSS_SCAN_CONFIG`).
+  The identity test reads deployment patterns from `AGENTLOOM_DEPLOYMENT_DENYLIST`.
+- Tests use neutral fixtures; no institution names in code, tests or docs.
+
+### Fixed (framework review, November 2026)
+
+- CI's `oss-scan` job had failed on `main` since the session-service merge, on
+  false positives only (CDN `@version` URLs, documented path examples, test
+  fixtures); exact-line allowlist entries make it pass.
+
 ### Fixed
 
 - **Session service tokens and audit use the database clock.** Token creation,

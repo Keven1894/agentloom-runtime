@@ -8,6 +8,7 @@ calls the tool. Autospec moves that failure into the test.
 
 from __future__ import annotations
 
+import json
 import inspect
 from unittest.mock import patch
 
@@ -123,7 +124,7 @@ def test_mcp_session_get_checkpoint_dispatch():
     pack = ResumePack(
         session=SessionRecord(
             session_id="s-1",
-            agent_id="envita-builder",
+            agent_id="example-builder",
             operator_id="alice",
             workspace_key="github.com/acme/widget",
             status="open",
@@ -213,7 +214,7 @@ def test_mcp_session_get_lineage_dispatch():
     lineage = {
         "session": {
             "session_id": "child-123",
-            "agent_id": "envita-builder",
+            "agent_id": "example-builder",
             "operator_id": "alice",
             "workspace_key": "github.com/acme/widget",
             "status": "open",
@@ -224,7 +225,7 @@ def test_mcp_session_get_lineage_dispatch():
         "ancestors": [
             {
                 "session_id": "parent-456",
-                "agent_id": "envita-builder",
+                "agent_id": "example-builder",
                 "operator_id": "alice",
                 "status": "parked",
                 "title": "Parent session",
@@ -350,3 +351,37 @@ def test_search_tool_honours_lexical_only():
 
     embed.assert_not_called()
     assert captured["query_vec"] is None
+
+
+def test_tool_descriptions_come_from_the_deployment_file(tmp_path, monkeypatch):
+    """A deployment words the descriptions in its own file; the runtime's source is never edited."""
+    from agentloom_runtime.session import mcp
+
+    monkeypatch.delenv(mcp.TOOL_DESCRIPTIONS_ENV, raising=False)
+    defaults = {t["name"]: t["description"] for t in mcp.TOOLS}
+    assert mcp.tools_with_overrides(tmp_path) is mcp.TOOLS  # no file: built-ins
+
+    (tmp_path / ".agentloom").mkdir()
+    (tmp_path / ".agentloom" / "session-tools.json").write_text(
+        json.dumps({"session_search": "Search our archive.", "no_such_tool": "ignored"}), encoding="utf-8"
+    )
+    nested = tmp_path / "sub" / "dir"
+    nested.mkdir(parents=True)
+    tools = {t["name"]: t for t in mcp.tools_with_overrides(nested)}
+    assert tools["session_search"]["description"] == "Search our archive."
+    assert tools["session_get_checkpoint"]["description"] == defaults["session_get_checkpoint"]
+    assert "no_such_tool" not in tools
+    assert {t["name"]: t["description"] for t in mcp.TOOLS} == defaults  # module state untouched
+
+    (tmp_path / ".agentloom" / "session-tools.json").write_text("{not json", encoding="utf-8")
+    assert mcp.tools_with_overrides(tmp_path) is mcp.TOOLS  # unreadable file: built-ins (advisory)
+
+
+def test_tool_description_file_from_environment(tmp_path, monkeypatch):
+    from agentloom_runtime.session import mcp
+
+    f = tmp_path / "descriptions.json"
+    f.write_text(json.dumps({"session_get_checkpoint": "Resume point."}), encoding="utf-8")
+    monkeypatch.setenv(mcp.TOOL_DESCRIPTIONS_ENV, str(f))
+    tools = {t["name"]: t for t in mcp.tools_with_overrides()}
+    assert tools["session_get_checkpoint"]["description"] == "Resume point."

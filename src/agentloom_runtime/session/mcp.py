@@ -30,9 +30,7 @@ PROTOCOL_VERSION = "2024-11-05"
 TOOLS: list[dict[str, Any]] = [
     {
         "name": "session_search",
-        # retrieval-catalog:begin tool:session_search
-        "description": "What was said in past Builder sessions. Hybrid search over the redacted transcript archive. Builder-only: the Envita MCP server does not search this store.",
-        # retrieval-catalog:end tool:session_search
+        "description": "What was said in past operator sessions. Hybrid search over the redacted transcript archive. Operator sessions only: a deployed service does not search this store.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -97,9 +95,7 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "session_get_checkpoint",
-        # retrieval-catalog:begin tool:session_get_checkpoint
         "description": "Where this repository's session left off: the last checkpoint, the open plan, and the next action.",
-        # retrieval-catalog:end tool:session_get_checkpoint
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -170,6 +166,47 @@ TOOLS: list[dict[str, Any]] = [
         },
     },
 ]
+
+
+# A deployment may word the tool descriptions for its own catalog (for example to
+# name its other memory stores). It does so in a JSON file it owns, never by
+# editing this module: {"session_search": "...", "session_get_checkpoint": "..."}.
+TOOL_DESCRIPTIONS_ENV = "AGENTLOOM_SESSION_TOOLS"
+TOOL_DESCRIPTIONS_FILE = Path(".agentloom") / "session-tools.json"
+
+
+def _description_file(start: Optional[Path] = None) -> Optional[Path]:
+    override = os.environ.get(TOOL_DESCRIPTIONS_ENV, "").strip()
+    if override:
+        return Path(override)
+    here = Path(start or Path.cwd()).resolve()
+    for candidate in (here, *here.parents):
+        path = candidate / TOOL_DESCRIPTIONS_FILE
+        if path.is_file():
+            return path
+    return None
+
+
+def tools_with_overrides(start: Optional[Path] = None) -> list[dict[str, Any]]:
+    """TOOLS with descriptions replaced from the deployment's file, if any.
+
+    Advisory: a missing or unreadable file leaves the built-in descriptions.
+    Unknown tool names are ignored; only ``description`` can be replaced.
+    """
+    path = _description_file(start)
+    if path is None or not path.is_file():
+        return TOOLS
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return TOOLS
+    if not isinstance(data, dict):
+        return TOOLS
+    out = []
+    for tool in TOOLS:
+        text = data.get(tool["name"])
+        out.append({**tool, "description": text} if isinstance(text, str) and text.strip() else tool)
+    return out
 
 
 def _resolve_workspace(override: Optional[str]) -> str:
@@ -442,7 +479,7 @@ def handle_request(req: dict[str, Any]) -> Optional[dict[str, Any]]:
             "jsonrpc": "2.0",
             "id": req_id,
             "result": {
-                "tools": TOOLS,
+                "tools": tools_with_overrides(),
             },
         }
 

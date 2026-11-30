@@ -8,6 +8,7 @@ separately against a dedicated test database.
 from __future__ import annotations
 
 import json
+import os
 import re
 from pathlib import Path
 from unittest.mock import patch
@@ -110,6 +111,26 @@ def test_session_layer_never_touches_a_hosts_private_chat_store():
             assert token not in source, f"{name} references a private chat store: {token}"
 
 
+def _deployment_denylist() -> re.Pattern[str]:
+    """Generic leak shapes, plus a deployment's own patterns from a private file.
+
+    A public test cannot name the deployment it protects (that would publish the
+    very strings it forbids). A maintainer points AGENTLOOM_DEPLOYMENT_DENYLIST at
+    a file outside the repository: one regular expression per line, ``#`` comments.
+    """
+    patterns = [
+        r"@[\w-]+\.edu\b",                        # institutional email addresses
+        r"\b10\.\d{1,3}\.\d{1,3}\.\d{1,3}\b",          # private network addresses
+    ]
+    extra = os.environ.get("AGENTLOOM_DEPLOYMENT_DENYLIST", "").strip()
+    if extra and Path(extra).is_file():
+        for line in Path(extra).read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if line and not line.startswith("#"):
+                patterns.append(line)
+    return re.compile("|".join(f"(?:{p})" for p in patterns), re.IGNORECASE)
+
+
 def test_session_layer_carries_no_deployment_identity():
     """The public runtime stays framework-only: no institution or instance names.
 
@@ -117,10 +138,7 @@ def test_session_layer_carries_no_deployment_identity():
     hardcoded default is worse than a missing one: it does not fail, it quietly
     reads some other identity's session.
     """
-    forbidden = re.compile(
-        r"fiu\.edu|envita_prod|10\.100\.118\.\d+|envita-\w+|\bbguan\b",
-        re.IGNORECASE,
-    )
+    forbidden = _deployment_denylist()
     for name, source in _sources().items():
         match = forbidden.search(source)
         assert not match, f"{name} leaks deployment-specific identity: {match.group(0)!r}"
@@ -630,11 +648,11 @@ def test_the_fork_guard_does_not_depend_on_the_other_host_being_upgraded():
 
 def test_session_in_use_error_names_the_machine_to_ask_about():
     exc = store.SessionInUseError(
-        "s-1", [{"host": "fiu-gis-center", "last_seen_at": "2026-09-02T19:29:09"}]
+        "s-1", [{"host": "host-a", "last_seen_at": "2026-09-02T19:29:09"}]
     )
-    assert "fiu-gis-center" in str(exc)
+    assert "host-a" in str(exc)
     assert "s-1" in str(exc)
-    assert exc.hosts[0]["host"] == "fiu-gis-center"
+    assert exc.hosts[0]["host"] == "host-a"
 
 
 def test_agent_id_resolves_from_the_repository_env_file(tmp_path, monkeypatch, capsys):
@@ -677,14 +695,14 @@ def test_cli_render_tree_node():
 
     root = {
         "session_id": "11111111-0000-0000-0000-000000000000",
-        "agent_id": "envita-builder",
+        "agent_id": "example-builder",
         "operator_id": "alice",
         "status": "parked",
         "title": "Root task",
         "children": [
             {
                 "session_id": "22222222-0000-0000-0000-000000000000",
-                "agent_id": "envita-builder",
+                "agent_id": "example-builder",
                 "operator_id": "alice",
                 "status": "open",
                 "title": "Child continuation",
@@ -801,7 +819,7 @@ def _resume_sql(peek: bool) -> list[str]:
     conn = _RecordingConn()
     with patch("agentloom_runtime.session.store.connect", return_value=conn):
         store.resume(
-            "envita-builder",
+            "example-builder",
             "alice",
             "github.com/acme/widget",
             host=HostContext(
@@ -827,7 +845,7 @@ def test_a_normal_resume_still_records_this_host():
     conn = _RecordingConn()
     row = {
         "session_id": "s-1",
-        "agent_id": "envita-builder",
+        "agent_id": "example-builder",
         "operator_id": "alice",
         "workspace_key": "github.com/acme/widget",
         "lane": "default",
@@ -847,7 +865,7 @@ def test_a_normal_resume_still_records_this_host():
     conn.fetchone = lambda: row if "agent_sessions" in conn.sql[-1] else None  # type: ignore[method-assign]
     with patch("agentloom_runtime.session.store.connect", return_value=conn):
         store.resume(
-            "envita-builder",
+            "example-builder",
             "alice",
             "github.com/acme/widget",
             host=HostContext(

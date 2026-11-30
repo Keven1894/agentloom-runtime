@@ -4,7 +4,7 @@ help:
 	@echo "AgentLoom Runtime targets:"
 	@echo "  install  - pip install -e .[dev]"
 	@echo "  test     - run pytest"
-	@echo "  scan     - OSS internal-info scan (requires envistor-data scanner)"
+	@echo "  scan     - OSS internal-info scan (generic rules; private patterns via OSS_SCAN_CONFIG)"
 
 install:
 	pip install -e .[dev]

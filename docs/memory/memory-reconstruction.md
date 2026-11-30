@@ -114,7 +114,7 @@ graph LR
 
     KEY["<b>workspace_key</b><br/>github.com/acme/widget<br/><br/>same on all three"]
 
-    TRIPLE["<b>Session identity</b><br/>( agent_id, operator_id, workspace_key )<br/><br/>SHA256 → <b>open_key</b><br/><i>the database enforces at most one<br/>open session per identity</i>"]
+    TRIPLE["<b>Session identity</b><br/>( agent_id, operator_id, workspace_key, lane )<br/><br/>SHA256 → <b>open_key</b><br/><i>the database enforces at most one<br/>open session per identity and lane</i>"]
 
     EXCL["<b>Never part of identity</b><br/><br/>✖ filesystem path &nbsp;&nbsp; ✖ hostname<br/>✖ IDE name &nbsp;&nbsp; ✖ OS / architecture<br/><br/><i>kept as write-only provenance hints.<br/>A test fails if any of them appears<br/>in a lookup predicate or index.</i>"]
 
@@ -420,7 +420,7 @@ judgement go in `session_job_*`. The deployment-repo specification is
 ## Related
 
 - [`layer-0-session-memory.md`](layer-0-session-memory.md) — the Layer 0 contract: host-neutrality invariants, data model, host adapter conformance checklist.
-- [`three-layer-memory-architecture.md`](three-layer-memory-architecture.md) — layers 1–3 and the retrieval router.
+- [`memory-architecture.md`](memory-architecture.md) — the four tiers, the store catalog and federated retrieval.
 - [`kg-sync-and-maintenance.md`](kg-sync-and-maintenance.md) — the file → database sync contract for curated knowledge.
 
 ### Reproducing the diagrams
