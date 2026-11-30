@@ -22,7 +22,6 @@ from agentloom_runtime.session.tokens import (
     SCOPE_AGENT,
     DbTokenStore,
     TokenStore,
-    expiry_from_days,
 )
 
 
@@ -31,7 +30,8 @@ def _issue(tokens: TokenStore, args: argparse.Namespace) -> int:
     unknown = scopes - KNOWN_SCOPES
     if unknown:
         raise SystemExit(f"error: unknown scope(s): {', '.join(sorted(unknown))}")
-    plaintext, row = tokens.issue(args.agent, scopes, expiry_from_days(args.expires_days), args.note)
+    # Expiry is computed by the token store's clock (the database), not this machine's.
+    plaintext, row = tokens.issue(args.agent, scopes, note=args.note, expires_days=args.expires_days)
     _print_new(plaintext, row.public(), args.json)
     return 0
 
@@ -42,7 +42,11 @@ def _rotate(tokens: TokenStore, args: argparse.Namespace) -> int:
         raise SystemExit(f"error: no token {args.token_id}")
     # Issue first, then revoke: a failure in between leaves two valid tokens
     # (recoverable), never zero (locks the agent out).
-    plaintext, row = tokens.issue(old.agent_id, old.scopes, expiry_from_days(args.expires_days) or old.expires_at, old.note)
+    if args.expires_days:
+        plaintext, row = tokens.issue(old.agent_id, old.scopes, note=old.note, expires_days=args.expires_days)
+    else:
+        # Keep the old absolute expiry; it was written with the store's clock.
+        plaintext, row = tokens.issue(old.agent_id, old.scopes, expires_at=old.expires_at, note=old.note)
     tokens.revoke(old.token_id)
     _print_new(plaintext, row.public() | {"replaces": old.token_id}, args.json)
     return 0

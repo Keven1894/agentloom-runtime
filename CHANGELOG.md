@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+### Fixed
+
+- **Session service tokens and audit use the database clock.** Token creation,
+  expiry, revocation and last use, and audit timestamps, were written with the
+  clock of whichever process ran the code. The service, the admin CLI and the
+  database can be in different time zones. In a deployment where the service
+  container ran on UTC and the database and operator on local time, tokens
+  expired five hours early and last-used and audit times were five hours ahead
+  of the session tables.
+
+  Every time column is now written with `CURRENT_TIMESTAMP`. Expiry uses
+  `DATE_ADD(CURRENT_TIMESTAMP, INTERVAL n DAY)`, and expiry is judged against
+  the database clock read with the token row. This is the same convention the
+  session store already follows.
+
+  `TokenStore.issue` takes `expires_days`, and `expiry_from_days` is removed.
+  Rows written before this fix keep their skewed times.
+
 ### Added
 
 - **Session service** — remote session memory without database credentials
