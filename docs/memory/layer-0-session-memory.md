@@ -411,7 +411,6 @@ previous ranker's top 5, which is overlap, not relevance, and is no longer used.
 ## Related
 
 - [`memory-reconstruction.md`](memory-reconstruction.md) — the mechanism behind this contract, in diagrams: reconstruction vs. migration, identity derivation, the cross-machine lifecycle, and the retrieval cost ladder.
-- Envita companion: `docs/architecture/memory/multi-host-concurrency-and-the-execution-boundary.md` in the deployment repository — lanes and liveness as deployed, the two banners, and the master/follower execution boundary.
-- Envita companion: `docs/architecture/memory/layer-0-archive-presentation-and-job-trace.md` in the deployment repository — overlay shape, locale index, job-trace tables, translator vs. independent reviewer.
+- [Effect gating](https://github.com/Keven1894/AgentLoom/blob/main/docs/builder/execution/effect-gating.md) (AgentLoom) — lanes and liveness as deployed, the two banners, and the master/follower execution boundary.
 - [`three-layer-memory-architecture.md`](three-layer-memory-architecture.md) — layers 1–3 and the retrieval router.
 - [`kg-sync-and-maintenance.md`](kg-sync-and-maintenance.md) — the file → database sync contract.

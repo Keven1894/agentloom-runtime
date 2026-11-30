@@ -116,7 +116,7 @@ def test_ui_api_identity():
     fake = HostContext(
         host_hint="GISBG",
         ide_hint="cursor",
-        workspace_path_hint=r"C:\projects\envistor-data",
+        workspace_path_hint=r"C:\projects\widget",
     )
     with patch(
         "agentloom_runtime.session.ui.server.detect_host_context",

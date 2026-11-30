@@ -5,7 +5,7 @@ answers *where did we leave off in this repository*, from any checkout, in any
 host. This guide is for someone who wants that for their own agent and has no
 interest in the rest of this runtime.
 
-You do not need the CORE schema, an Envita deployment, or any particular editor.
+You do not need the CORE schema, any particular deployment, or any particular editor.
 The reference deployment itself runs Layer 0 with no CORE tables at all.
 
 ## What you are installing

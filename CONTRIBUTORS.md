@@ -2,7 +2,7 @@
 
 ## Core maintainer
 
-**Dr. Boyuan (Keven) Guan** — Florida International University, Library & GIS Center  
+**Dr. Boyuan (Keven) Guan**  
 <bguan@fiu.edu>
 
 Independently maintained research software. Production RDM context: companion to
@@ -20,8 +20,6 @@ library (see [AgentLoom CONTRIBUTORS](https://github.com/Keven1894/AgentLoom/blo
 
 ### Dr. Wencong Cui
 
-- **Affiliation:** Florida International University, GIS Center
-- **Email:** <wecui@fiu.edu>
 - **Contributions:** UCGIS 2026 workshop co-organization; geospatial library integration in agentic workflows; hands-on workshop materials
 
 ---

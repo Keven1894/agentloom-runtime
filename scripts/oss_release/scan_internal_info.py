@@ -2,9 +2,11 @@
 """Open-source pre-release internal-information scanner.
 
 Scans a directory tree for internal / sensitive markers that must not leak into
-a public release: private IPs, institutional identifiers (FIU/EnviStor),
-personal names + emails, local filesystem paths, internal DB/host names, and
-credential-shaped strings.
+a public release: private IPs, email addresses, local filesystem paths and
+credential-shaped strings. Institution names, people's names, internal hosts and
+database names are deployment-specific: they belong in a private config file
+(--config FILE, or the OSS_SCAN_CONFIG environment variable) that is never
+committed to a public repository, because listing them would publish them.
 
 This is the automated half of the OSS review gate. A human still signs off on
 the residual findings, but every release candidate must pass this first.
@@ -18,7 +20,9 @@ Options:
                       starting with '#' are comments). Matches whose full line
                       contains an allowlisted substring are downgraded to
                       'allowlisted' and do not fail the gate.
-    --config FILE     JSON file overriding/extending the default rule set.
+    --config FILE     JSON file overriding/extending the default rule set
+                      ({"add": [{id, severity, pattern, description}], "disable": [ids]}).
+                      Defaults to $OSS_SCAN_CONFIG when set.
     --warn-only       Always exit 0 (report only; do not fail the gate).
 
 Exit code:
@@ -33,6 +37,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import sys
 from dataclasses import dataclass, field
@@ -67,29 +72,13 @@ DEFAULT_RULES: list[tuple[str, str, str, str]] = [
      "Private 192.168.0.0/16 IP address"),
     ("private-ip-172", BLOCK, r"\b172\.(1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}\b",
      "Private 172.16.0.0/12 IP address"),
-    ("internal-host", BLOCK, r"\b[\w.-]*\.fiu\.edu\b",
-     "fiu.edu internal hostname"),
-    # --- Institutional identity ---------------------------------------------
-    ("fiu", WARN, r"\bFIU\b", "FIU institutional reference"),
-    ("gis-center", WARN, r"\bGIS Center\b", "GIS Center reference"),
-    ("envistor", WARN, r"\bEnvi[Ss]tor\b", "EnviStor project name"),
-    ("dataverse-fiu", BLOCK, r"dataverse\.fiu\.edu",
-     "FIU Dataverse instance URL"),
-    # --- People (emails + named individuals) --------------------------------
+    # --- People ----------------------------------------------------------------
     ("email", BLOCK, r"\b[\w.+-]+@[\w-]+\.[\w.-]+\b", "Email address"),
-    ("person-name", WARN,
-     r"\b(Keven|Boyuan|bguan|Hong|Wencong|Taylor|Jennifer Fu|Jason Liu|"
-     r"Leonardo Bobadilla|Sonia Santana|Rebecca Bakke|Mike Kirgan)\b",
-     "Named individual"),
     # --- Local filesystem paths ---------------------------------------------
     ("win-drive-path", BLOCK, r"[A-Za-z]:\\\\?(?:projects|Users|__gann__)",
      "Windows local filesystem path"),
     ("repo-abs-path", WARN, r"[Cc]:[\\/]projects[\\/]",
      "Absolute developer repo path"),
-    # --- Internal data stores -----------------------------------------------
-    ("db-prod", WARN, r"\benvita_prod\b", "Production database name"),
-    ("db-sqlite", WARN, r"\benvita\.db\b", "SQLite runtime DB filename"),
-    ("s3-bucket", WARN, r"\benvistor-osdf\b", "Internal S3 bucket name"),
     # --- Credential-shaped strings ------------------------------------------
     ("assigned-secret", BLOCK,
      r"(?i)\b(secret|password|passwd|access[_-]?key|api[_-]?key|token)\b\s*"
@@ -189,7 +178,8 @@ def main(argv: list[str]) -> int:
         print(f"error: path not found: {root}", file=sys.stderr)
         return 2
 
-    rules = Ruleset.build(Path(args.config).resolve() if args.config else None)
+    config = args.config or os.environ.get("OSS_SCAN_CONFIG", "").strip() or None
+    rules = Ruleset.build(Path(config).resolve() if config else None)
     allowlist = load_allowlist(Path(args.allowlist).resolve() if args.allowlist else None)
 
     all_findings: list[Finding] = []

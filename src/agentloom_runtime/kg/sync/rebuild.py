@@ -5,7 +5,7 @@ Rebuild the ``knowledge_embeddings`` table from the current file tree.
 One-way sync: files are the authoring source, the embedding table is the
 execution source consumed by ``search_kg()`` at MCP runtime.
 
-Design (Phase 2 of 2026-04-16 Envita repo optimization plan):
+Design:
 
     1. Walk ``agents/knowledge-graphs/*.json`` for node metadata
        (domain-behaviors, domain-skills, domain-docs, builder-knowledge,

@@ -119,14 +119,14 @@ def test_hybrid_rank_spanish_query_prefers_spanish_overlay_window():
             "transcript_id": "t1",
             "granularity": "window",
             "locale": "original",
-            "content": "FIU Libraries frontier model API budget of seven thousand six hundred dollars",
+            "content": "Library frontier model API budget of seven thousand six hundred dollars",
         },
         {
             "id": "es",
             "transcript_id": "t1",
             "granularity": "window",
             "locale": "es",
-            "content": "Presupuesto de API de modelos frontier para las bibliotecas de FIU, siete mil seiscientos dolares",
+            "content": "Presupuesto de API de modelos frontier para las bibliotecas, siete mil seiscientos dolares",
         },
     ]
     ranked = hybrid_rank("presupuesto bibliotecas frontier", items, limit=8)

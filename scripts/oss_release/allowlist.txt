@@ -13,9 +13,6 @@
 # 10.0.0.0                     # documented CIDR example, not a real host
 
 # --- Confirmed-OK public strings ---------------------------------------------
-# Author attribution in the LICENSE copyright line (intentional, public):
-Copyright (c) 2025-2026 Dr. Boyuan (Keven) Guan, FIU Library & GIS Center
-bguan@fiu.edu
 
 # --- Session memory (Layer 0) documentation examples --------------------------
 # SCP-style Git remotes look like email addresses to the scanner. These are
@@ -45,3 +42,17 @@ ghp_aBcDeFgHiJkLmNoPqRsTuVwXyZ012345
 xoxb-1234567890-abcdefghij
 AKIAIOSFODNN7EXAMPLE
 mysql://admin:sup3rSecret@db.example.org
+
+# --- Added 2026-11-30 (v0.2.0): false positives that kept CI's oss-scan red ----
+# CDN script URLs: the "@<version>" in an npm CDN path is not an email address.
+cdn.jsdelivr.net/npm/
+# Docstrings that explain how hosts encode Windows paths (illustrations, not real checkouts):
+Qwen copies Windows paths and markdown (``C:\\projects``, ``\\env``) into
+replaced by ``-`` — ``C:\\Users\\dev`` becomes ``C--Users-dev``. Unlike Cursor's
+``C:\\Users\\dev`` becomes ``C--Users-dev``; ``/home/dev/widget`` becomes
+# Test fixtures: a fake password that the migration test asserts is never printed,
+# and an unreachable DSN fragment; the fictional checkout path used across tests.
+secret = "hunter2-do-not-print"
+assert "someone@127.0.0.1:1/nope" in out.out
+path C:\projects\widget and \env file
+workspace_path_hint=r"C:\projects\widget",
