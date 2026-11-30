@@ -32,6 +32,25 @@ python -m venv .venv
 
 Or with Make: `make install && make test`
 
+### Layer 0 in five steps (resume where you left off, on any machine)
+
+1. **Install** (above), in any repository you work on with an agent.
+2. **Connect**, in that repository's `.env` (never committed), choosing one:
+   - **a team session service** (no database credentials on your machine):
+     `AGENTLOOM_SESSION_URL=https://...` and your personal
+     `AGENTLOOM_SESSION_TOKEN=...` from whoever runs the service;
+   - **your own MySQL 8 database**: the `AGENTLOOM_DB_*` variables under
+     *Configure connection* below, then `agentloom-session init` once.
+3. **Name the agent**: `AGENTLOOM_AGENT_ID=my-agent` in the same `.env`.
+4. **Check**: `agentloom-session doctor` exits non-zero and names the cause if
+   anything is missing.
+5. **Use it**: `agentloom-session resume` at the start of a session (the first time
+   it reports that there is no previous session, which is normal) and
+   `agentloom-session checkpoint --next "..."` before you stop. To have every
+   coding assistant run `resume` first, put that instruction in one source file
+   and generate the per-editor rule files with `agentloom-hostrules sync`
+   (see *Cross-host session memory* below).
+
 ### Database
 
 Configure the connection (below), then install the schema (MySQL 8+):
@@ -291,6 +310,7 @@ print(report.overall_status)
 |--------|---------|
 | `agentloom_runtime.db` | MySQL connection adapter |
 | `agentloom_runtime.session` | Layer 0 working-session memory: cross-host, IDE-independent resume |
+| `agentloom_runtime.execution` | Execution boundaries: effect gating (only the master of record produces outbound effects) |
 | `agentloom_runtime.hostrules` | One bootstrap instruction generated into every host's rule file |
 | `agentloom_runtime.memory` | In-process embedding indexes + RRF joint retrieval |
 | `agentloom_runtime.kg` | Semantic KG search + file→DB sync pipeline |
@@ -315,6 +335,7 @@ retrieval pipeline that serves them.
 
 | Doc | What it covers |
 |-----|----------------|
+| [`docs/execution/effect-gating.md`](docs/execution/effect-gating.md) | Effect gating: any number of running copies may serve reads; only the master of record produces outbound effects. |
 | [`docs/memory/memory-architecture.md`](docs/memory/memory-architecture.md) | The memory model: four tiers (working session, curated knowledge, management state, plan/provenance), a store catalog with a legal set per caller, and federated retrieval. |
 | [`docs/memory/layer-0-session-memory.md`](docs/memory/layer-0-session-memory.md) | Cross-host working-session continuity: checkpoints vs. the transcript archive, why not to write the editor's chat database, the host-neutrality invariants, and the host adapter contract. |
 | [`docs/memory/memory-reconstruction.md`](docs/memory/memory-reconstruction.md) | **Start here for Layer 0.** The mechanism behind cross-machine continuity, in five diagrams: why identity is derived rather than transferred, how the VCS remote becomes a session key, what happens across two machines, and the three-tier retrieval cost ladder. |
