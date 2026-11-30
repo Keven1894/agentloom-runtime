@@ -31,17 +31,17 @@ __all__ = [
     "split_pieces",
 ]
 
-DEFAULT_MODEL = "qwen3:32b"
-DEFAULT_TIMEOUT = 240
+DEFAULT_MODEL = "gpt-oss:20b"
+DEFAULT_TIMEOUT = 360
 DEFAULT_RETRIES = 4
 DEFAULT_BATCH_CHARS = 1000
 
-# The gateway aborts a backend attempt at 180s. Measured generation on Spark is
-# 20.8 tok/s at the tenth percentile, so anything allowed to reach ~3700 tokens
-# times out by construction, and three of those in a row take the whole backend
-# offline. Cap the completion well under that ceiling and keep one request's
-# source text small enough that the cap is never the binding constraint.
-MAX_COMPLETION_TOKENS = 2048
+# gpt-oss still writes a thinking trace when think is false. A short Chinese
+# technical batch used about 2000 completion tokens before the JSON finished
+# (2026-10-16). The gateway per-attempt timeout is 420s. At 16-way this model
+# decodes about 17 tok/s, so 4096 tokens is about 240s. Keep the client timeout
+# above that and the source batch small.
+MAX_COMPLETION_TOKENS = 4096
 PIECE_CHARS = 1000
 
 CJK = re.compile(r"[\u3400-\u9fff]")
