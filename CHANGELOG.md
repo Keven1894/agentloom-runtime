@@ -3,6 +3,12 @@
 ## Unreleased
 
 ### Added
+- **Host rules: sections, per-target sources, headings, `check --diff`.** A target may
+  take its own `source`, project one `section` (between `<!-- BEGIN-NAME -->` and
+  `<!-- END-NAME -->`; the header records `section-sha1`, equal to AgentLoom's
+  `prompt_version`), and start with a `heading`. `agentloom-hostrules check --diff`
+  prints what `sync` would change. This lets AgentLoom retire its single-purpose
+  `sync_clinerules`.
 - **Local SQLite store for working-session memory** (`AGENTLOOM_DB_DRIVER=sqlite`, or
   `DATABASE_URL=sqlite:///path`; default `.agentloom/local.db`, git-ignored on
   creation). Covers open, resume, checkpoint, park, lanes, the fork guard,
@@ -37,6 +43,12 @@
   for a second store.
 
 ### Changed
+- **Host rules rebase relative links** so they resolve from the generated file's folder
+  (a link from `agents/BOOTSTRAP.md` to `CHECKLIST.md` becomes `agents/CHECKLIST.md` in
+  `AGENTS.md`). URLs, anchors, root-absolute links and links that leave the repository
+  are kept. A source without relative links renders exactly as before;
+  `"rebase_links": false` restores verbatim copying. On the reference deployment this
+  fixes two links that were broken in its generated rule files.
 - The three session updates that should mark activity (checkpoint, park/close,
   the park done by a fork) set `updated_at` explicitly. On MySQL this is what
   `ON UPDATE` already did, and the column keeps that clause as a safety net.

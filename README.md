@@ -304,11 +304,15 @@ instruction once and generate each host's rule file from it:
 
 ```bash
 agentloom-hostrules sync     # one source -> AGENTS.md, editor rule files, …
-agentloom-hostrules check    # fail if any drifted (CI / pre-commit)
+agentloom-hostrules check    # fail if any drifted (CI / pre-commit); --diff shows the change
 ```
 
 A target is a path plus optional front matter, so supporting a new IDE is a
-manifest entry rather than a code change.
+manifest entry rather than a code change. A target may also take its own
+`source`, project one `section` of it (the text between `<!-- BEGIN-NAME -->` and
+`<!-- END-NAME -->`, stamped with its `section-sha1`), and start with a `heading`.
+Relative links are rebased so they still resolve from where the generated file
+sits (`"rebase_links": false` copies them verbatim).
 
 How this works and why it is shaped this way, in five diagrams:
 [`docs/memory/memory-reconstruction.md`](docs/memory/memory-reconstruction.md).
