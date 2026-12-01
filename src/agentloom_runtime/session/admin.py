@@ -90,6 +90,12 @@ def main(argv: Optional[list[str]] = None, tokens: Optional[TokenStore] = None) 
     args = parser.parse_args(argv)
     if tokens is None:
         load_env()
+        from agentloom_runtime.db import get_database_settings
+
+        if get_database_settings().driver != "mysql":
+            print("session service tokens live in MySQL; the local SQLite store has none.",
+                  file=sys.stderr)
+            return 2
         tokens = DbTokenStore()
 
     if args.action == "issue":

@@ -314,6 +314,13 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--port", type=int, default=8791)
     args = parser.parse_args(argv)
     load_env()
+    from agentloom_runtime.db import get_database_settings
+
+    if get_database_settings().driver != "mysql":
+        print("agentloom-session-service needs MySQL: it serves many hosts, and the local "
+              "SQLite store is single-user. Set AGENTLOOM_DB_* (or DATABASE_URL=mysql://...).",
+              file=sys.stderr)
+        return 2
     server = serve(SessionService(DbTokenStore(), DbAuditSink()), args.host, args.port)
     print(f"agentloom-session-service listening on http://{args.host}:{args.port}", file=sys.stderr)
     try:

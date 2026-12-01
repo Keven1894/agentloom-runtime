@@ -3,6 +3,16 @@
 ## Unreleased
 
 ### Added
+- **Local SQLite store for working-session memory** (`AGENTLOOM_DB_DRIVER=sqlite`, or
+  `DATABASE_URL=sqlite:///path`; default `.agentloom/local.db`, git-ignored on
+  creation). Covers open, resume, checkpoint, park, lanes, the fork guard,
+  workspace aliases, lineage and decisions, with WAL and foreign keys on. Schema:
+  `migrations/sqlite/0001_session_core.sql` (the current session tables in one
+  file), applied by `agentloom-session init` with the same ledger.
+- `agentloom_runtime.db.dialect`: the SQL that differs between MySQL and SQLite
+  (clock, time windows, `GREATEST`, upserts, table probes) in one place.
+- Behaviour tests on real databases (`tests/test_session_store_backends.py`): SQLite
+  always, MySQL when `AGENTLOOM_TEST_MYSQL_URL` names a disposable database.
 - **Instance manifest** (`.agentloom/instance.json`) support in `kg.paths`:
   `find_manifest`, `load_manifest` (checks `schema_version` and the `kg` fields and
   refuses an unusable file with a reason), `kg_files`, `kg_file`. The instance
@@ -14,10 +24,15 @@
   names from the manifest, so one instance passes both AgentLoom's validators and
   this runtime's sync.
 
-### Unchanged
-- Without a manifest, behaviour is identical: checked on the reference
-  instance: the same 785 chunks (ids, sources, lengths), 791 graph nodes,
-  920 edges and 7/7 schema results before and after.
+### Changed
+- The three session updates that should mark activity (checkpoint, park/close,
+  the park done by a fork) set `updated_at` explicitly. On MySQL this is what
+  `ON UPDATE` already did, and the column keeps that clause as a safety net.
+  Parking a session that is already parked still returns False.
+- The transcript archive, batch-job traces, the session service and its admin
+  command refuse a SQLite store with a message naming what to configure instead;
+  `checkpoint` skips citing a transcript there rather than failing. `doctor` shows
+  the SQLite file and skips the MySQL-only vector-sidecar check.
 
 ### Fixed
 - **`agentloom-session init` works from a normal `pip install`.** The SQL
@@ -31,6 +46,15 @@
 - Unreachable SQLite branches in `kg/sync/rebuild.py` (table DDL, upsert, file
   backup, `describe_db_target`). The runtime is MySQL-only; SQLite support is
   planned through a dialect layer, not these remnants. MySQL behaviour is unchanged.
+
+### Unchanged
+- Without a manifest, behaviour is identical: checked on the reference
+  instance: the same 785 chunks (ids, sources, lengths), 791 graph nodes,
+  920 edges and 7/7 schema results before and after.
+
+### Verified
+- The same behaviour tests pass on MySQL with the code before and after this
+  change (disposable MySQL 8.4), and on SQLite.
 
 ## 0.2.0 — 2026-11-30
 

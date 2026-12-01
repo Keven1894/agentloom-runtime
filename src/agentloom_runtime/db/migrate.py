@@ -38,6 +38,7 @@ from pathlib import Path
 from typing import Iterable, Optional
 
 from agentloom_runtime.db import connect
+from agentloom_runtime.db import dialect as sql_dialect
 
 __all__ = [
     "GROUPS",
@@ -45,6 +46,7 @@ __all__ = [
     "Migration",
     "MIGRATIONS",
     "MigrationState",
+    "SQLITE_MIGRATIONS",
     "apply_migrations",
     "migrations_dir",
     "pending",
@@ -93,6 +95,16 @@ MIGRATIONS: tuple[Migration, ...] = (
     Migration("023_session_service.sql", "session", "session service tokens and audit trail"),
 )
 
+# The local SQLite store: the current session-core schema in one file (SQLite
+# cannot replay the MySQL history). Same ledger, same rules.
+SQLITE_MIGRATIONS: tuple[Migration, ...] = (
+    Migration("0001_session_core.sql", "session", "Layer 0 sessions, checkpoints, lanes, hosts, aliases"),
+)
+
+
+def _migrations_for(dialect: str) -> tuple[Migration, ...]:
+    return SQLITE_MIGRATIONS if dialect == sql_dialect.SQLITE else MIGRATIONS
+
 
 @dataclass(frozen=True)
 class MigrationState:
@@ -104,7 +116,7 @@ class MigrationState:
     baseline: bool = False
 
 
-def migrations_dir() -> Path:
+def migrations_dir(dialect: str = sql_dialect.MYSQL) -> Path:
     """Locate the bundled SQL.
 
     ``AGENTLOOM_MIGRATIONS_DIR`` wins (for SQL kept somewhere else). Otherwise use
@@ -112,11 +124,13 @@ def migrations_dir() -> Path:
     which is present in both a wheel and an editable install. The repository-root
     layout from releases before 0.3.0 is the last fallback.
     """
+    here = Path(__file__).resolve()
+    if dialect == sql_dialect.SQLITE:
+        return here.parent.parent / "migrations" / "sqlite"
+
     override = os.environ.get("AGENTLOOM_MIGRATIONS_DIR")
     if override:
         return Path(override)
-
-    here = Path(__file__).resolve()
     packaged = here.parent.parent / "migrations" / "mysql"
     if packaged.is_dir():
         return packaged
@@ -208,23 +222,39 @@ def _checksum(text: str) -> str:
     return hashlib.sha256(text.replace("\r\n", "\n").encode("utf-8")).hexdigest()
 
 
-def _read(migration: Migration) -> Optional[str]:
-    path = migrations_dir() / migration.filename
+def _read(migration: Migration, dialect: str = sql_dialect.MYSQL) -> Optional[str]:
+    path = migrations_dir(dialect) / migration.filename
     try:
         return path.read_text(encoding="utf-8")
     except OSError:
         return None
 
 
-def _selected(group: Optional[str]) -> tuple[Migration, ...]:
+def _selected(group: Optional[str], dialect: str = sql_dialect.MYSQL) -> tuple[Migration, ...]:
+    migrations = _migrations_for(dialect)
     if group is None:
-        return MIGRATIONS
+        return migrations
     if group not in GROUPS:
         raise ValueError(f"unknown group {group!r}; expected one of {', '.join(GROUPS)}")
-    return tuple(m for m in MIGRATIONS if m.group == group)
+    return tuple(m for m in migrations if m.group == group)
 
 
 def ensure_ledger(conn) -> None:
+    if sql_dialect.of(conn) == sql_dialect.SQLITE:
+        conn.execute(
+            f"""
+            CREATE TABLE IF NOT EXISTS {LEDGER_TABLE} (
+              filename   TEXT NOT NULL PRIMARY KEY,
+              group_name TEXT NOT NULL,
+              checksum   TEXT NOT NULL,
+              applied_at AL_DATETIME_TEXT NOT NULL
+                         DEFAULT (strftime('%Y-%m-%d %H:%M:%f', 'now', 'localtime')),
+              baseline   INTEGER NOT NULL DEFAULT 0
+            )
+            """
+        )
+        conn.commit()
+        return
     conn.execute(
         f"""
         CREATE TABLE IF NOT EXISTS `{LEDGER_TABLE}` (
@@ -243,7 +273,7 @@ def ensure_ledger(conn) -> None:
 
 def _ledger_rows(conn) -> dict[str, dict]:
     rows = conn.execute(
-        f"SELECT filename, checksum, applied_at, baseline FROM `{LEDGER_TABLE}`"
+        f"SELECT filename, checksum, applied_at, baseline FROM {LEDGER_TABLE}"
     ).fetchall()
     return {
         row["filename"]: {
@@ -262,9 +292,10 @@ def status(group: Optional[str] = None, conn=None) -> list[MigrationState]:
     try:
         ensure_ledger(conn)
         recorded = _ledger_rows(conn)
+        dialect = sql_dialect.of(conn)
         out: list[MigrationState] = []
-        for migration in _selected(group):
-            text = _read(migration)
+        for migration in _selected(group, dialect):
+            text = _read(migration, dialect)
             entry = recorded.get(migration.filename)
             if text is None:
                 state = "missing"
@@ -316,7 +347,8 @@ def apply_migrations(
     own = conn is None
     conn = conn or connect()
     actions: list[tuple[str, str]] = []
-    selected = _selected(group)
+    dialect = sql_dialect.of(conn)
+    selected = _selected(group, dialect)
 
     if through:
         stop = next(
@@ -337,10 +369,10 @@ def apply_migrations(
                 actions.append((migration.filename, "skipped"))
                 continue
 
-            text = _read(migration)
+            text = _read(migration, dialect)
             if text is None:
                 raise FileNotFoundError(
-                    f"{migration.filename} not found in {migrations_dir()}. "
+                    f"{migration.filename} not found in {migrations_dir(dialect)}. "
                     "Set AGENTLOOM_MIGRATIONS_DIR if the SQL lives elsewhere."
                 )
 
@@ -349,7 +381,7 @@ def apply_migrations(
                     conn.execute(statement)
 
             conn.execute(
-                f"INSERT INTO `{LEDGER_TABLE}` (filename, group_name, checksum, baseline) "
+                f"INSERT INTO {LEDGER_TABLE} (filename, group_name, checksum, baseline) "
                 "VALUES (?, ?, ?, ?)",
                 [migration.filename, migration.group, _checksum(text), 1 if baseline else 0],
             )

@@ -1,4 +1,4 @@
-"""Database adapter for AgentLoom runtime services (MySQL via PyMySQL)."""
+"""Database adapter for AgentLoom runtime services (MySQL via PyMySQL, or local SQLite)."""
 
 from agentloom_runtime.db.adapter import (
     DatabaseSettings,

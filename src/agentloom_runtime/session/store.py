@@ -25,6 +25,7 @@ from functools import lru_cache
 from typing import Any, Optional
 
 from agentloom_runtime.db import connect
+from agentloom_runtime.db import dialect as sql
 from agentloom_runtime.session.identity import DEFAULT_LANE, HostContext
 from agentloom_runtime.session.index import (
     ArchiveHit,
@@ -147,6 +148,12 @@ def as_naive_datetime(value: Any) -> Optional[datetime]:
 def _iso(value: Any) -> Optional[str]:
     if value is None:
         return None
+    if isinstance(value, str):
+        # A computed timestamp from the SQLite store ('YYYY-MM-DD HH:MM:SS.fff').
+        try:
+            return datetime.fromisoformat(value).isoformat()
+        except ValueError:
+            return value
     return value.isoformat() if hasattr(value, "isoformat") else str(value)
 
 
@@ -327,13 +334,15 @@ def _touch_host(conn: Any, session_id: str, host: HostContext) -> None:
     only moves when a host actually does something — the lesson 012 learned
     about letting the server stamp a column behind the application's back.
     """
+    d = sql.of(conn)
+    now = sql.now(d)
     conn.execute(
-        """
+        f"""
         INSERT INTO session_hosts (session_id, host, ide, first_seen_at, last_seen_at)
-        VALUES (?, ?, ?, CURRENT_TIMESTAMP(3), CURRENT_TIMESTAMP(3))
-        ON DUPLICATE KEY UPDATE ide = ?, last_seen_at = CURRENT_TIMESTAMP(3)
+        VALUES (?, ?, ?, {now}, {now})
+        {sql.upsert(d, ["session_id", "host"], {"ide": sql.incoming(d, "ide"), "last_seen_at": now})}
         """,
-        [session_id, host.host_hint, host.ide_hint, host.ide_hint],
+        [session_id, host.host_hint, host.ide_hint],
     )
     conn.commit()
 
@@ -355,7 +364,7 @@ def _live_hosts(
     rows = conn.execute(
         f"""
         SELECT host, ide, first_seen_at, last_seen_at FROM session_hosts
-        WHERE session_id = ? AND last_seen_at >= (NOW(3) - INTERVAL {window} MINUTE)
+        WHERE session_id = ? AND last_seen_at >= {sql.minutes_ago(sql.of(conn), window)}
         ORDER BY last_seen_at DESC
         """,
         [session_id],
@@ -382,15 +391,13 @@ def _other_open_lanes(
     session was found.
     """
     stale_after = _stale_lane_hours()
+    d = sql.of(conn)
+    seen = sql.greatest(d, "COALESCE(last_checkpoint_at, updated_at)", "updated_at")
     rows = conn.execute(
-        """
+        f"""
         SELECT session_id, lane, title,
-               GREATEST(COALESCE(last_checkpoint_at, updated_at), updated_at) AS seen_at,
-               TIMESTAMPDIFF(
-                   HOUR,
-                   GREATEST(COALESCE(last_checkpoint_at, updated_at), updated_at),
-                   NOW(3)
-               ) AS idle_hours
+               {seen} AS seen_at,
+               {sql.hours_since(d, seen)} AS idle_hours
         FROM agent_sessions
         WHERE agent_id = ? AND operator_id = ? AND workspace_key = ?
           AND lane <> ? AND status = 'open'
@@ -428,14 +435,14 @@ def _implied_activity(
     Used only to refuse a destructive action, never to resolve a session.
     """
     window = int(_live_window_minutes() if within_minutes is None else within_minutes)
+    d = sql.of(conn)
+    seen = sql.greatest(d, "COALESCE(last_checkpoint_at, updated_at)", "updated_at")
     row = conn.execute(
         f"""
-        SELECT host_hint, ide_hint,
-               GREATEST(COALESCE(last_checkpoint_at, updated_at), updated_at) AS seen_at
+        SELECT host_hint, ide_hint, {seen} AS seen_at
         FROM agent_sessions
         WHERE session_id = ?
-          AND GREATEST(COALESCE(last_checkpoint_at, updated_at), updated_at)
-              >= (NOW(3) - INTERVAL {window} MINUTE)
+          AND {seen} >= {sql.minutes_ago(d, window)}
         """,
         [session_id],
     ).fetchone()
@@ -536,7 +543,8 @@ def open_session(
                 if intruders:
                     raise SessionInUseError(existing["session_id"], intruders)
             conn.execute(
-                "UPDATE agent_sessions SET status = 'parked' WHERE session_id = ?",
+                "UPDATE agent_sessions SET status = 'parked', "
+                f"updated_at = {sql.now(sql.of(conn))} WHERE session_id = ?",
                 [existing["session_id"]],
             )
             conn.commit()
@@ -657,8 +665,9 @@ def checkpoint(
                 _as_json(payload),
             ],
         )
+        now = sql.now(sql.of(conn))
         conn.execute(
-            "UPDATE agent_sessions SET last_checkpoint_at = CURRENT_TIMESTAMP(3) "
+            f"UPDATE agent_sessions SET last_checkpoint_at = {now}, updated_at = {now} "
             "WHERE session_id = ?",
             [session_id],
         )
@@ -860,6 +869,8 @@ def add_workspace_alias(
                 )
 
             for table, pinned in _WORKSPACE_KEYED_TABLES.items():
+                if not sql.table_exists(conn, table):
+                    continue  # e.g. the local SQLite store has no transcript archive
                 before = conn.execute(
                     f"SELECT COUNT(*) AS n FROM {table} WHERE workspace_key = ?",
                     [alias_key],
@@ -901,8 +912,8 @@ def hours_since_last_checkpoint(session_id: str) -> Optional[float]:
     conn = connect()
     try:
         row = conn.execute(
-            """
-            SELECT TIMESTAMPDIFF(MINUTE, MAX(created_at), NOW(3)) AS age_minutes
+            f"""
+            SELECT {sql.minutes_since(sql.of(conn), "MAX(created_at)")} AS age_minutes
             FROM session_checkpoints WHERE session_id = ?
             """,
             [session_id],
@@ -1116,9 +1127,12 @@ def set_session_title(session_id: str, title: str) -> Optional[SessionRecord]:
 def _set_status(session_id: str, status: str) -> bool:
     conn = connect()
     try:
+        # updated_at moves with the status. ``status <> ?`` keeps the old answer
+        # for a no-op (parking a parked session returns False) on both stores.
         cursor = conn.execute(
-            "UPDATE agent_sessions SET status = ? WHERE session_id = ?",
-            [status, session_id],
+            f"UPDATE agent_sessions SET status = ?, updated_at = {sql.now(sql.of(conn))} "
+            "WHERE session_id = ? AND status <> ?",
+            [status, session_id, status],
         )
         conn.commit()
         return cursor.rowcount > 0
@@ -1209,6 +1223,23 @@ def get_workspace_session_tree(workspace_key: str) -> list[dict[str, Any]]:
 # ---------------------------------------------------------------------------
 # Transcript archive
 # ---------------------------------------------------------------------------
+
+
+class ArchiveUnavailableError(RuntimeError):
+    """The transcript archive needs MySQL; the local SQLite store does not have it."""
+
+
+def _archive_connect():
+    conn = connect()
+    if sql.of(conn) != sql.MYSQL:
+        conn.close()
+        raise ArchiveUnavailableError(
+            "The transcript archive (archive, index, search, transcripts, replay) needs "
+            "MySQL. This instance uses the local SQLite store, which keeps sessions, "
+            "checkpoints, lanes and decisions. Point AGENTLOOM_DB_* at a MySQL database "
+            "or AGENTLOOM_SESSION_URL at a session service to use the archive."
+        )
+    return conn
 
 _TRANSCRIPT_COLUMNS = (
     "transcript_id, session_id, source_host, source_ref, workspace_key, agent_id, "
@@ -1377,7 +1408,7 @@ def store_transcript(
     derived_title = normalize_transcript_title(doc.title)
     when = as_naive_datetime(occurred_at)
 
-    conn = connect()
+    conn = _archive_connect()
     try:
         existing = conn.execute(
             "SELECT transcript_id, content_sha256, title, title_source FROM session_transcripts "
@@ -1496,7 +1527,7 @@ def count_transcripts(
             params.append(value)
     where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
 
-    conn = connect()
+    conn = _archive_connect()
     try:
         row = conn.execute(
             f"SELECT COUNT(*) FROM session_transcripts {where}",
@@ -1536,7 +1567,7 @@ def list_transcripts(
     else:
         pagination = "LIMIT ?"
 
-    conn = connect()
+    conn = _archive_connect()
     try:
         rows = conn.execute(
             f"SELECT {_TRANSCRIPT_COLUMNS} FROM session_transcripts {where} "
@@ -1549,7 +1580,7 @@ def list_transcripts(
 
 
 def get_transcript_record(transcript_id: str) -> Optional[TranscriptRecord]:
-    conn = connect()
+    conn = _archive_connect()
     try:
         row = conn.execute(
             f"SELECT {_TRANSCRIPT_COLUMNS} FROM session_transcripts WHERE transcript_id = ?",
@@ -1569,7 +1600,7 @@ def set_transcript_title(transcript_id: str, title: Optional[str]) -> Transcript
     does not float a renamed conversation to the top of the list.
     """
     wanted = normalize_transcript_title(title)
-    conn = connect()
+    conn = _archive_connect()
     try:
         row = conn.execute(
             f"SELECT {_TRANSCRIPT_COLUMNS}, body_zlib FROM session_transcripts "
@@ -1619,7 +1650,7 @@ def set_transcript_presentation(transcript_id: str, payload: Any) -> TranscriptR
     Re-archiving does not touch this column.
     """
     pack = normalize_presentation(payload)
-    conn = connect()
+    conn = _archive_connect()
     try:
         row = conn.execute(
             f"SELECT {_TRANSCRIPT_COLUMNS} FROM session_transcripts WHERE transcript_id = ?",
@@ -1669,7 +1700,7 @@ def load_transcript(
     if agent_id:
         where, params = f"{where} AND agent_id = ?", [*params, agent_id]
 
-    conn = connect()
+    conn = _archive_connect()
     try:
         row = conn.execute(
             f"SELECT body_zlib FROM session_transcripts {where} "
@@ -1709,7 +1740,7 @@ def _has_legacy_embedding_column() -> bool:
     inside a live process, and the alternative is an information_schema lookup
     on the read path of every search.
     """
-    conn = connect()
+    conn = _archive_connect()
     try:
         row = conn.execute(
             "SELECT COUNT(*) AS n FROM information_schema.columns "
@@ -1727,7 +1758,7 @@ def _has_legacy_embedding_column() -> bool:
 @lru_cache(maxsize=None)
 def _has_cjk_column() -> bool:
     """Whether migration 021 added ``content_cjk``. Cached like the legacy probe."""
-    conn = connect()
+    conn = _archive_connect()
     try:
         row = conn.execute(
             "SELECT COUNT(*) AS n FROM information_schema.columns "
@@ -1752,7 +1783,7 @@ def backfill_content_cjk(*, workspace_key: Optional[str] = None, batch_size: int
     if workspace_key:
         where += " AND workspace_key = ?"
         params.append(workspace_key)
-    conn = connect()
+    conn = _archive_connect()
     try:
         while True:
             rows = conn.execute(
@@ -1792,7 +1823,7 @@ def _fill_legacy_embeddings(items: list[dict[str, Any]]) -> None:
         return
 
     placeholders = ",".join("?" * len(missing))
-    conn = connect()
+    conn = _archive_connect()
     try:
         rows = conn.execute(
             f"SELECT chunk_id, embedding FROM session_transcript_chunks "
@@ -1822,7 +1853,7 @@ def _load_transcript_row(
     else:
         raise ValueError("one of transcript_id, source_ref, or workspace_key is required")
 
-    conn = connect()
+    conn = _archive_connect()
     try:
         row = conn.execute(
             f"SELECT {_TRANSCRIPT_COLUMNS}, body_zlib FROM session_transcripts {where} "
@@ -1883,7 +1914,7 @@ def index_transcript(
     source_host = row["source_host"]
     source_ref = row["source_ref"]
 
-    conn = connect()
+    conn = _archive_connect()
     try:
         # Test for a vector's presence rather than selecting it: re-indexing
         # only needs to know whether one exists, and pulling the column here
@@ -2024,7 +2055,7 @@ def compact_embeddings(
         where += " AND workspace_key = ?"
         params.append(workspace_key)
 
-    conn = connect()
+    conn = _archive_connect()
     try:
         while True:
             rows = conn.execute(
@@ -2180,7 +2211,7 @@ def _load_search_rows(
     global _fulltext_index_present
 
     where = " AND ".join(clauses)
-    conn = connect()
+    conn = _archive_connect()
     try:
         if (
             workspace_key
@@ -2268,7 +2299,7 @@ def _search_channels(
         clauses.append("embedding_model = ?")
         params.append(model)
 
-    conn = connect()
+    conn = _archive_connect()
     try:
         try:
             lexical_ids = _lexical_channel(conn, "content", query, clauses, params)
@@ -2306,7 +2337,7 @@ def _search_channels(
     if not wanted:
         return []
 
-    conn = connect()
+    conn = _archive_connect()
     try:
         rows: list[Any] = []
         for start in range(0, len(wanted), 500):

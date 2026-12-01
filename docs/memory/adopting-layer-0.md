@@ -33,7 +33,21 @@ pip install -e /path/to/agentloom-runtime
 
 ## 2. Point it at a database
 
-MySQL 8 or later. Put this in a `.env` at your repository root, or export it:
+**Trying it on one machine:** no database server is needed.
+
+```bash
+AGENTLOOM_DB_DRIVER=sqlite        # store: .agentloom/local.db (or AGENTLOOM_DB_PATH)
+AGENTLOOM_AGENT_ID=my-agent
+```
+
+The local store covers working-session memory: open, resume, checkpoint, park,
+lanes, the fork guard, workspace aliases, lineage and decisions. It is
+single-user and single-machine. The transcript archive (archive, index, search,
+replay) and the session service need MySQL, and say so if you call them. A
+checkpoint still works; it just does not cite a transcript.
+
+**Across machines, or with the archive:** MySQL 8 or later. Put this in a `.env`
+at your repository root, or export it:
 
 ```bash
 AGENTLOOM_DB_HOST=127.0.0.1

@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from agentloom_runtime.config import load_env
+from agentloom_runtime.session.store import ArchiveUnavailableError
 from agentloom_runtime.session.backend import RemoteUnsupported, store
 from agentloom_runtime.session.codec import RemoteAuthError, RemoteUnavailable
 from agentloom_runtime.session.remote import Spool
@@ -324,7 +325,13 @@ def cmd_checkpoint(args: argparse.Namespace) -> int:
     archived: list[dict[str, Any]] = []
     if not args.no_archive:
         sources = discover_transcripts(workspace_path)[:1]
-        archived = _archive_sources(sources, workspace_key, session_id, agent_id, operator_id)
+        try:
+            archived = _archive_sources(sources, workspace_key, session_id, agent_id, operator_id)
+        except ArchiveUnavailableError:
+            # The local SQLite store keeps the checkpoint; only the transcript
+            # citation is skipped.
+            print("note: transcript not archived (the local store has no archive; "
+                  "it needs MySQL or a session service)", file=sys.stderr)
         citations += [
             f"{a['host']}:{a['ref']}" for a in archived if a.get("transcript_id")
         ]
@@ -831,11 +838,18 @@ def _doctor_checks(args: argparse.Namespace) -> list[tuple[str, str, str]]:
         from agentloom_runtime.db import get_database_settings
 
         settings = get_database_settings()
-        secret = "set" if getattr(settings, "password", None) else "MISSING"
-        checks.append((
-            "db config", "ok",
-            f"{settings.user}@{settings.host}:{settings.port}/{settings.database} (password: {secret})",
-        ))
+        if settings.driver == "sqlite":
+            checks.append((
+                "db config", "ok",
+                f"sqlite {settings.path} (local, single user; the transcript archive and "
+                "the session service need MySQL)",
+            ))
+        else:
+            secret = "set" if getattr(settings, "password", None) else "MISSING"
+            checks.append((
+                "db config", "ok",
+                f"{settings.user}@{settings.host}:{settings.port}/{settings.database} (password: {secret})",
+            ))
     except Exception as exc:  # noqa: BLE001 - a config error is a reportable result
         checks.append(("db config", "fail", str(exc)))
 
@@ -923,7 +937,9 @@ def _doctor_checks(args: argparse.Namespace) -> list[tuple[str, str, str]]:
         from agentloom_runtime.memory.embedding_provider import get_embedding_model
         from agentloom_runtime.session.sidecar import VectorSidecar
 
-        if "workspace_key" in locals():
+        if settings is not None and settings.driver == "sqlite":
+            checks.append(("vector sidecar", "ok", "not used by the local SQLite store"))
+        elif "workspace_key" in locals():
             sidecar_status = VectorSidecar(
                 workspace_key, get_embedding_model(), connect=_connect
             ).status()
