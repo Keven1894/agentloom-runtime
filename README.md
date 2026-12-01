@@ -1,5 +1,7 @@
 # AgentLoom Runtime
 
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.24698894.svg)](https://doi.org/10.5281/zenodo.24698894)
+
 Reusable runtime patterns for production AI agents built on the
 [AgentLoom](https://github.com/Keven1894/AgentLoom) framework: a layered memory
 model, a graph-first knowledge pipeline, and the file-to-database sync that turns
