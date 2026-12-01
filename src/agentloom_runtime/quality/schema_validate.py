@@ -8,7 +8,7 @@ from pathlib import Path
 
 import jsonschema
 
-from agentloom_runtime.kg.paths import get_kg_dir
+from agentloom_runtime.kg.paths import get_kg_dir, kg_files
 
 SCHEMAS_DIR = Path(__file__).resolve().parent / "schemas"
 
@@ -20,16 +20,27 @@ class SchemaTarget:
     schema_file: Path
 
 
+#: Logical graph -> JSON Schema. Graphs the instance does not have are skipped.
+GRAPH_SCHEMAS: dict[str, str] = {
+    "builder-skills": "skills-graph.schema.json",
+    "builder-knowledge": "knowledge-graph.schema.json",
+    "builder-behaviors": "behaviors-graph.schema.json",
+    "domain-skills": "skills-graph.schema.json",
+    "domain-behaviors": "behaviors-graph.schema.json",
+    "domain-docs": "knowledge-graph.schema.json",
+    "domain-knowledge": "knowledge-graph.schema.json",
+    "master": "master-graph.schema.json",
+}
+
+
 def default_schema_targets(kg_dir: Path | None = None) -> list[SchemaTarget]:
+    """One target per graph this instance has (file names from the instance manifest)."""
     kg_dir = kg_dir or get_kg_dir()
+    files = kg_files()
     return [
-        SchemaTarget("builder-skills", kg_dir / "builder-skills-graph.json", SCHEMAS_DIR / "skills-graph.schema.json"),
-        SchemaTarget("builder-knowledge", kg_dir / "builder-knowledge-graph.json", SCHEMAS_DIR / "knowledge-graph.schema.json"),
-        SchemaTarget("builder-behaviors", kg_dir / "builder-behaviors-graph.json", SCHEMAS_DIR / "behaviors-graph.schema.json"),
-        SchemaTarget("domain-skills", kg_dir / "domain-skills-graph.json", SCHEMAS_DIR / "skills-graph.schema.json"),
-        SchemaTarget("domain-behaviors", kg_dir / "domain-behaviors.json", SCHEMAS_DIR / "behaviors-graph.schema.json"),
-        SchemaTarget("domain-docs", kg_dir / "domain-docs-graph.json", SCHEMAS_DIR / "knowledge-graph.schema.json"),
-        SchemaTarget("master", kg_dir / "master-graph.json", SCHEMAS_DIR / "master-graph.schema.json"),
+        SchemaTarget(name, kg_dir / files[name], SCHEMAS_DIR / schema)
+        for name, schema in GRAPH_SCHEMAS.items()
+        if files.get(name)
     ]
 
 

@@ -204,6 +204,26 @@ python -m agentloom_runtime.kg.sync.validate
 python -m agentloom_runtime.kg.sync.run_graph_sync
 ```
 
+**Instance manifest.** An instance can describe itself in `.agentloom/instance.json`
+(written by AgentLoom's `agentloom adopt` / `agentloom init`). When it exists, the
+runtime finds the instance root by walking up from the current directory to it
+(`AGENTLOOM_REPO_ROOT` still wins), reads `kg.dir`, and takes graph file names from
+AgentLoom's canonical layout (`*-graph.json`, including `domain-knowledge-graph.json`),
+overridden entry by entry by `kg.files`; a `null` entry means the instance has no
+such graph:
+
+```json
+{"schema_version": 1,
+ "kg": {"dir": "agents/knowledge-graphs",
+        "files": {"domain-behaviors": "domain-behaviors.json",
+                  "domain-docs": "domain-docs-graph.json",
+                  "domain-knowledge": null}}}
+```
+
+Without a manifest nothing changes: the root is the current directory and the
+file names are the ones this runtime has always read (`domain-behaviors.json`,
+`domain-docs-graph.json`).
+
 ### Cross-host session memory (Layer 0)
 
 Resume work on a repository from a different machine or a different IDE. Session

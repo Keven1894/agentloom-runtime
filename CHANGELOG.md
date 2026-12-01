@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+### Added
+- **Instance manifest** (`.agentloom/instance.json`) support in `kg.paths`:
+  `find_manifest`, `load_manifest` (checks `schema_version` and the `kg` fields and
+  refuses an unusable file with a reason), `kg_files`, `kg_file`. The instance
+  root is found by walking up from the current directory to the manifest;
+  `kg.dir` and `kg.files` set where the graphs are and what they are called.
+- **AgentLoom's canonical graph layout** is read when a manifest exists, including
+  `domain-knowledge-graph.json` (new extractor `extract_domain_knowledge`, chunk
+  ids `kg:domain:<id>`). KG sync, graph sync and schema validation all take file
+  names from the manifest, so one instance passes both AgentLoom's validators and
+  this runtime's sync.
+
+### Unchanged
+- Without a manifest, behaviour is identical: checked on the reference
+  instance: the same 785 chunks (ids, sources, lengths), 791 graph nodes,
+  920 edges and 7/7 schema results before and after.
+
 ### Fixed
 - **`agentloom-session init` works from a normal `pip install`.** The SQL
   migrations moved from the repository root into the package
