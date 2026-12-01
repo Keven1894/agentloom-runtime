@@ -14,8 +14,9 @@ keeps its knowledge faithful to what was authored. Extracted from production
 research data lifecycle agent deployments (EnviStor); this repo ships
 framework-neutral library code only.
 
-> **Status:** v0.1.0 library release. Installable modules: `db`, `memory`, `kg`,
-> `fair`, `quality`, plus CORE MySQL migrations. See [CHANGELOG.md](CHANGELOG.md).
+> **Status:** v0.2.0 (November 2026). Installable modules: `db`, `session` (Layer 0
+> working-session memory and its service), `hostrules`, `execution` (effect gating),
+> `memory`, `kg`, `fair`, `quality`, plus MySQL migrations. See [CHANGELOG.md](CHANGELOG.md).
 
 ## Quickstart
 
@@ -350,18 +351,18 @@ retrieval pipeline that serves them.
 
 Four repos, four roles — split by *what they are* and by *agent lifecycle phase*:
 
-| Repo | Role | Lifecycle phase |
-|------|------|-----------------|
-| [**co-agenticOS**](https://github.com/Keven1894/co-agenticOS) | Governance **spec** — rules, coordination, memory boundaries, verification | sets the rules |
-| [**AgentLoom**](https://github.com/Keven1894/AgentLoom) | Build **framework** — knowledge-graph governance, validators, propose-review-accept | **authoring time** (build & govern the agent) |
-| **AgentLoom Runtime** (this repo) | Runtime **library** — layered memory, graph-first retrieval, file→DB sync | **run time** (the deployed agent remembers & retrieves) |
-| [**ucgis-agentloom-2026-workshop**](https://github.com/Keven1894/ucgis-agentloom-2026-workshop) | A concrete **instance** — a worked, forkable example built on the framework | a use of all of the above |
+| Repo | Role | Lifecycle phase | Current release |
+|------|------|-----------------|-----------------|
+| [**co-agenticOS**](https://github.com/Keven1894/co-agenticOS) | Governance **spec** — culture, five governance principles every field inherits, and per-field domain packs | sets the rules | [v1.1.0](https://github.com/Keven1894/co-agenticOS/releases/tag/v1.1.0) |
+| [**AgentLoom**](https://github.com/Keven1894/AgentLoom) | Build **framework** — knowledge-graph governance, validators, propose-review-accept, the skill contract (`agentloom-skills`), a general skill set, and the specification of the execution mechanisms that enforce the principles | **authoring time** (build & govern the agent) | [v3.1.0](https://github.com/Keven1894/AgentLoom/releases/tag/v3.1.0) |
+| **AgentLoom Runtime** (this repo) | Runtime **library** — four-tier memory including cross-machine working-session memory, graph-first retrieval, file→DB sync, and effect gating | **run time** (the deployed agent remembers, retrieves and acts within its boundaries) | [v0.2.0](https://github.com/Keven1894/agentloom-runtime/releases/tag/v0.2.0) |
+| [**ucgis-agentloom-2026-workshop**](https://github.com/Keven1894/ucgis-agentloom-2026-workshop) | A concrete **instance** — a worked, forkable example built on the framework | a use of all of the above | — |
 
 In one line:
 
 > **co-agenticOS** sets the rules → **AgentLoom** is the framework you build and
 > govern an agent with (authoring time) → **AgentLoom Runtime** is the library the
-> deployed agent uses to remember and retrieve (run time) → the **workshop** repo
+> deployed agent uses to remember, retrieve and act within its boundaries (run time) → the **workshop** repo
 > is one concrete instance that puts all of them to work.
 
 The key boundary is **AgentLoom (authoring time) vs AgentLoom Runtime (run
