@@ -64,31 +64,40 @@ def get_database_settings() -> DatabaseSettings:
     load_env()
     database_url = os.environ.get("DATABASE_URL") or os.environ.get("AGENTLOOM_DATABASE_URL")
     if database_url:
-        parsed = urlparse(database_url)
-        scheme = parsed.scheme.lower()
-        if scheme in {"mysql", "mysql+pymysql"}:
-            query = parse_qs(parsed.query)
-            return DatabaseSettings(
-                driver="mysql",
-                host=parsed.hostname,
-                port=parsed.port or 3306,
-                database=parsed.path.lstrip("/") or None,
-                user=unquote(parsed.username or ""),
-                password=unquote(parsed.password or ""),
-                charset=(query.get("charset") or ["utf8mb4"])[0],
-            )
-        if scheme == "sqlite":
-            # sqlite:///relative.db, sqlite:////abs/path.db, sqlite:///C:/abs/path.db
-            rest = database_url.split("://", 1)[1]
-            rest = rest[1:] if rest.startswith("/") else rest
-            return DatabaseSettings(driver="sqlite", path=_sqlite_path(unquote(rest) or None))
-        raise RuntimeError(f"Unsupported DATABASE_URL scheme {scheme!r}; use mysql:// or sqlite:///")
+        return settings_from_url(database_url)
 
     driver = os.environ.get("AGENTLOOM_DB_DRIVER", "mysql").lower()
     if driver == "sqlite":
         return DatabaseSettings(driver="sqlite", path=_sqlite_path(os.environ.get("AGENTLOOM_DB_PATH")))
     if driver != "mysql":
         raise RuntimeError(f"Unsupported AGENTLOOM_DB_DRIVER {driver!r}; use mysql or sqlite")
+    return _mysql_settings_from_env()
+
+
+def settings_from_url(database_url: str) -> DatabaseSettings:
+    """Settings for a ``mysql://`` or ``sqlite:///`` URL (also used for a second store)."""
+    parsed = urlparse(database_url)
+    scheme = parsed.scheme.lower()
+    if scheme in {"mysql", "mysql+pymysql"}:
+        query = parse_qs(parsed.query)
+        return DatabaseSettings(
+            driver="mysql",
+            host=parsed.hostname,
+            port=parsed.port or 3306,
+            database=parsed.path.lstrip("/") or None,
+            user=unquote(parsed.username or ""),
+            password=unquote(parsed.password or ""),
+            charset=(query.get("charset") or ["utf8mb4"])[0],
+        )
+    if scheme == "sqlite":
+        # sqlite:///relative.db, sqlite:////abs/path.db, sqlite:///C:/abs/path.db
+        rest = database_url.split("://", 1)[1]
+        rest = rest[1:] if rest.startswith("/") else rest
+        return DatabaseSettings(driver="sqlite", path=_sqlite_path(unquote(rest) or None))
+    raise RuntimeError(f"Unsupported database URL scheme {scheme!r}; use mysql:// or sqlite:///")
+
+
+def _mysql_settings_from_env() -> DatabaseSettings:
     return DatabaseSettings(
         driver="mysql",
         host=os.environ.get("AGENTLOOM_DB_HOST"),

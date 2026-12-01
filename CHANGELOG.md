@@ -24,6 +24,18 @@
   names from the manifest, so one instance passes both AgentLoom's validators and
   this runtime's sync.
 
+- **KG sync on the local SQLite store**: `kg_nodes`, `kg_edges` and
+  `knowledge_embeddings` get SQLite definitions (the current-node rule as a
+  partial unique index), structural edges and the embedding table upsert per
+  dialect, and `run_graph_sync` accepts either store. Checked on the reference
+  instance's graphs: old code on MySQL, new code on MySQL and new code on SQLite
+  produce the same 785 chunks, 791 current nodes and 1,372 edges.
+- **`agentloom-session migrate-store --to URL [--dry-run]`**: copies sessions,
+  checkpoints, host activity and workspace aliases to another store with ids and
+  timestamps intact; re-runnable; an incoming open session whose lane is already
+  open in the target arrives parked. `db.adapter.settings_from_url` builds settings
+  for a second store.
+
 ### Changed
 - The three session updates that should mark activity (checkpoint, park/close,
   the park done by a fork) set `updated_at` explicitly. On MySQL this is what
