@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import argparse
+import difflib
 import sys
 from pathlib import Path
 from typing import Optional
 
-from agentloom_runtime.hostrules.emit import DEFAULT_MANIFEST, load_manifest, status, sync
+from agentloom_runtime.hostrules.emit import DEFAULT_MANIFEST, load_manifest, render, status, sync
 
 
 def _resolve(args: argparse.Namespace):
@@ -33,6 +34,14 @@ def cmd_check(args: argparse.Namespace) -> int:
     for entry in entries:
         print(f"  {entry.state:<7} {entry.target.path}")
     drifted = [e for e in entries if not e.current]
+    if drifted and getattr(args, "diff", False):
+        for entry in drifted:
+            path = manifest.root / entry.target.path
+            current = path.read_text(encoding="utf-8").splitlines(keepends=True) if entry.exists else []
+            expected = render(manifest, entry.target).splitlines(keepends=True)
+            sys.stdout.writelines(difflib.unified_diff(
+                current, expected, fromfile=f"{entry.target.path} (on disk)",
+                tofile=f"{entry.target.path} (from {manifest.source_for(entry.target)})"))
     if drifted:
         print(
             f"\n{len(drifted)} host rule file(s) out of date with {manifest.source}. "
@@ -49,7 +58,8 @@ def cmd_list(args: argparse.Namespace) -> int:
     print(f"source: {manifest.source}")
     for target in manifest.targets:
         note = f"  # {target.note}" if target.note else ""
-        print(f"  {target.path}{note}")
+        origin = manifest.source_for(target) + (f" [{target.section}]" if target.section else "")
+        print(f"  {target.path}  <- {origin}{note}")
     return 0
 
 
@@ -63,9 +73,9 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
 
     sub.add_parser("sync", help="write out-of-date host rule files").set_defaults(func=cmd_sync)
-    sub.add_parser("check", help="fail if any host rule file is stale").set_defaults(
-        func=cmd_check
-    )
+    check = sub.add_parser("check", help="fail if any host rule file is stale")
+    check.add_argument("--diff", action="store_true", help="print what sync would change")
+    check.set_defaults(func=cmd_check)
     sub.add_parser("list", help="list configured targets").set_defaults(func=cmd_list)
     return parser
 
