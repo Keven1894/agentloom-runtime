@@ -19,7 +19,7 @@ from typing import Any, Iterable
 
 logger = logging.getLogger("agentloom-runtime.kg.graph_sync")
 
-from agentloom_runtime.kg.paths import get_kg_dir
+from agentloom_runtime.kg.paths import get_kg_dir, kg_files
 
 KG_DIR = get_kg_dir()
 
@@ -197,16 +197,23 @@ def collect_graph_from_json() -> tuple[list[GraphNode], list[GraphEdge]]:
         seen_ids.add(node.node_id)
         nodes.append(node)
 
+    # (logical graph, array key, graph, default node type); file names come from
+    # the instance manifest via kg_files().
     specs: list[tuple[str, str, str, str]] = [
-        ("domain-behaviors.json", "behaviors", "domain", "behavior"),
-        ("domain-skills-graph.json", "skills", "domain", "skill"),
-        ("domain-docs-graph.json", "documents", "domain", "document"),
-        ("builder-knowledge-graph.json", "nodes", "builder", "concept"),
-        ("builder-skills-graph.json", "skills", "builder", "skill"),
-        ("builder-behaviors-graph.json", "behaviors", "builder", "behavior"),
+        ("domain-behaviors", "behaviors", "domain", "behavior"),
+        ("domain-skills", "skills", "domain", "skill"),
+        ("domain-docs", "documents", "domain", "document"),
+        ("domain-knowledge", "nodes", "domain", "concept"),
+        ("builder-knowledge", "nodes", "builder", "concept"),
+        ("builder-skills", "skills", "builder", "skill"),
+        ("builder-behaviors", "behaviors", "builder", "behavior"),
     ]
+    files = kg_files()
 
-    for fname, array_key, graph_name, default_type in specs:
+    for logical, array_key, graph_name, default_type in specs:
+        fname = files.get(logical)
+        if not fname:
+            continue
         path = KG_DIR / fname
         if not path.is_file():
             continue

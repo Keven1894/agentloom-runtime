@@ -63,7 +63,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable
 
 from agentloom_runtime.db import connect, get_database_settings, is_mysql
-from agentloom_runtime.kg.paths import get_kg_dir, get_repo_root, get_sync_report_path
+from agentloom_runtime.kg.paths import get_kg_dir, get_repo_root, get_sync_report_path, kg_files
 from agentloom_runtime.kg.sync.graph_sync import run_graph_sync
 
 REPO_ROOT = get_repo_root()
@@ -381,6 +381,15 @@ def extract_domain_docs(path: Path) -> list[Chunk]:
 
 
 def extract_builder_knowledge(path: Path) -> list[Chunk]:
+    return _extract_knowledge(path, id_prefix="kg:builder:")
+
+
+def extract_domain_knowledge(path: Path) -> list[Chunk]:
+    """AgentLoom's domain knowledge graph: the same ``nodes`` shape as builder knowledge."""
+    return _extract_knowledge(path, id_prefix="kg:domain:")
+
+
+def _extract_knowledge(path: Path, *, id_prefix: str) -> list[Chunk]:
     data = json.loads(path.read_text(encoding="utf-8"))
     out: list[Chunk] = []
     for n in data.get("nodes", []):
@@ -402,7 +411,7 @@ def extract_builder_knowledge(path: Path) -> list[Chunk]:
             continue
 
         out.append(Chunk(
-            id=f"kg:builder:{nid}",
+            id=f"{id_prefix}{nid}",
             source_file=path.name,
             node_id=nid,
             node_type=ntype,
@@ -486,14 +495,26 @@ def extract_builder_behaviors(path: Path) -> list[Chunk]:
     return out
 
 
-EXTRACTORS: dict[str, tuple[str, Callable[[Path], list[Chunk]]]] = {
-    "domain-behaviors":  ("domain-behaviors.json",        extract_domain_behaviors),
-    "domain-skills":     ("domain-skills-graph.json",     extract_domain_skills),
-    "domain-docs":       ("domain-docs-graph.json",       extract_domain_docs),
-    "builder-knowledge": ("builder-knowledge-graph.json", extract_builder_knowledge),
-    "builder-skills":    ("builder-skills-graph.json",    extract_builder_skills),
-    "builder-behaviors": ("builder-behaviors-graph.json", extract_builder_behaviors),
+#: Logical graph -> extractor. File names come from the instance manifest
+#: (``kg.paths.kg_files()``); an instance without a manifest keeps the old names.
+EXTRACTOR_FUNCTIONS: dict[str, Callable[[Path], list[Chunk]]] = {
+    "domain-behaviors":  extract_domain_behaviors,
+    "domain-skills":     extract_domain_skills,
+    "domain-docs":       extract_domain_docs,
+    "domain-knowledge":  extract_domain_knowledge,
+    "builder-knowledge": extract_builder_knowledge,
+    "builder-skills":    extract_builder_skills,
+    "builder-behaviors": extract_builder_behaviors,
 }
+
+
+def resolve_extractors() -> dict[str, tuple[str, Callable[[Path], list[Chunk]]]]:
+    """``{logical name: (file name, extractor)}`` for the graphs this instance has."""
+    files = kg_files()
+    return {name: (files[name], fn) for name, fn in EXTRACTOR_FUNCTIONS.items() if files.get(name)}
+
+
+EXTRACTORS = resolve_extractors()
 
 
 def collect_chunks(only: str | None = None, verbose: bool = False) -> list[Chunk]:
