@@ -44,7 +44,23 @@ The local store covers working-session memory: open, resume, checkpoint, park,
 lanes, the fork guard, workspace aliases, lineage and decisions. It is
 single-user and single-machine. The transcript archive (archive, index, search,
 replay) and the session service need MySQL, and say so if you call them. A
-checkpoint still works; it just does not cite a transcript.
+checkpoint still works; it just does not cite a transcript. Knowledge-graph sync
+works on it too (`python -m agentloom_runtime.kg.sync.rebuild --commit --no-embed`
+without an embedding key; search is then lexical).
+
+**Moving to a shared store later** keeps the history:
+
+```bash
+agentloom-session migrate-store --to mysql://user:pass@host/agent_memory   # or --dry-run first
+```
+
+It copies sessions, checkpoints, host activity and workspace aliases with their ids
+and timestamps, so `resume` on the new store continues where you left off. It is
+safe to re-run, and never displaces an open lane already in the target (the
+incoming session arrives parked). Then point `.env` at the target and drop
+`AGENTLOOM_DB_DRIVER=sqlite`. Knowledge-graph tables are derived from your files:
+run the KG sync again against the new store. A session service has no import
+endpoint; whoever runs it points `migrate-store` at the service's MySQL database.
 
 **Across machines, or with the archive:** MySQL 8 or later. Put this in a `.env`
 at your repository root, or export it:

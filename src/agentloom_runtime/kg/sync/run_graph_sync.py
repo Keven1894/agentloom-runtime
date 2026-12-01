@@ -7,19 +7,16 @@ import json
 import os
 import sys
 
-from agentloom_runtime.db import connect, get_database_settings, is_mysql
+from agentloom_runtime.db import connect, is_mysql
 from agentloom_runtime.kg.sync.graph_sync import run_graph_sync
+from agentloom_runtime.kg.sync.rebuild import describe_db_target
 
 
 def main() -> int:
-    if not is_mysql():
-        print("ERROR: MySQL required")
-        return 2
-    settings = get_database_settings()
-    print(f"target: mysql://{settings.host}:{settings.port}/{settings.database}")
+    print(f"target: {describe_db_target()}")
     conn = connect()
     try:
-        summary = run_graph_sync(conn, is_mysql=True, dry_run=False)
+        summary = run_graph_sync(conn, is_mysql=is_mysql(), dry_run=False)
         conn.commit()
     finally:
         conn.close()

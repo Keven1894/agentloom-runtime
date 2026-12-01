@@ -206,13 +206,16 @@ def sync_structural_edges(conn: Any, *, dry_run: bool = False) -> StructuralEdge
         report.edges_written = len(derived)
         return report
 
+    from agentloom_runtime.db import dialect as sql
+
+    d = sql.of(conn)
     conn.execute("DELETE FROM kg_edges WHERE graph = ?", (STRUCTURAL_GRAPH,))
     for edge in derived:
         conn.execute(
-            """
+            f"""
             INSERT INTO kg_edges (src_id, dst_id, edge_type, graph)
             VALUES (?, ?, ?, ?)
-            ON DUPLICATE KEY UPDATE graph = VALUES(graph)
+            {sql.upsert(d, ["src_id", "dst_id", "edge_type"], {"graph": sql.incoming(d, "graph")})}
             """,
             (edge.src_id, edge.dst_id, edge.edge_type, STRUCTURAL_GRAPH),
         )
