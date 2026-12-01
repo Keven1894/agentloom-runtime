@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+### Fixed
+- **`agentloom-session init` works from a normal `pip install`.** The SQL
+  migrations moved from the repository root into the package
+  (`agentloom_runtime/migrations/mysql/`) and ship in the wheel; before, a
+  non-editable install could not find them without `AGENTLOOM_MIGRATIONS_DIR`.
+  File names and contents are unchanged, so databases that already applied them
+  see no difference (the ledger keys on file name and checksum).
+
+### Removed
+- Unreachable SQLite branches in `kg/sync/rebuild.py` (table DDL, upsert, file
+  backup, `describe_db_target`). The runtime is MySQL-only; SQLite support is
+  planned through a dialect layer, not these remnants. MySQL behaviour is unchanged.
+
 ## 0.2.0 — 2026-11-30
 
 Everything since 0.1.0: Layer 0 grew lanes, an archive locator with

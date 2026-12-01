@@ -217,7 +217,7 @@ resume, the state was never really in Layer 0.
 
 ## Data model
 
-Ten tables, created by `migrations/mysql/004_session_memory.sql` through
+Ten tables, created by `agentloom_runtime/migrations/mysql/004_session_memory.sql` through
 `022_query_embedding_cache.sql` (the core three, then additive migrations for the
 locator, listing copy, locale, batch-job traces, lanes, workspace aliases and the
 query-embedding cache). The optional [session service](session-service.md) adds two

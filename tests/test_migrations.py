@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-MIGRATIONS = Path(__file__).resolve().parents[1] / "migrations" / "mysql"
+MIGRATIONS = Path(__file__).resolve().parents[1] / "src" / "agentloom_runtime" / "migrations" / "mysql"
 
 
 def _executable(name: str) -> str:

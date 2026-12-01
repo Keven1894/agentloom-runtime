@@ -55,8 +55,6 @@ import hashlib
 import json
 import logging
 import os
-import shutil
-import sqlite3
 import sys
 import time
 from dataclasses import dataclass, field, asdict
@@ -64,14 +62,13 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
-from agentloom_runtime.db import connect, get_database_settings, is_mysql, is_sqlite
+from agentloom_runtime.db import connect, get_database_settings, is_mysql
 from agentloom_runtime.kg.paths import get_kg_dir, get_repo_root, get_sync_report_path
 from agentloom_runtime.kg.sync.graph_sync import run_graph_sync
 
 REPO_ROOT = get_repo_root()
 KG_DIR = get_kg_dir()
 REPORT = get_sync_report_path()
-DB_PATH = Path()  # SQLite backup unused in MySQL-only runtime
 
 # ─── Config ───────────────────────────────────────────────────────────────────
 
@@ -111,9 +108,7 @@ def _load_env() -> None:
 
 def describe_db_target() -> str:
     settings = get_database_settings()
-    if settings.driver == "mysql":
-        return f"mysql://{settings.host}:{settings.port}/{settings.database}"
-    return f"sqlite://{settings.sqlite_path}"
+    return f"mysql://{settings.host}:{settings.port}/{settings.database}"
 
 
 _openai_client = None
@@ -534,47 +529,28 @@ def collect_chunks(only: str | None = None, verbose: bool = False) -> list[Chunk
 # ─── DB ───────────────────────────────────────────────────────────────────────
 
 def ensure_table(conn: Any) -> None:
-    if is_mysql():
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS knowledge_embeddings (
-                id          VARCHAR(191) PRIMARY KEY,
-                source_file VARCHAR(191) NOT NULL,
-                node_id     VARCHAR(191),
-                node_type   VARCHAR(191),
-                topic       LONGTEXT,
-                content     LONGTEXT NOT NULL,
-                embedding   JSON,
-                created_at  DATETIME NULL DEFAULT CURRENT_TIMESTAMP,
-                updated_at  DATETIME NULL DEFAULT CURRENT_TIMESTAMP
-            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
-        """)
-    else:
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS knowledge_embeddings (
-                id          TEXT PRIMARY KEY,
-                source_file TEXT NOT NULL,
-                node_id     TEXT,
-                node_type   TEXT,
-                topic       TEXT,
-                content     TEXT NOT NULL,
-                embedding   TEXT,
-                created_at  TEXT DEFAULT (datetime('now')),
-                updated_at  TEXT DEFAULT (datetime('now'))
-            )
-        """)
-    if is_mysql():
-        for sql in (
-            "CREATE INDEX idx_ke_source ON knowledge_embeddings(source_file)",
-            "CREATE INDEX idx_ke_topic ON knowledge_embeddings(topic(191))",
-        ):
-            try:
-                conn.execute(sql)
-            except Exception as e:
-                if "Duplicate key name" not in str(e):
-                    raise
-    else:
-        conn.execute("CREATE INDEX IF NOT EXISTS idx_ke_source ON knowledge_embeddings(source_file)")
-        conn.execute("CREATE INDEX IF NOT EXISTS idx_ke_topic  ON knowledge_embeddings(topic)")
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS knowledge_embeddings (
+            id          VARCHAR(191) PRIMARY KEY,
+            source_file VARCHAR(191) NOT NULL,
+            node_id     VARCHAR(191),
+            node_type   VARCHAR(191),
+            topic       LONGTEXT,
+            content     LONGTEXT NOT NULL,
+            embedding   JSON,
+            created_at  DATETIME NULL DEFAULT CURRENT_TIMESTAMP,
+            updated_at  DATETIME NULL DEFAULT CURRENT_TIMESTAMP
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+    """)
+    for sql in (
+        "CREATE INDEX idx_ke_source ON knowledge_embeddings(source_file)",
+        "CREATE INDEX idx_ke_topic ON knowledge_embeddings(topic(191))",
+    ):
+        try:
+            conn.execute(sql)
+        except Exception as e:
+            if "Duplicate key name" not in str(e):
+                raise
     conn.commit()
 
 
@@ -593,21 +569,7 @@ def load_existing(conn: Any) -> dict[str, tuple[str, str | None, bool]]:
 
 
 def load_existing_or_empty(conn: Any) -> dict[str, tuple[str, str | None, bool]]:
-    try:
-        return load_existing(conn)
-    except Exception as e:
-        if is_sqlite() and "no such table" in str(e).lower():
-            return {}
-        raise
-
-
-def backup_db() -> Path | None:
-    if not is_sqlite():
-        return None
-    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-    dst = DB_PATH.with_suffix(f".db.bak_kgsync_{ts}")
-    shutil.copy2(DB_PATH, dst)
-    return dst
+    return load_existing(conn)
 
 
 # ─── Diff ─────────────────────────────────────────────────────────────────────
@@ -709,38 +671,23 @@ def apply_diff(
             conn.execute(f"DELETE FROM knowledge_embeddings WHERE id IN ({placeholders})", diff.to_delete)
 
         for c in [*diff.to_insert, *diff.to_update]:
-            if is_mysql():
-                conn.execute(
-                    """
-                    INSERT INTO knowledge_embeddings
-                      (id, source_file, node_id, node_type, topic, content, embedding, created_at, updated_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    ON DUPLICATE KEY UPDATE
-                      source_file = VALUES(source_file),
-                      node_id = VALUES(node_id),
-                      node_type = VALUES(node_type),
-                      topic = VALUES(topic),
-                      content = VALUES(content),
-                      embedding = VALUES(embedding),
-                      updated_at = VALUES(updated_at)
-                    """,
-                    (c.id, c.source_file, c.node_id, c.node_type, c.topic,
-                     c.content, embeddings.get(c.id), now, now),
-                )
-            else:
-                conn.execute(
-                    """
-                    INSERT OR REPLACE INTO knowledge_embeddings
-                      (id, source_file, node_id, node_type, topic, content, embedding, created_at, updated_at)
-                    VALUES (
-                      ?, ?, ?, ?, ?, ?, ?,
-                      COALESCE((SELECT created_at FROM knowledge_embeddings WHERE id = ?), ?),
-                      ?
-                    )
-                    """,
-                    (c.id, c.source_file, c.node_id, c.node_type, c.topic,
-                     c.content, embeddings.get(c.id), c.id, now, now),
-                )
+            conn.execute(
+                """
+                INSERT INTO knowledge_embeddings
+                  (id, source_file, node_id, node_type, topic, content, embedding, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON DUPLICATE KEY UPDATE
+                  source_file = VALUES(source_file),
+                  node_id = VALUES(node_id),
+                  node_type = VALUES(node_type),
+                  topic = VALUES(topic),
+                  content = VALUES(content),
+                  embedding = VALUES(embedding),
+                  updated_at = VALUES(updated_at)
+                """,
+                (c.id, c.source_file, c.node_id, c.node_type, c.topic,
+                 c.content, embeddings.get(c.id), now, now),
+            )
         conn.commit()
     except Exception:
         conn.rollback()
@@ -858,13 +805,9 @@ def main() -> int:
         conn.close()
         return 0
 
-    print("\n4) Backing up DB...")
-    backup = backup_db()
-    if backup:
-        print(f"   backup: {backup.relative_to(REPO_ROOT)}")
-    else:
-        print("   MySQL target: no local SQLite file backup created.")
-        print("   Ensure server-side backup/snapshot policy is in place before production rebuilds.")
+    print("\n4) Backup")
+    print("   MySQL target: no local file backup is made.")
+    print("   Ensure server-side backup/snapshot policy is in place before production rebuilds.")
 
     # 5. Embed new/changed chunks.
     to_embed = diff.to_insert + diff.to_update

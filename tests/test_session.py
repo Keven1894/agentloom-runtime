@@ -26,7 +26,7 @@ from agentloom_runtime.session.vcs import _summarize_status
 
 SESSION_PKG = Path(__file__).resolve().parents[1] / "src" / "agentloom_runtime" / "session"
 MIGRATION = (
-    Path(__file__).resolve().parents[1] / "migrations" / "mysql" / "004_session_memory.sql"
+    Path(__file__).resolve().parents[1] / "src" / "agentloom_runtime" / "migrations" / "mysql" / "004_session_memory.sql"
 )
 
 HINT_COLUMNS = ("host_hint", "ide_hint", "workspace_path_hint")

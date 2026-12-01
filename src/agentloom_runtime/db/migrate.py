@@ -107,10 +107,10 @@ class MigrationState:
 def migrations_dir() -> Path:
     """Locate the bundled SQL.
 
-    ``AGENTLOOM_MIGRATIONS_DIR`` wins, which is how a packaged deployment points
-    at files installed somewhere other than a source checkout. Otherwise look
-    inside the package first, then fall back to the repository layout used by an
-    editable install.
+    ``AGENTLOOM_MIGRATIONS_DIR`` wins (for SQL kept somewhere else). Otherwise use
+    the SQL shipped inside the package (``agentloom_runtime/migrations/mysql``),
+    which is present in both a wheel and an editable install. The repository-root
+    layout from releases before 0.3.0 is the last fallback.
     """
     override = os.environ.get("AGENTLOOM_MIGRATIONS_DIR")
     if override:
