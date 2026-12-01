@@ -7,14 +7,16 @@ authors:
     orcid: https://orcid.org/0000-0002-4244-5011
 title: "AgentLoom Runtime: Production Library for Governed Agent Memory and Retrieval"
 abstract: >
-  AgentLoom Runtime v0.1.0 provides installable modules for database access,
-  layered memory and retrieval, knowledge-graph sync, and FAIR/quality validators
-  for production agent deployments. It complements the AgentLoom authoring-time
+  AgentLoom Runtime provides installable modules for database access, layered
+  memory and retrieval (including cross-machine working-session memory on MySQL,
+  a session service, or a zero-config local SQLite store), knowledge-graph sync,
+  host rule projection, effect gating, and FAIR/quality validators for agent
+  deployments. It complements the AgentLoom authoring-time
   governance framework. Extracted from research data lifecycle management practice
   at an academic library; public releases are framework-neutral library code only.
-version: "0.2.0"
-date-released: 2026-11-30
-doi: 10.5281/zenodo.24698895
+version: "0.3.0"
+date-released: 2026-12-01
+doi: 10.5281/zenodo.24698894
 license: MIT
 repository-code: "https://github.com/Keven1894/agentloom-runtime"
 type: software

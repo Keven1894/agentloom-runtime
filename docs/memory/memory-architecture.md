@@ -294,14 +294,15 @@ state, a message, a plan, canonical knowledge or a past session.
 - Do not use embeddings where a structured DB query is the authoritative path.
 - Do not hide source provenance in synthesized answers.
 
-## What this runtime ships (v0.2.0)
+## What this runtime ships (v0.3.0)
 
 | Component | Module | Status |
 |---|---|---|
-| Working session: checkpoint, resume, park, lanes, fork, liveness guard | `session/` | Implemented |
-| Session archive, locator and presentation overlays | `session/` | Implemented |
+| Working session: checkpoint, resume, park, lanes, fork, liveness guard | `session/` | Implemented, on MySQL or a local SQLite store |
+| Moving a store's session history to another store | `session/migrate_store.py` | Implemented |
+| Session archive, locator and presentation overlays | `session/` | Implemented (MySQL) |
 | Session identity (agent, operator, workspace key from the VCS remote, lane) | `session/identity.py` | Implemented |
-| One-way sync of authored knowledge into the searchable copy | `kg/sync/` | Implemented |
+| One-way sync of authored knowledge into the searchable copy | `kg/sync/` | Implemented, on MySQL or SQLite; file names from the instance manifest |
 | Store catalog with allowed callers; legal set; two-axis filtering | — | Specified here; not yet extracted from the reference deployment |
 | Federated retrieval with `missing_layers` | — | Running in the reference deployment; this runtime has per-store indexes and a pairwise rank fusion |
 | Authority annotation and current-state block | — | Running in the reference deployment; not yet extracted |

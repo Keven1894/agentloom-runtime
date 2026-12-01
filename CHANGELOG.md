@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## 0.3.0 — 2026-12-01
+
+The first mile: working-session memory without a database server, one instance
+manifest shared with AgentLoom, and one host-rule mechanism. Released with
+AgentLoom 3.2.0, whose `agentloom init` uses all three.
+
 ### Added
 - **Host rules: sections, per-target sources, headings, `check --diff`.** A target may
   take its own `source`, project one `section` (between `<!-- BEGIN-NAME -->` and
