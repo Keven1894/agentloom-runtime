@@ -56,6 +56,13 @@ _ITEM_COLUMNS = (
 DONE_STATES = frozenset({"qc_passed", "completed"})
 
 
+
+def _jobs_connect():
+    """Batch-job traces belong to the transcript archive, which needs MySQL."""
+    from agentloom_runtime.session.store import _archive_connect
+
+    return _archive_connect()
+
 def _as_json(value: Any) -> Optional[str]:
     if value is None:
         return None
@@ -175,7 +182,7 @@ def start_run(
 ) -> JobRun:
     """Open a run and return it. The caller keeps ``run_id`` for the trace."""
     own = conn is None
-    conn = conn or connect()
+    conn = conn or _jobs_connect()
     try:
         run_id = str(uuid.uuid4())
         host = detect_host_context().host_hint
@@ -205,7 +212,7 @@ def finish_run(
     conn: Any = None,
 ) -> None:
     own = conn is None
-    conn = conn or connect()
+    conn = conn or _jobs_connect()
     try:
         sets = ["status = ?", "finished_at = ?"]
         params: list[Any] = [status, datetime.now()]
@@ -240,7 +247,7 @@ def log_event(
 ) -> int:
     """Append one typed event and return its sequence number within the run."""
     own = conn is None
-    conn = conn or connect()
+    conn = conn or _jobs_connect()
     try:
         seq = _seq_cache.get(run_id)
         if seq is None:
@@ -294,7 +301,7 @@ def record_item(
     not erase the verdict from an earlier stage of the same run.
     """
     own = conn is None
-    conn = conn or connect()
+    conn = conn or _jobs_connect()
     try:
         optional: dict[str, Any] = {
             "body_sha256": body_sha256,
@@ -333,7 +340,7 @@ def record_item(
 
 def get_item(job_kind: str, transcript_id: str, conn: Any = None) -> Optional[JobItem]:
     own = conn is None
-    conn = conn or connect()
+    conn = conn or _jobs_connect()
     try:
         row = conn.execute(
             f"SELECT {_ITEM_COLUMNS} FROM session_job_items "
@@ -354,7 +361,7 @@ def list_items(
     conn: Any = None,
 ) -> list[JobItem]:
     own = conn is None
-    conn = conn or connect()
+    conn = conn or _jobs_connect()
     try:
         sql = f"SELECT {_ITEM_COLUMNS} FROM session_job_items WHERE job_kind = ?"
         params: list[Any] = [job_kind]
@@ -376,7 +383,7 @@ def list_runs(
     conn: Any = None,
 ) -> list[JobRun]:
     own = conn is None
-    conn = conn or connect()
+    conn = conn or _jobs_connect()
     try:
         sql = f"SELECT {_RUN_COLUMNS} FROM session_job_runs"
         params: list[Any] = []
@@ -399,7 +406,7 @@ def list_events(
     conn: Any = None,
 ) -> list[dict[str, Any]]:
     own = conn is None
-    conn = conn or connect()
+    conn = conn or _jobs_connect()
     try:
         sql = (
             "SELECT seq, ts, event_type, transcript_id, payload_json "
@@ -429,7 +436,7 @@ def list_events(
 def run_summary(job_kind: str, conn: Any = None) -> dict[str, Any]:
     """Counts by state plus the mean review score, for an audit view."""
     own = conn is None
-    conn = conn or connect()
+    conn = conn or _jobs_connect()
     try:
         rows = conn.execute(
             "SELECT status, COUNT(*) AS n, AVG(qc_score) AS mean_score "

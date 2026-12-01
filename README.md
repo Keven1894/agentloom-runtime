@@ -39,6 +39,11 @@ Or with Make: `make install && make test`
 
 1. **Install** (above), in any repository you work on with an agent.
 2. **Connect**, in that repository's `.env` (never committed), choosing one:
+   - **nothing to set up, on one machine**: `AGENTLOOM_DB_DRIVER=sqlite`, then
+     `agentloom-session init` once. The store is `.agentloom/local.db` (git-ignored
+     automatically). It keeps sessions, checkpoints, lanes and decisions; the
+     transcript archive and search need one of the two options below, which also
+     give you the same memory on every machine;
    - **a team session service** (no database credentials on your machine):
      `AGENTLOOM_SESSION_URL=https://...` and your personal
      `AGENTLOOM_SESSION_TOKEN=...` from whoever runs the service;

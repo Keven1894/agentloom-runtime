@@ -1146,6 +1146,10 @@ def test_checkpoint_age_is_measured_on_the_server():
     """
     import inspect
 
+    from agentloom_runtime.db import dialect
+
     source = inspect.getsource(store.hours_since_last_checkpoint)
-    assert "TIMESTAMPDIFF" in source and "NOW(3)" in source
     assert "datetime" not in source, "no client-side clock in the comparison"
+    # The arithmetic is done by the database, against its own clock.
+    assert dialect.minutes_since(dialect.MYSQL, "x") == "TIMESTAMPDIFF(MINUTE, x, NOW(3))"
+    assert "'now', 'localtime'" in dialect.minutes_since(dialect.SQLITE, "x")
