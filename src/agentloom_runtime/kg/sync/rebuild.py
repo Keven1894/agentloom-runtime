@@ -63,6 +63,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable
 
 from agentloom_runtime.db import connect, get_database_settings, is_mysql
+from agentloom_runtime.db import dialect as sql_dialect
 from agentloom_runtime.kg.paths import get_kg_dir, get_repo_root, get_sync_report_path, kg_files
 from agentloom_runtime.kg.sync.graph_sync import run_graph_sync
 
@@ -108,6 +109,8 @@ def _load_env() -> None:
 
 def describe_db_target() -> str:
     settings = get_database_settings()
+    if settings.driver == "sqlite":
+        return f"sqlite:///{settings.path}"
     return f"mysql://{settings.host}:{settings.port}/{settings.database}"
 
 
@@ -550,6 +553,24 @@ def collect_chunks(only: str | None = None, verbose: bool = False) -> list[Chunk
 # ─── DB ───────────────────────────────────────────────────────────────────────
 
 def ensure_table(conn: Any) -> None:
+    if sql_dialect.of(conn) == sql_dialect.SQLITE:
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS knowledge_embeddings (
+                id          TEXT PRIMARY KEY,
+                source_file TEXT NOT NULL,
+                node_id     TEXT,
+                node_type   TEXT,
+                topic       TEXT,
+                content     TEXT NOT NULL,
+                embedding   TEXT,
+                created_at  AL_DATETIME_TEXT DEFAULT (strftime('%Y-%m-%d %H:%M:%f', 'now', 'localtime')),
+                updated_at  AL_DATETIME_TEXT DEFAULT (strftime('%Y-%m-%d %H:%M:%f', 'now', 'localtime'))
+            )
+        """)
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_ke_source ON knowledge_embeddings (source_file)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_ke_topic ON knowledge_embeddings (topic)")
+        conn.commit()
+        return
     conn.execute("""
         CREATE TABLE IF NOT EXISTS knowledge_embeddings (
             id          VARCHAR(191) PRIMARY KEY,
@@ -691,20 +712,18 @@ def apply_diff(
             placeholders = ",".join("?" * len(diff.to_delete))
             conn.execute(f"DELETE FROM knowledge_embeddings WHERE id IN ({placeholders})", diff.to_delete)
 
+        d = sql_dialect.of(conn)
+        upsert = sql_dialect.upsert(d, ["id"], {
+            col: sql_dialect.incoming(d, col)
+            for col in ("source_file", "node_id", "node_type", "topic", "content", "embedding", "updated_at")
+        })
         for c in [*diff.to_insert, *diff.to_update]:
             conn.execute(
-                """
+                f"""
                 INSERT INTO knowledge_embeddings
                   (id, source_file, node_id, node_type, topic, content, embedding, created_at, updated_at)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON DUPLICATE KEY UPDATE
-                  source_file = VALUES(source_file),
-                  node_id = VALUES(node_id),
-                  node_type = VALUES(node_type),
-                  topic = VALUES(topic),
-                  content = VALUES(content),
-                  embedding = VALUES(embedding),
-                  updated_at = VALUES(updated_at)
+                {upsert}
                 """,
                 (c.id, c.source_file, c.node_id, c.node_type, c.topic,
                  c.content, embeddings.get(c.id), now, now),
@@ -827,8 +846,11 @@ def main() -> int:
         return 0
 
     print("\n4) Backup")
-    print("   MySQL target: no local file backup is made.")
-    print("   Ensure server-side backup/snapshot policy is in place before production rebuilds.")
+    if get_database_settings().driver == "sqlite":
+        print("   SQLite target: copy the database file to keep a backup.")
+    else:
+        print("   MySQL target: no local file backup is made.")
+        print("   Ensure server-side backup/snapshot policy is in place before production rebuilds.")
 
     # 5. Embed new/changed chunks.
     to_embed = diff.to_insert + diff.to_update

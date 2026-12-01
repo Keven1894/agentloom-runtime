@@ -43,7 +43,8 @@ Or with Make: `make install && make test`
      `agentloom-session init` once. The store is `.agentloom/local.db` (git-ignored
      automatically). It keeps sessions, checkpoints, lanes and decisions; the
      transcript archive and search need one of the two options below, which also
-     give you the same memory on every machine;
+     give you the same memory on every machine (`agentloom-session migrate-store
+     --to mysql://...` moves the local history there later);
    - **a team session service** (no database credentials on your machine):
      `AGENTLOOM_SESSION_URL=https://...` and your personal
      `AGENTLOOM_SESSION_TOKEN=...` from whoever runs the service;

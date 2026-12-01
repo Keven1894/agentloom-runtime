@@ -586,6 +586,18 @@ def cmd_list(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_migrate_store(args: argparse.Namespace) -> int:
+    from agentloom_runtime.session.migrate_store import migrate_store, render
+
+    try:
+        report = migrate_store(args.to, dry_run=args.dry_run, apply_schema=not args.no_init)
+    except ValueError as exc:
+        print(f"migrate-store: {exc}", file=sys.stderr)
+        return 2
+    _emit(report.to_dict(), render(report), args.json)
+    return 0
+
+
 def cmd_park(args: argparse.Namespace) -> int:
     session_id = _resolve_session_id(args)
     ok = store.park_session(session_id)
@@ -1193,6 +1205,16 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("text", help="the new title")
     p.add_argument("--session", help="explicit session id")
     p.set_defaults(func=cmd_title)
+
+    p = sub.add_parser(
+        "migrate-store",
+        help="copy working-session memory to another store (e.g. local SQLite to MySQL)",
+    )
+    p.add_argument("--to", required=True, help="target database URL: mysql://... or sqlite:///...")
+    p.add_argument("--dry-run", action="store_true", help="report what would be copied")
+    p.add_argument("--no-init", action="store_true", help="do not apply the session schema to the target")
+    p.add_argument("--json", action="store_true", help="emit JSON instead of text")
+    p.set_defaults(func=cmd_migrate_store)
 
     p = sub.add_parser("park", help="pause a session")
     _add_common(p)

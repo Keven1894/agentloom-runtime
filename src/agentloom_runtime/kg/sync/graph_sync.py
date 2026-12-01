@@ -19,6 +19,7 @@ from typing import Any, Iterable
 
 logger = logging.getLogger("agentloom-runtime.kg.graph_sync")
 
+from agentloom_runtime.db import dialect as sql_dialect
 from agentloom_runtime.kg.paths import get_kg_dir, kg_files
 
 KG_DIR = get_kg_dir()
@@ -253,8 +254,46 @@ def collect_graph_from_json() -> tuple[list[GraphNode], list[GraphEdge]]:
     return nodes, unique_edges
 
 
+_SQLITE_KG_DDL = (
+    """
+    CREATE TABLE IF NOT EXISTS kg_nodes (
+        row_id        INTEGER PRIMARY KEY AUTOINCREMENT,
+        node_id       TEXT NOT NULL,
+        node_type     TEXT,
+        graph         TEXT,
+        title         TEXT,
+        attributes    TEXT,
+        source_file   TEXT,
+        source_path   TEXT,
+        content_hash  TEXT,
+        valid_from    AL_DATETIME_TEXT,
+        superseded_at AL_DATETIME_TEXT,
+        updated_at    AL_DATETIME_TEXT DEFAULT (strftime('%Y-%m-%d %H:%M:%f', 'now', 'localtime'))
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS kg_edges (
+        src_id    TEXT NOT NULL,
+        dst_id    TEXT NOT NULL,
+        edge_type TEXT NOT NULL,
+        graph     TEXT,
+        PRIMARY KEY (src_id, dst_id, edge_type)
+    )
+    """,
+    # One current row per node: MySQL's generated current_key, as a partial index.
+    "CREATE UNIQUE INDEX IF NOT EXISTS uq_kg_nodes_current ON kg_nodes (node_id) WHERE superseded_at IS NULL",
+    "CREATE INDEX IF NOT EXISTS idx_kg_nodes_node_id ON kg_nodes (node_id)",
+    "CREATE INDEX IF NOT EXISTS idx_kg_nodes_source_path ON kg_nodes (source_path)",
+    "CREATE INDEX IF NOT EXISTS idx_kg_edges_dst ON kg_edges (dst_id)",
+)
+
+
 def ensure_kg_graph_tables(conn: Any, *, is_mysql: bool = True) -> None:
-    del is_mysql  # MySQL-only runtime (2026-06-07)
+    del is_mysql  # the connection says which dialect it speaks
+    if sql_dialect.of(conn) == sql_dialect.SQLITE:
+        for statement in _SQLITE_KG_DDL:
+            conn.execute(statement)
+        return
     conn.execute("""
         CREATE TABLE IF NOT EXISTS kg_nodes (
             row_id        BIGINT AUTO_INCREMENT PRIMARY KEY,
