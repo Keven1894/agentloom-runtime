@@ -94,8 +94,9 @@ again for 009, then `OPTIMIZE TABLE session_transcript_chunks` — `DROP COLUMN`
 leaves the freed pages inside the tablespace. On a fresh install there is
 nothing to compact and `init` applies both in one pass.
 
-The raw SQL remains in `migrations/mysql/` if you prefer to apply it yourself or
-need to review it before it runs.
+The raw SQL ships inside the package, in `src/agentloom_runtime/migrations/mysql/`
+(installed as `agentloom_runtime/migrations/mysql/`), if you prefer to apply it
+yourself or need to review it before it runs.
 
 Configure connection:
 
@@ -319,7 +320,7 @@ print(report.overall_status)
 | `agentloom_runtime.kg` | Semantic KG search + file→DB sync pipeline |
 | `agentloom_runtime.fair` | FAIR metadata compliance calculator |
 | `agentloom_runtime.quality` | KG JSON Schema + integrity validators |
-| `migrations/mysql/` | CORE operational schema (no instance-specific tables) |
+| `agentloom_runtime/migrations/mysql/` | CORE operational schema (no instance-specific tables); shipped in the wheel |
 
 ## Why this exists
 
