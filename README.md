@@ -352,6 +352,7 @@ print(report.overall_status)
 | `agentloom_runtime.hostrules` | One bootstrap instruction generated into every host's rule file |
 | `agentloom_runtime.memory` | In-process embedding indexes + RRF joint retrieval |
 | `agentloom_runtime.kg` | Semantic KG search + file→DB sync pipeline |
+| `agentloom_runtime.retrieval` | Federated retrieval across an instance's stores: catalog, caller policy, map with deadline, rank fusion, rerank (unreleased) |
 | `agentloom_runtime.fair` | FAIR metadata compliance calculator |
 | `agentloom_runtime.quality` | KG JSON Schema + integrity validators |
 | `agentloom_runtime/migrations/mysql/` | CORE operational schema (no instance-specific tables); shipped in the wheel |
