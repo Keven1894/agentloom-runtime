@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Deprecated
+- **`agentloom-session ui`** (the session viewer on port 8766). AgentLoom's workbench,
+  `agentloom ui` (AgentLoom 3.3.0 or later), covers it: the resume pack, lanes, the
+  session tree, checkpoints, decisions, transcripts and search, for every store this
+  runtime supports. Unlike the viewer, it scopes everything to the instance's agent and
+  loads no scripts from a CDN. The command still works and prints a notice; it is removed
+  in the next minor release.
+
 ### Security
 - **Session viewer (`agentloom-session ui`) no longer sends
   `Access-Control-Allow-Origin: *`.** With it, any web page open in the same browser

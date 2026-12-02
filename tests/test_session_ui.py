@@ -497,3 +497,14 @@ def test_with_only_a_session_service_the_viewer_goes_through_it(monkeypatch):
     with patch("agentloom_runtime.session.backend.RemoteStore.from_env", return_value=FakeRemote()):
         raw = _raw("/api/sessions?workspace=w")
     assert _status(raw) == 200 and calls == ["w"] and _body(raw) == [{"session_id": "s1"}]
+
+
+def test_the_command_says_it_is_deprecated(capsys):
+    """`agentloom-session ui` still runs, and points at AgentLoom's workbench."""
+    from agentloom_runtime.session import cli
+
+    with patch("agentloom_runtime.session.ui.run_server", return_value=0) as run:
+        assert cli.main(["ui", "--no-browser"]) == 0
+    run.assert_called_once()
+    err = capsys.readouterr().err
+    assert "deprecated" in err and "agentloom ui" in err

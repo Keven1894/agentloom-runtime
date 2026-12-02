@@ -121,7 +121,7 @@ highest one your host supports; the lower ones remain available.
 |---|---|---|
 | **CLI** (`agentloom-session`) | a shell | always available — this is the portability floor |
 | **MCP** (`agentloom-session-mcp`) | an MCP-capable host | coding agents dynamically querying past context and lineage |
-| **Web UI** (`agentloom-session ui`) | browser / localhost | humans inspecting session DAGs, transcripts, and checkpoints |
+| **Web UI** (AgentLoom's `agentloom ui`; the older `agentloom-session ui` is deprecated) | browser / localhost | humans inspecting session DAGs, transcripts, and checkpoints |
 | **Python API** (`agentloom_runtime.session`) | Python in-process | building a service or a richer integration |
 
 Every AI coding host can run a shell command. That is why the CLI is the floor
@@ -163,7 +163,7 @@ agentloom-session search "password policy"   # pointers into the archive
 agentloom-session present --ref <id>         # trilingual overlay via local chat model
 
 agentloom-session mcp          # run stdio JSON-RPC MCP server
-agentloom-session ui           # launch local web dashboard on port 8766
+agentloom-session ui           # deprecated: use AgentLoom's `agentloom ui`
 ```
 
 ## Host adapter contract
