@@ -464,7 +464,7 @@ def test_no_cross_origin_header():
     assert b"Access-Control-Allow-Origin" not in raw.split(b"\r\n\r\n", 1)[0]
 
 
-@pytest.mark.parametrize("host", ["evil.example", "evil.example:8766", "192.168.1.5:8766"])
+@pytest.mark.parametrize("host", ["evil.example", "evil.example:8766", "203.0.113.5:8766"])
 def test_requests_for_other_host_names_are_refused(host):
     raw = _raw("/api/workspaces", host=host)
     assert _status(raw) == 400
