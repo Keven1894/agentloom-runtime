@@ -302,6 +302,8 @@ state, a message, a plan, canonical knowledge or a past session.
 | Moving a store's session history to another store | `session/migrate_store.py` | Implemented |
 | Session archive, locator and presentation overlays | `session/` | Implemented (MySQL) |
 | Session identity (agent, operator, workspace key from the VCS remote, lane) | `session/identity.py` | Implemented |
+| Per-store vector indexes: knowledge graph (with partition filtering), messages (viewer filter, in-place patching), plans, DocShare | `memory/` | Implemented, on MySQL or SQLite; the host's own database through `set_connection_factory`; identical results to the reference deployment's indexes (unreleased) |
+| Index invalidation across hosts (marker file + database watermark) | `memory/sync.py` | Implemented (unreleased) |
 | One-way sync of authored knowledge into the searchable copy | `kg/sync/` | Implemented, on MySQL or SQLite; file names from the instance manifest |
 | Store catalog with allowed callers; legal set; scoped and partitioned stores | `retrieval/catalog.py`, `retrieval/policy.py` | Implemented (unreleased); reads the reference deployment's catalog file unchanged |
 | Federated retrieval with `missing_layers` (deadline, `unscoped`, `unavailable`), RRF / round-robin / CombMNZ, rerank, current first | `retrieval/federate.py`, `retrieval/fuse.py`, `retrieval/rerank.py` | Implemented (unreleased): the generic pipeline; store searchers, authority annotation and the state block are plugged in by the instance. Ranks identically to the reference deployment on its evaluation sets |

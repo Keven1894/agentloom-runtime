@@ -3,6 +3,31 @@
 ## Unreleased
 
 ### Added
+- **Store indexes forward-ported from the reference deployment** (G3 step R2). The runtime's
+  copies dated from June; the reference deployment had moved on. Results are now identical to its
+  indexes on its production data.
+  - **Knowledge graph**: rows carry a partition (category, visibility tier) resolved when the matrix
+    loads, and `search_kg_ids_by_vector(..., allowed_categories=, max_visibility=)` filters before the
+    top-k. How a row is classified is instance knowledge: `set_partition_resolver`; without one, a row
+    keeps the tier it carries or the fail-closed default (`internal_ops`).
+  - **Messages**: `update_message_chunks(message_id)` patches one message's rows in the loaded
+    matrix instead of reloading every row after each save. A loaded matrix is reloaded after an hour
+    at most.
+  - **Index invalidation**: besides the marker file, a database watermark
+    (`COUNT(*), MAX(updated_at)`, cached `AGENTLOOM_INDEX_WATERMARK_TTL_S`, default 60 s), so a
+    rebuild written from another host is picked up without a restart. `register_embedding_table`.
+  - **`set_connection_factory`**: every index, the watermark and the query-embedding cache read
+    through it. The default is the runtime's own `connect`; a host whose stores live in its own
+    database registers its factory once.
+- `agentloom_runtime.memory` exports the new entry points.
+
+### Fixed
+- **The query-embedding cache was MySQL-only SQL run on any database.** On SQLite it raised and was
+  swallowed. It now uses the dialect (`table_exists`; `INSERT IGNORE` / `INSERT OR IGNORE`), keeps at
+  most 512 queries in memory, and reads through the injected connection. The cache key is unchanged,
+  so instances sharing a database share the cache.
+- **Optional reads no longer create a local store.** The watermark and the cache probe skip
+  themselves when connecting would create a SQLite file that does not exist yet.
 - **`agentloom_runtime.retrieval`: federated retrieval across an instance's memory stores** (G3 step R1),
   extracted from the reference deployment's `memory/retrieve`.
   - **`StoreCatalog`**:

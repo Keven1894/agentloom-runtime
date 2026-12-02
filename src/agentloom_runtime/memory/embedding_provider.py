@@ -76,9 +76,15 @@ def _embed_batch(client: Any, model: str, batch: list[str]) -> list[list[float]]
 
 
 _QUERY_MEMORY: dict[str, list[float]] = {}
+_QUERY_MEMORY_LIMIT = 512
+_TABLE_PROBE: dict[int, bool] = {}
 
 
 def _query_cache_key(model: str, text: str) -> str:
+    """sha256 of model, dimensions (0) and the whitespace-collapsed query.
+
+    The same key the reference deployment writes, so both read one cache table.
+    """
     import hashlib
     import re
 
@@ -86,22 +92,33 @@ def _query_cache_key(model: str, text: str) -> str:
     return hashlib.sha256(f"{model}\n0\n{normalized}".encode("utf-8")).hexdigest()
 
 
-@lru_cache(maxsize=1)
 def _query_cache_table() -> bool:
-    try:
-        from agentloom_runtime.db import connect
+    """Whether ``query_embedding_cache`` exists, checked once per connection factory."""
+    from agentloom_runtime.memory import connection
 
-        conn = connect()
+    probe_key = id(connection._factory)
+    if probe_key in _TABLE_PROBE:
+        return _TABLE_PROBE[probe_key]
+    available = False
+    if not connection.would_create_store():
         try:
-            row = conn.execute(
-                "SELECT COUNT(*) AS n FROM information_schema.tables "
-                "WHERE table_schema = DATABASE() AND table_name = 'query_embedding_cache'"
-            ).fetchone()
-            return bool(row and int(row["n"]))
-        finally:
-            conn.close()
-    except Exception:
-        return False
+            from agentloom_runtime.db import dialect
+
+            conn = connection.connect()
+            try:
+                available = dialect.table_exists(conn, "query_embedding_cache")
+            finally:
+                conn.close()
+        except Exception:  # noqa: BLE001 - no cache is a valid answer
+            available = False
+    _TABLE_PROBE[probe_key] = available
+    return available
+
+
+def _remember(key: str, vector: list[float]) -> None:
+    if key not in _QUERY_MEMORY and len(_QUERY_MEMORY) >= _QUERY_MEMORY_LIMIT:
+        _QUERY_MEMORY.pop(next(iter(_QUERY_MEMORY)))
+    _QUERY_MEMORY[key] = vector
 
 
 def _query_cache_read(key: str) -> list[float] | None:
@@ -110,7 +127,7 @@ def _query_cache_read(key: str) -> list[float] | None:
     try:
         import json
 
-        from agentloom_runtime.db import connect
+        from agentloom_runtime.memory.connection import connect
 
         conn = connect()
         try:
@@ -137,12 +154,14 @@ def _query_cache_write(key: str, model: str, text: str, vector: list[float]) -> 
         import json
         import re
 
-        from agentloom_runtime.db import connect
+        from agentloom_runtime.db import dialect
+        from agentloom_runtime.memory.connection import connect
 
         conn = connect()
         try:
+            verb = "INSERT IGNORE" if dialect.of(conn) == dialect.MYSQL else "INSERT OR IGNORE"
             conn.execute(
-                "INSERT IGNORE INTO query_embedding_cache "
+                f"{verb} INTO query_embedding_cache "
                 "(cache_key, embedding_model, dimensions, query_norm, embedding) "
                 "VALUES (?, ?, ?, ?, ?)",
                 [key, model, len(vector), re.sub(r"\s+", " ", text.strip())[:512], json.dumps(vector)],
@@ -155,12 +174,12 @@ def _query_cache_write(key: str, model: str, text: str, vector: list[float]) -> 
 
 
 def embed_query(text: str, model: str | None = None) -> list[float] | None:
-    """Embed one query. Repeats are served from the query_embedding_cache table."""
+    """Embed one query. Repeats come from memory (512 entries) or the query_embedding_cache table."""
     model_name = model or get_embedding_model()
     key = _query_cache_key(model_name, text)
     hit = _QUERY_MEMORY.get(key) or _query_cache_read(key)
     if hit:
-        _QUERY_MEMORY[key] = hit
+        _remember(key, hit)
         return hit
     try:
         vectors = embed_texts([text], model=model_name)
@@ -169,6 +188,6 @@ def embed_query(text: str, model: str | None = None) -> list[float] | None:
         return None
     vector = vectors[0] if vectors else None
     if vector:
-        _QUERY_MEMORY[key] = vector
+        _remember(key, vector)
         _query_cache_write(key, model_name, text, vector)
     return vector
