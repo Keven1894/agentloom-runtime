@@ -14,9 +14,9 @@ abstract: >
   deployments. It complements the AgentLoom authoring-time
   governance framework. Extracted from research data lifecycle management practice
   at an academic library; public releases are framework-neutral library code only.
-version: "0.3.0"
-date-released: 2026-12-01
-doi: 10.5281/zenodo.24733280
+version: "0.4.0"
+date-released: 2026-12-02
+doi: 10.5281/zenodo.24698894
 license: MIT
 repository-code: "https://github.com/Keven1894/agentloom-runtime"
 type: software

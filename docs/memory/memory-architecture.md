@@ -294,7 +294,7 @@ state, a message, a plan, canonical knowledge or a past session.
 - Do not use embeddings where a structured DB query is the authoritative path.
 - Do not hide source provenance in synthesized answers.
 
-## What this runtime ships (v0.3.0)
+## What this runtime ships (v0.4.0)
 
 | Component | Module | Status |
 |---|---|---|
