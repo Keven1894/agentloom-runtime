@@ -5,13 +5,14 @@ from __future__ import annotations
 import json
 import logging
 import threading
+import time
 from typing import Any
 
 import numpy as np
 
-from agentloom_runtime.db import connect
-from agentloom_runtime.memory.embedding_provider import get_embedding_model
 from agentloom_runtime.memory.sync import embeddings_sync_mtime
+from agentloom_runtime.memory.embedding_provider import get_embedding_model
+from agentloom_runtime.memory.connection import connect
 
 logger = logging.getLogger("agentloom-runtime.memory.message_index")
 
@@ -34,20 +35,85 @@ def invalidate_message_embedding_index() -> None:
     logger.info("[Message] embedding index invalidated")
 
 
-def _load_matrix(model: str) -> tuple[np.ndarray, list[dict[str, Any]]]:
+_MAX_AGE_SECONDS = 3600
+_loaded_at: float = 0.0
+
+
+def update_message_chunks(message_id: str) -> None:
+    """Replace one message's rows in the loaded index; no-op when it is not loaded.
+
+    A full reload of ~8,000 rows took ~13 s and ran after every save, which put it
+    on the critical path of the next answer. The loaded matrix is patched instead.
+    """
+    global _matrix, _meta
+    with _lock:
+        if _matrix is None or _meta is None or _model is None:
+            return
+        try:
+            new_matrix, new_meta = _load_matrix(_model, message_id=message_id)
+        except Exception as exc:                      # fall back to a lazy full reload
+            logger.warning("[Message] incremental index update failed (%s); invalidating", exc)
+            _reset_locked()
+            return
+        keep = [i for i, row in enumerate(_meta) if row["message_id"] != message_id]
+        base = _matrix[keep] if _matrix.size else np.zeros((0, 0), dtype=np.float32)
+        base_meta = [_meta[i] for i in keep]
+        if new_meta:
+            _matrix = new_matrix if base.size == 0 else np.vstack([base, new_matrix])
+            _meta = base_meta + new_meta
+        else:
+            _matrix, _meta = base, base_meta
+        _set_row_count()
+        _refresh_sync_token_locked()
+    logger.info("[Message] embedding index patched for %s (%s rows)", message_id, _row_count)
+
+
+def _refresh_sync_token_locked() -> None:
+    """Sync token after an in-place patch so the DB watermark does not force a full reload."""
+    global _sync_mtime
+    if not isinstance(_sync_mtime, tuple):
+        return
+    try:
+        _sync_mtime = embeddings_sync_mtime("message", force_refresh=True)
+    except TypeError:
+        _sync_mtime = embeddings_sync_mtime("message")
+    except Exception:
+        pass
+
+
+def _set_row_count() -> None:
+    global _row_count
+    _row_count = len(_meta or [])
+
+
+def _reset_locked() -> None:
+    global _matrix, _meta, _model, _sync_mtime, _row_count
+    _matrix = None
+    _meta = None
+    _model = None
+    _sync_mtime = None
+    _row_count = 0
+
+
+def _load_matrix(model: str, message_id: str | None = None) -> tuple[np.ndarray, list[dict[str, Any]]]:
     conn = connect()
     try:
+        where = "me.embedding IS NOT NULL AND me.embedding_model = ?"
+        params: tuple = (model,)
+        if message_id:
+            where += " AND me.message_id = ?"
+            params = (model, message_id)
         rows = conn.execute(
-            """
+            f"""
             SELECT me.id AS chunk_id, me.message_id, me.reply_id, me.chunk_type,
                    me.content, me.embedding,
                    m.title, m.reporter, m.recipient, m.category, m.severity,
                    m.status, m.project_id, m.task_id, m.created_at
             FROM message_embeddings me
             JOIN messages m ON m.id = me.message_id
-            WHERE me.embedding IS NOT NULL AND me.embedding_model = ?
+            WHERE {where}
             """,
-            (model,),
+            params,
         ).fetchall()
     finally:
         conn.close()
@@ -109,11 +175,14 @@ def _matches_filters(row: dict[str, Any], filters: dict[str, Any]) -> bool:
 
 
 def _ensure_matrix(model: str | None = None) -> tuple[np.ndarray, list[dict[str, Any]]]:
-    global _matrix, _meta, _model, _sync_mtime, _row_count
+    global _matrix, _meta, _model, _sync_mtime, _row_count, _loaded_at
     model = model or get_embedding_model()
     mtime = embeddings_sync_mtime("message")
     with _lock:
-        if _matrix is not None and _model == model and _sync_mtime == mtime:
+        if (
+            _matrix is not None and _model == model and _sync_mtime == mtime
+            and time.time() - _loaded_at < _MAX_AGE_SECONDS
+        ):
             return _matrix, _meta or []
 
         matrix, meta = _load_matrix(model)
@@ -121,6 +190,7 @@ def _ensure_matrix(model: str | None = None) -> tuple[np.ndarray, list[dict[str,
         _meta = meta
         _model = model
         _sync_mtime = mtime
+        _loaded_at = time.time()
         _row_count = len(meta)
         logger.info("[Message] embedding index loaded: %s rows, model=%s", _row_count, model)
         return _matrix, _meta

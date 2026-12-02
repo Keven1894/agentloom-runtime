@@ -5,12 +5,13 @@ from __future__ import annotations
 import json
 import logging
 import threading
+from typing import Any
 
 import numpy as np
 
-from agentloom_runtime.db import connect
-from agentloom_runtime.memory.embedding_provider import get_embedding_model
 from agentloom_runtime.memory.sync import embeddings_sync_mtime
+from agentloom_runtime.memory.embedding_provider import embed_query, get_embedding_model
+from agentloom_runtime.memory.connection import connect
 
 logger = logging.getLogger("agentloom-runtime.memory.docshare_index")
 

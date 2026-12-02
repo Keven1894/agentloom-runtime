@@ -9,8 +9,9 @@ from typing import Any
 
 import numpy as np
 
-from agentloom_runtime.db import connect
 from agentloom_runtime.memory.sync import embeddings_sync_mtime
+from agentloom_runtime.memory.partition import is_node_allowed, resolve_partition as resolve_node_partition
+from agentloom_runtime.memory.connection import connect
 
 logger = logging.getLogger("agentloom-runtime.memory.kg_index")
 
@@ -56,6 +57,13 @@ def _load_matrix() -> tuple[np.ndarray, list[str], list[dict[str, Any]]]:
                 embedding = json.loads(embedding)
             if not embedding:
                 continue
+            cat_id, vis_tier = resolve_node_partition(
+                row["node_id"],
+                row["source_file"],
+                row["topic"],
+                category_id=row.get("category_id") if isinstance(row, dict) else None,
+                visibility_tier=row.get("visibility_tier") if isinstance(row, dict) else None,
+            )
             row_ids.append(row["id"])
             meta.append(
                 {
@@ -65,6 +73,8 @@ def _load_matrix() -> tuple[np.ndarray, list[str], list[dict[str, Any]]]:
                     "source_file": row["source_file"],
                     "topic": row["topic"],
                     "content": row["content"],
+                    "category_id": cat_id,
+                    "visibility_tier": vis_tier,
                 }
             )
             vectors.append(embedding)
@@ -103,6 +113,8 @@ def search_kg_ids_by_vector(
     limit: int = 25,
     min_score: float = 0.0,
     node_types: list[str] | None = None,
+    allowed_categories: list[str] | None = None,
+    max_visibility: str | None = None,
 ) -> list[tuple[str, float, dict[str, Any]]]:
     """Return (row_id, cosine score, meta) sorted by score descending."""
     matrix, _row_ids, meta = _ensure_matrix()
@@ -116,8 +128,17 @@ def search_kg_ids_by_vector(
     type_set = {t.lower() for t in node_types} if node_types else None
     ranked: list[tuple[int, float]] = []
     for idx, score in enumerate(scores):
-        if type_set and (meta[idx].get("node_type") or "").lower() not in type_set:
+        m = meta[idx]
+        if type_set and (m.get("node_type") or "").lower() not in type_set:
             continue
+        if allowed_categories is not None or max_visibility is not None:
+            if not is_node_allowed(
+                m.get("visibility_tier"),
+                m.get("category_id"),
+                max_visibility=max_visibility,
+                allowed_categories=allowed_categories,
+            ):
+                continue
         ranked.append((idx, float(score)))
 
     ranked.sort(key=lambda item: item[1], reverse=True)
