@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## 0.4.0 — 2026-12-02
+
+The session viewer closes its cross-site read and gives way to AgentLoom's
+workbench. Released with AgentLoom 3.3.0, whose `agentloom ui` reads working-session
+memory through this runtime's `session.backend.store`.
+
 ### Deprecated
 - **`agentloom-session ui`** (the session viewer on port 8766). AgentLoom's workbench,
   `agentloom ui` (AgentLoom 3.3.0 or later), covers it: the resume pack, lanes, the
