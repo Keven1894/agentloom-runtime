@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+### Security
+- **Session viewer (`agentloom-session ui`) no longer sends
+  `Access-Control-Allow-Origin: *`.** With it, any web page open in the same browser
+  could read session history and transcripts from `localhost:8766`.
+- The viewer **refuses to listen beyond this machine** (`--host` other than
+  127.0.0.1 / localhost / ::1 exits with code 2), and answers only requests whose
+  `Host` is a loopback name (400 otherwise), which closes DNS rebinding.
+
+### Fixed
+- The viewer goes through `session.backend.store`, so a machine configured with only
+  `AGENTLOOM_SESSION_URL` (a session service) works; it used to try a direct database
+  connection and fail.
+- Every request is answered: transcript list, detail and search on the local SQLite
+  store return 409 with the reason (the archive needs MySQL or a session service), an
+  operation the session service does not offer returns 501, and any other error
+  returns 500 with a JSON message, instead of a dropped connection. The page shows
+  the 409 reason in the Transcripts tab.
+
 ## 0.3.0 — 2026-12-01
 
 The first mile: working-session memory without a database server, one instance

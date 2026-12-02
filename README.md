@@ -273,7 +273,7 @@ agentloom-session-mcp                # or: agentloom-session mcp
 Provides tools: `session_search`, `session_get_context`, `session_get_checkpoint`, `session_get_lineage`.
 
 #### Session Web Viewer
-Launch the zero-dependency, local visual dashboard:
+Launch the local visual dashboard (no extra Python packages; the page loads its scripts from public CDNs, and it only listens on 127.0.0.1):
 
 ```bash
 agentloom-session ui                 # opens http://127.0.0.1:8766

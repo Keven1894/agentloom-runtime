@@ -14,7 +14,8 @@ import urllib.parse
 import webbrowser
 from typing import Any, Optional
 
-from agentloom_runtime.session import store
+from agentloom_runtime.session.backend import RemoteUnsupported, store
+from agentloom_runtime.session.store import ArchiveUnavailableError
 from agentloom_runtime.session.identity import detect_host_context, detect_workspace_key
 
 HTML_TEMPLATE = """<!DOCTYPE html>
@@ -184,7 +185,10 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 
           <!-- Transcript Cards List -->
           <div class="flex-1 overflow-y-auto p-2 space-y-2">
-            <div v-if="transcripts.length === 0 && !loadingTranscripts" class="p-6 text-center text-xs text-slate-500">
+            <div v-if="archiveNotice" class="p-4 m-2 rounded border border-amber-500/40 bg-amber-500/10 text-xs text-amber-200">
+              {{ archiveNotice }}
+            </div>
+            <div v-else-if="transcripts.length === 0 && !loadingTranscripts" class="p-6 text-center text-xs text-slate-500">
               No conversation transcripts archived yet.
             </div>
             <div v-if="loadingTranscripts" class="p-6 text-center text-xs text-slate-500 flex items-center justify-center gap-2">
@@ -526,6 +530,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         const currentPage = ref(1);
         const pageSize = ref(15);
         const loadingTranscripts = ref(false);
+        const archiveNotice = ref('');
 
         const selectedSessionId = ref(null);
         const selectedSession = ref(null);
@@ -753,6 +758,14 @@ HTML_TEMPLATE = """<!DOCTYPE html>
               '&limit=' + pageSize.value + '&offset=' + offset
             );
             const data = await res.json();
+            if (!res.ok) {
+              // 409: the local SQLite store has no transcript archive; 501: not served remotely.
+              archiveNotice.value = data.error || ('Transcripts unavailable (HTTP ' + res.status + ')');
+              transcripts.value = [];
+              totalTranscripts.value = 0;
+              return;
+            }
+            archiveNotice.value = '';
             if (Array.isArray(data)) {
               transcripts.value = data;
               totalTranscripts.value = data.length;
@@ -851,7 +864,13 @@ HTML_TEMPLATE = """<!DOCTYPE html>
           loading.value = true;
           try {
             const res = await fetch('/api/search?q=' + encodeURIComponent(searchQuery.value) + '&workspace=' + encodeURIComponent(selectedWorkspace.value));
-            searchResults.value = await res.json();
+            const data = await res.json();
+            if (!res.ok) {
+              archiveNotice.value = data.error || ('Search unavailable (HTTP ' + res.status + ')');
+              searchResults.value = [];
+              return;
+            }
+            searchResults.value = data;
           } catch (e) {
             console.error('Search failed:', e);
           } finally {
@@ -972,6 +991,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
           editingTitleWhere,
           editingTitleText,
           loadingTranscripts,
+          archiveNotice,
           selectedSessionId,
           selectedSession,
           sessionCheckpoints,
@@ -1059,8 +1079,43 @@ def _int_param(
     return max(minimum, min(value, maximum))
 
 
+#: Host names a browser uses for this machine. Anything else in the Host header is
+#: refused: a web page that rebinds its own domain to 127.0.0.1 (DNS rebinding)
+#: still sends its own name.
+LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1", "[::1]"})
+
+
+def _host_name(host_header: str) -> str:
+    host = (host_header or "").strip().lower()
+    if host.startswith("["):  # [::1]:8766
+        return host.split("]", 1)[0] + "]"
+    return host.rsplit(":", 1)[0] if host.count(":") == 1 else host
+
+
 class SessionApiHandler(http.server.BaseHTTPRequestHandler):
+    """Local, read-mostly viewer. Every request is answered: errors become JSON."""
+
+    def _guarded(self, route) -> None:
+        if _host_name(self.headers.get("Host", "")) not in LOOPBACK_HOSTS:
+            self._json({"error": "this viewer only answers requests addressed to localhost"}, status=400)
+            return
+        try:
+            route()
+        except ArchiveUnavailableError as exc:
+            # The local SQLite store has sessions and checkpoints but no transcript archive.
+            self._json({"error": str(exc), "archive_unavailable": True}, status=409)
+        except RemoteUnsupported as exc:
+            self._json({"error": str(exc), "remote_unsupported": True}, status=501)
+        except Exception as exc:  # noqa: BLE001 - always answer instead of dropping the connection
+            self._json({"error": f"{type(exc).__name__}: {exc}"}, status=500)
+
     def do_GET(self) -> None:
+        self._guarded(self._route_get)
+
+    def do_PATCH(self) -> None:
+        self._guarded(self._route_patch)
+
+    def _route_get(self) -> None:
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
         query = urllib.parse.parse_qs(parsed.query)
@@ -1117,12 +1172,9 @@ class SessionApiHandler(http.server.BaseHTTPRequestHandler):
             self._handle_search(q, ws, _int_param(query, "limit", 12, maximum=100, minimum=1), lexical)
             return
 
-        self.send_response(404)
-        self.send_header("Content-Type", "application/json")
-        self.end_headers()
-        self.wfile.write(json.dumps({"error": "not found"}).encode("utf-8"))
+        self._json({"error": "not found"}, status=404)
 
-    def do_PATCH(self) -> None:
+    def _route_patch(self) -> None:
         parsed = urllib.parse.urlparse(self.path)
         parts = [p for p in parsed.path.split("/") if p]
         if len(parts) == 4 and parts[0] == "api" and parts[1] == "transcripts" and parts[3] == "title":
@@ -1152,7 +1204,7 @@ class SessionApiHandler(http.server.BaseHTTPRequestHandler):
     def _json(self, data: Any, status: int = 200) -> None:
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Access-Control-Allow-Origin", "*")
+        # No Access-Control-Allow-Origin: other sites must not read these sessions.
         self.end_headers()
         self.wfile.write(json.dumps(data, ensure_ascii=False, default=str).encode("utf-8"))
 
@@ -1280,7 +1332,11 @@ class SessionApiHandler(http.server.BaseHTTPRequestHandler):
 
 
 def run_server(host: str = "127.0.0.1", port: int = 8766, open_browser: bool = True) -> int:
-    """Launch the Layer 0 Session Viewer web server."""
+    """Launch the Layer 0 Session Viewer web server (loopback only)."""
+    if host.strip("[]").lower() not in {"localhost", "127.0.0.1", "::1"}:
+        print(f"Refusing to listen on {host!r}: the viewer shows session history and transcripts "
+              "without authentication, so it only listens on this machine (127.0.0.1).")
+        return 2
     with socketserver.ThreadingTCPServer((host, port), SessionApiHandler) as httpd:
         url = f"http://{host}:{port}"
         print(f"AgentLoom Layer 0 Session Viewer running at: {url}")

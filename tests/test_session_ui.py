@@ -7,6 +7,7 @@ the store does not accept fails here rather than in a browser.
 from __future__ import annotations
 
 import io
+import os
 import json
 from unittest.mock import patch
 
@@ -401,3 +402,98 @@ def test_rename_missing_transcript_is_404():
         )
     assert b"404" in resp.split(b"\r\n", 1)[0]
 
+
+
+# --- W0 hardening (G7 design note §3.6): errors answered, no CORS, loopback only, remote mode ---
+
+def _raw(path: str, host: str = "localhost", method: str = "GET") -> bytes:
+    req = DummyRequest(path, method=method)
+    req_text = f"{method} {path} HTTP/1.1\r\nHost: {host}\r\n\r\n".encode("utf-8")
+    handler = SessionApiHandler.__new__(SessionApiHandler)
+    handler.rfile = io.BytesIO(req_text)
+    handler.wfile = io.BytesIO()
+    handler.raw_requestline = handler.rfile.readline()
+    handler.parse_request()
+    handler.path = path
+    (handler.do_PATCH if method == "PATCH" else handler.do_GET)()
+    return handler.wfile.getvalue()
+
+
+def _status(raw: bytes) -> int:
+    return int(raw.split(b" ", 2)[1])
+
+
+def _body(raw: bytes) -> dict:
+    return json.loads(raw.split(b"\r\n\r\n", 1)[1].decode("utf-8"))
+
+
+def test_archive_calls_on_the_local_sqlite_store_answer_409(tmp_path, monkeypatch):
+    from agentloom_runtime.db import migrate
+
+    for name in ("DATABASE_URL", "AGENTLOOM_DATABASE_URL", "AGENTLOOM_SESSION_URL", "AGENTLOOM_SESSION_TOKEN"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("AGENTLOOM_ENV_FILE", os.devnull)
+    monkeypatch.setenv("AGENTLOOM_DB_DRIVER", "sqlite")
+    monkeypatch.setenv("AGENTLOOM_DB_PATH", str(tmp_path / "local.db"))
+    migrate.apply_migrations(group="session")
+
+    assert _status(_raw("/api/sessions?workspace=w")) == 200
+    raw = _raw("/api/transcripts?workspace=w")
+    assert _status(raw) == 409 and _body(raw)["archive_unavailable"] is True
+    assert "needs MySQL" in _body(raw)["error"]
+    assert _status(_raw("/api/search?q=x&workspace=w&lexical=1")) == 409
+
+
+def test_unexpected_errors_are_answered_as_json():
+    with patch("agentloom_runtime.session.store.get_workspace_session_tree", side_effect=RuntimeError("boom")):
+        raw = _raw("/api/sessions?workspace=w")
+    assert _status(raw) == 500 and "boom" in _body(raw)["error"]
+
+
+def test_operations_the_session_service_lacks_answer_501():
+    from agentloom_runtime.session.backend import RemoteUnsupported
+
+    with patch("agentloom_runtime.session.store.list_checkpoints", side_effect=RemoteUnsupported("not remote")):
+        raw = _raw("/api/sessions/s1/checkpoints")
+    assert _status(raw) == 501 and _body(raw)["remote_unsupported"] is True
+
+
+def test_no_cross_origin_header():
+    with patch("agentloom_runtime.session.store.get_workspace_session_tree", return_value=[]):
+        raw = _raw("/api/sessions?workspace=w")
+    assert b"Access-Control-Allow-Origin" not in raw.split(b"\r\n\r\n", 1)[0]
+
+
+@pytest.mark.parametrize("host", ["evil.example", "evil.example:8766", "192.168.1.5:8766"])
+def test_requests_for_other_host_names_are_refused(host):
+    raw = _raw("/api/workspaces", host=host)
+    assert _status(raw) == 400
+
+
+@pytest.mark.parametrize("host", ["localhost:8766", "127.0.0.1:8766", "[::1]:8766", "localhost"])
+def test_loopback_host_names_are_served(host):
+    with patch("agentloom_runtime.session.store.search_sessions", return_value=[]), \
+         patch("agentloom_runtime.session.ui.server.detect_workspace_key", return_value=None):
+        assert _status(_raw("/api/workspaces", host=host)) == 200
+
+
+def test_the_viewer_refuses_to_listen_beyond_this_machine(capsys):
+    from agentloom_runtime.session.ui.server import run_server
+
+    assert run_server(host="0.0.0.0", port=0, open_browser=False) == 2
+    assert "Refusing" in capsys.readouterr().out
+
+
+def test_with_only_a_session_service_the_viewer_goes_through_it(monkeypatch):
+    calls = []
+
+    class FakeRemote:
+        def get_workspace_session_tree(self, workspace_key):
+            calls.append(workspace_key)
+            return [{"session_id": "s1"}]
+
+    monkeypatch.setenv("AGENTLOOM_SESSION_URL", "https://sessions.example")
+    monkeypatch.setenv("AGENTLOOM_SESSION_TOKEN", "t")
+    with patch("agentloom_runtime.session.backend.RemoteStore.from_env", return_value=FakeRemote()):
+        raw = _raw("/api/sessions?workspace=w")
+    assert _status(raw) == 200 and calls == ["w"] and _body(raw) == [{"session_id": "s1"}]
