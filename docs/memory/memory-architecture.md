@@ -303,9 +303,9 @@ state, a message, a plan, canonical knowledge or a past session.
 | Session archive, locator and presentation overlays | `session/` | Implemented (MySQL) |
 | Session identity (agent, operator, workspace key from the VCS remote, lane) | `session/identity.py` | Implemented |
 | One-way sync of authored knowledge into the searchable copy | `kg/sync/` | Implemented, on MySQL or SQLite; file names from the instance manifest |
-| Store catalog with allowed callers; legal set; two-axis filtering | — | Specified here; not yet extracted from the reference deployment |
-| Federated retrieval with `missing_layers` | — | Running in the reference deployment; this runtime has per-store indexes and a pairwise rank fusion |
-| Authority annotation and current-state block | — | Running in the reference deployment; not yet extracted |
+| Store catalog with allowed callers; legal set; scoped and partitioned stores | `retrieval/catalog.py`, `retrieval/policy.py` | Implemented (unreleased); reads the reference deployment's catalog file unchanged |
+| Federated retrieval with `missing_layers` (deadline, `unscoped`, `unavailable`), RRF / round-robin / CombMNZ, rerank, current first | `retrieval/federate.py`, `retrieval/fuse.py`, `retrieval/rerank.py` | Implemented (unreleased): the generic pipeline; store searchers, authority annotation and the state block are plugged in by the instance. Ranks identically to the reference deployment on its evaluation sets |
+| Authority annotation and current-state block | — | Running in the reference deployment as plug-ins to `retrieval` (hooks `annotate`, `state_block`) |
 
 ## Related
 

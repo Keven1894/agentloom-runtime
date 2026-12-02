@@ -2,6 +2,34 @@
 
 ## Unreleased
 
+### Added
+- **`agentloom_runtime.retrieval`: federated retrieval across an instance's memory stores** (G3 step R1),
+  extracted from the reference deployment's `memory/retrieve`.
+  - **`StoreCatalog`**:
+    - store ids, caller classes, intents and budgets come from the instance's catalog file (a store's
+      `allowed_callers`; `intent_routes[intent][budget][caller]`), and the legal set keeps route order;
+    - validation fails closed; the reference deployment's catalog file loads unchanged;
+    - new optional per-store flags: `scoped` (needs a viewer), `partitioned` (always filtered by a
+      partition, the caller's or its class default), `kind: state` (structured state, not merged);
+    - `merge_order` fixes the fusion order.
+  - **`Caller(caller_class, viewer, partition)`**, built by the host from authentication. A scoped store
+    without a viewer is skipped and reported in `missing_layers` as `unscoped`.
+  - **`map_stores`**:
+    - searches stores concurrently within `deadline_s`, and the deadline bounds the call (the reference
+      waited for late stores);
+    - reasons: `no searcher`, `unscoped`, `deadline`, `unavailable` (a searcher raises `StoreUnavailable`
+      when its tables or index are absent), `error`.
+  - **`merge_items`**: fusion (`rrf`, `round_robin`, `rrf_mnz`), pool, rerank (single or bge→qwen3
+    cascade), relevance floor, temporal tie-break, current first, ported with the reference's arithmetic
+    and tie-breaking. Per-store `StoreAdapter` keys and texts replace layer-specific code.
+  - **Rerank fallbacks are reported** (`rerank: {calls, fallbacks, reasons}` in every result) instead of
+    only logged.
+  - **`federated_search`**: legal set → guard → resolve → scope → map → merge → state block, with every
+    instance-specific step a `FederationHooks` plug-in; stores in scope without a searcher are listed as
+    `local_layers` and their items can join the same merge.
+  - **`RetrievalSettings`** is immutable and passed explicitly (`from_env` reads `AGENTLOOM_RETRIEVAL_*` and
+    `AGENTLOOM_RERANK_*` once); nothing reads the environment during a call.
+
 ## 0.4.0 — 2026-12-02
 
 The session viewer closes its cross-site read and gives way to AgentLoom's
