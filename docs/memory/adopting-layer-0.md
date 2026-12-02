@@ -156,7 +156,7 @@ searchable across machines:
 ```bash
 agentloom-session archive     # import this checkout's transcripts
 agentloom-session search "why did we drop the JSON column"
-agentloom-session ui          # browse them
+agentloom ui                  # browse them (AgentLoom's workbench)
 ```
 
 ## Supporting your host
