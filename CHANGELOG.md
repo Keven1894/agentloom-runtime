@@ -1,6 +1,11 @@
 # Changelog
 
-## Unreleased
+## 0.5.0 — 2026-12-02
+
+Federated and deep retrieval, extracted from the reference deployment, which now runs
+its retrieval on this release. Its federated `memory/retrieve` ranks identically
+before and after the move (every question's top 10 and scores, on its production
+data, back to back), and its deep retrieval expands identical sources.
 
 ### Added
 - **Stores searched by the caller keep their own item rules in `federated_search`** (G3 step R6).
