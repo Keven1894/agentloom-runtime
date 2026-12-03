@@ -16,7 +16,7 @@ abstract: >
   at an academic library; public releases are framework-neutral library code only.
 version: "0.6.0"
 date-released: 2026-12-03
-doi: 10.5281/zenodo.24698894
+doi: 10.5281/zenodo.24794205
 license: MIT
 repository-code: "https://github.com/Keven1894/agentloom-runtime"
 type: software
