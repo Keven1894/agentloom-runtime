@@ -1,6 +1,10 @@
 # Changelog
 
-## Unreleased
+## 0.6.0 — 2026-12-03
+
+The service shell: a deployed agent can let other agents, people and apps call its tools
+over a network, knowing who is calling and what each caller may do. The reference
+deployment runs its MCP server's caller checks on this release, in observe mode first.
 
 ### Added
 - **The service shell** (G4): `agentloom_runtime.service`, for a deployed agent that lets other agents,
