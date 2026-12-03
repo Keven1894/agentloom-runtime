@@ -6,14 +6,14 @@ default)::
     {
       "version": 1,
       "scope_default": "legal_set",
-      "merge_order": ["l1.kg", "l1.docs", "l2.messages", "l3.plans"],      (optional)
+      "merge_order": ["kg", "docs", "messages", "plans"],      (optional)
       "callers": {"domain": {"default_partition": {"max_visibility": "internal_ops"}}},  (optional)
       "entries": [
-        {"id": "l1.kg", "allowed_callers": ["builder", "domain"], "partitioned": true, ...},
-        {"id": "l2.messages", "allowed_callers": ["builder", "domain"], "scoped": true, ...},
-        {"id": "l2.state", "allowed_callers": ["builder", "domain"], "kind": "state", ...}
+        {"id": "kg", "allowed_callers": ["builder", "domain"], "partitioned": true, ...},
+        {"id": "messages", "allowed_callers": ["builder", "domain"], "scoped": true, ...},
+        {"id": "state", "allowed_callers": ["builder", "domain"], "kind": "state", ...}
       ],
-      "intent_routes": {"answer_question": {"standard": {"domain": ["l1.kg", "l2.messages"], ...}}}
+      "intent_routes": {"answer_question": {"standard": {"domain": ["kg", "messages"], ...}}}
     }
 
 Store ids, caller classes, intents and budgets come from the file, not from code.

@@ -3,6 +3,12 @@
 ## Unreleased
 
 ### Added
+- **Stores searched by the caller keep their own item rules in `federated_search`** (G3 step R6).
+  `StoreAdapter(search=None, key=..., text=...)` marks a store this process does not search: it is
+  listed in `local_layers` and never mapped, and its items, passed in `extra_store_items`, are keyed
+  and read with its own `key` and `text` in the merge. Before, such items fell back to the default
+  key (`id`) and text (`content`), so a host whose local store used other field names could not
+  move its pipeline onto `federated_search`. `map_stores` reports such a store as `no searcher`.
 - **Deep retrieval** (G3 step R5): `agentloom_runtime.retrieval.deep`, the lossless cascade from the
   reference deployment (recall → rerank → expand full sources → one long-context read with verified
   citations → an optional second round for what the reader names as missing). In the reference

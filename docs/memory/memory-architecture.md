@@ -256,6 +256,10 @@ layer by intent and missed answers that lived in another.
 Ask back only for an ambiguous entity, a store outside the legal set, or no
 evidence at all. Every call is traced.
 
+A store the server cannot search (an operator's local session archive, for
+example) is searched by the caller, and its items join the same fusion and
+rerank; the caller declares how such items are keyed and read.
+
 **Fail direction.** Stores, the reranker and the scope router are advisors and fail
 open (a slow store is reported missing; a failed reranker leaves the fused order;
 a failed router falls back to the full legal set). The catalog and the legal set

@@ -79,11 +79,22 @@ def _default_text(item: Item) -> str:
 
 @dataclass(frozen=True)
 class StoreAdapter:
-    """How to search one store, and how to identify and read its items."""
+    """How to search one store, and how to identify and read its items.
 
-    search: Callable[[SearchContext], Any]
+    ``search=None`` marks a store this process does not search itself: the caller
+    searches it locally (a session archive on the operator's machine, for example)
+    and passes its items in ``federated_search(extra_store_items=...)``. It is listed
+    in ``local_layers`` and never mapped, but its ``key`` and ``text`` still apply when
+    its items are merged.
+    """
+
+    search: Optional[Callable[[SearchContext], Any]] = None
     key: Callable[[Item], str] = _default_key
     text: Callable[[Item], str] = _default_text
+
+    @property
+    def local(self) -> bool:
+        return self.search is None
 
 
 Searchers = Mapping[str, Union[StoreAdapter, Callable[[SearchContext], Any]]]
@@ -133,7 +144,7 @@ def map_stores(
     runnable: list[tuple[str, StoreAdapter, SearchContext]] = []
     for sid in store_ids:
         store = catalog.stores[sid]
-        if sid not in searchers:
+        if sid not in searchers or _adapter(searchers[sid]).local:
             missing.append({"layer": sid, "reason": "no searcher"})
             continue
         if store.scoped and not caller.viewer:
@@ -336,9 +347,11 @@ def federated_search(
 ) -> dict[str, Any]:
     """Resolve, scope, map, merge. Returns the reference's result shape.
 
-    Stores in the scope without a searcher are listed in ``local_layers``: the
-    caller searches them itself and passes their items in ``extra_store_items``
-    (Builder's local session archive, for example), so they join the same merge.
+    Stores in the scope without a searcher, or with ``StoreAdapter(search=None)``, are
+    listed in ``local_layers``: the caller searches them itself and passes their items
+    in ``extra_store_items`` (a session archive on the operator's machine, for
+    example), so they join the same merge. Give such a store a ``StoreAdapter`` with
+    ``search=None`` when its items need their own ``key`` or ``text``.
     """
     question = (question or "").strip()
     if not question:
@@ -380,8 +393,8 @@ def federated_search(
     query_terms = (extracted or {}).get("query_terms") or question
     lexical = " ".join(dict.fromkeys(str(t) for t in resolution.get("lexical_terms", [])))
     down = {**(extracted or {}), "query_terms": f"{query_terms} {lexical}".strip(), "resolved_entities": resolution}
-    remote = [s for s in scope["search"] if s in searchers]
-    local = [s for s in scope["search"] if s not in searchers]
+    remote = [s for s in scope["search"] if s in searchers and not _adapter(searchers[s]).local]
+    local = [s for s in scope["search"] if s not in remote]
     mapped = map_stores(remote, down["query_terms"], catalog=catalog, caller=caller, searchers=searchers,
                         settings=settings, message=message, extracted=down)
     timing_ms.update({f"map.{k}": v for k, v in mapped["timing_ms"].items()})
