@@ -36,6 +36,13 @@ dev = [
 embeddings = [
     "openai>=1.0,<2",
 ]
+# Readers for agentloom_runtime.retrieval.deep (imported only when a reader is built).
+readers-openai = [
+    "openai>=1.0",
+]
+readers-anthropic = [
+    "anthropic>=0.100",
+]
 
 [project.scripts]
 agentloom-session = "agentloom_runtime.session.cli:main"

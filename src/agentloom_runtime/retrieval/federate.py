@@ -15,12 +15,14 @@ its backing tables or index absent raises ``StoreUnavailable`` and the store is
 reported as ``unavailable`` instead of failing the call.
 
 The map deadline bounds the whole map call: late searchers finish in the
-background and their results are discarded. (The reference waited for them; see
+background and their results are discarded. Searchers run in a copy of the
+caller's ``contextvars`` context. (The reference waited for them; see
 the G3 note, "the map deadline did not bound the call".)
 """
 
 from __future__ import annotations
 
+import contextvars
 import logging
 import time
 from concurrent.futures import ThreadPoolExecutor, wait
@@ -146,7 +148,10 @@ def map_stores(
 
     pool = ThreadPoolExecutor(max_workers=len(runnable))
     try:
-        futures = {pool.submit(_timed, adapter.search, ctx): sid for sid, adapter, ctx in runnable}
+        # Each searcher runs in a copy of the caller's context, so context variables (per-request
+        # settings, tracing) reach it; a plain pool thread starts with an empty context.
+        futures = {pool.submit(contextvars.copy_context().run, _timed, adapter.search, ctx): sid
+                   for sid, adapter, ctx in runnable}
         done, _ = wait(futures, timeout=settings.deadline_s)
         late = []
         for future, sid in futures.items():  # store order, so the report is deterministic
