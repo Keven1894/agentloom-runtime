@@ -1245,7 +1245,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("init", help="create or update the database schema")
     p.add_argument(
         "--group",
-        choices=["session", "core", "all"],
+        choices=["session", "core", "service", "all"],
         default="session",
         help="which schema to install (default: session — Layer 0 memory only)",
     )
@@ -1266,7 +1266,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_common(p)
     p.add_argument(
         "--group",
-        choices=["session", "core", "all"],
+        choices=["session", "core", "service", "all"],
         default="session",
         help="which schema to verify (default: session)",
     )
