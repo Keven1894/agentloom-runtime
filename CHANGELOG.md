@@ -1,5 +1,26 @@
 # Changelog
 
+## Unreleased
+
+### Added
+- **The service shell** (G4): `agentloom_runtime.service`, for a deployed agent that lets other agents,
+  people or apps call its tools over a network.
+  - `service.auth`: caller tokens with a **caller class**, an **audience** (a token for one service is
+    refused by another) and scopes; hashed at rest, compared in constant time; `authenticate`,
+    `rotate` (issue before revoke), `check_identity`; memory and database stores through an injected
+    connection. `import_legacy` stores the hash of an existing plaintext token, so a deployment can
+    stop storing plaintext without its callers changing anything.
+  - `service.policy`: every `Tool` declares its effect (`read` / `write` / `external`), whether it serves
+    per-person data, and its scopes; `CallerRule` per caller class; `ServicePolicy` decides each call and
+    audits it, in **observe** mode (`would_deny`, the call runs) or **enforce** mode. The master/follower
+    effect gate applies in both modes. `caller_for` turns a principal into a retrieval `Caller`.
+  - `service.mcp_http`: MCP (JSON-RPC 2.0) over HTTP with the standard library: bearer token or a token
+    argument, 401 without a reason, `/health`; the `agentloom-server` console script.
+  - Migration group `service`: `024_service_auth.sql` (MySQL) and `0002_service_auth.sql` (SQLite), the
+    `service_tokens` and `service_audit` tables.
+  - Tested on a sample service: an unscoped caller is refused per-person data and writes, and a side
+    effect is gated on a follower; each check is also shown to be needed (the test fails without it).
+
 ## 0.5.0 — 2026-12-02
 
 Federated and deep retrieval, extracted from the reference deployment, which now runs

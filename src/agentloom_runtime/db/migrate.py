@@ -56,7 +56,7 @@ __all__ = [
 
 LEDGER_TABLE = "agentloom_schema_history"
 
-GROUPS = ("core", "session")
+GROUPS = ("core", "session", "service")
 
 
 @dataclass(frozen=True)
@@ -93,12 +93,14 @@ MIGRATIONS: tuple[Migration, ...] = (
     Migration("021_session_transcript_chunk_cjk.sql", "session", "n-gram full-text index over CJK runs"),
     Migration("022_query_embedding_cache.sql", "session", "exact cache for query embeddings"),
     Migration("023_session_service.sql", "session", "session service tokens and audit trail"),
+    Migration("024_service_auth.sql", "service", "service shell caller tokens and decision audit"),
 )
 
 # The local SQLite store: the current session-core schema in one file (SQLite
 # cannot replay the MySQL history). Same ledger, same rules.
 SQLITE_MIGRATIONS: tuple[Migration, ...] = (
     Migration("0001_session_core.sql", "session", "Layer 0 sessions, checkpoints, lanes, hosts, aliases"),
+    Migration("0002_service_auth.sql", "service", "service shell caller tokens and decision audit"),
 )
 
 

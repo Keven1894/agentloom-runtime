@@ -354,6 +354,7 @@ print(report.overall_status)
 | `agentloom_runtime.memory` | In-process embedding indexes + RRF joint retrieval |
 | `agentloom_runtime.kg` | Semantic KG search + file→DB sync pipeline |
 | `agentloom_runtime.retrieval` | Federated retrieval across an instance's stores: catalog, caller policy, map with deadline, rank fusion, rerank; deep retrieval (full-source expansion, one long-context read with verified citations) and its readers |
+| `agentloom_runtime.service` | The service shell: caller tokens (class, audience, scopes; hashed), tool effects and a per-class policy with observe and enforce modes, MCP over HTTP (`agentloom-server`) (unreleased) |
 | `agentloom_runtime.fair` | FAIR metadata compliance calculator |
 | `agentloom_runtime.quality` | KG JSON Schema + integrity validators |
 | `agentloom_runtime/migrations/mysql/` | CORE operational schema (no instance-specific tables); shipped in the wheel |
@@ -376,6 +377,7 @@ retrieval pipeline that serves them.
 | Doc | What it covers |
 |-----|----------------|
 | [`docs/execution/effect-gating.md`](docs/execution/effect-gating.md) | Effect gating: any number of running copies may serve reads; only the master of record produces outbound effects. |
+| [`docs/service/service-shell.md`](docs/service/service-shell.md) | The service shell: who is calling (tokens with a caller class and audience), what each caller may do (tool effects, per-class rules), observe before enforce, and `agentloom-server` |
 | [`docs/memory/memory-architecture.md`](docs/memory/memory-architecture.md) | The memory model: four tiers (working session, curated knowledge, management state, plan/provenance), a store catalog with a legal set per caller, and federated retrieval. |
 | [`docs/memory/layer-0-session-memory.md`](docs/memory/layer-0-session-memory.md) | Cross-host working-session continuity: checkpoints vs. the transcript archive, why not to write the editor's chat database, the host-neutrality invariants, and the host adapter contract. |
 | [`docs/memory/memory-reconstruction.md`](docs/memory/memory-reconstruction.md) | **Start here for Layer 0.** The mechanism behind cross-machine continuity, in five diagrams: why identity is derived rather than transferred, how the VCS remote becomes a session key, what happens across two machines, and the three-tier retrieval cost ladder. |
