@@ -497,3 +497,46 @@ def test_local_stores_join_the_same_merge(catalog):
                            extra_store_items={"archive": [{"id": "chunk-9", "content": "said earlier"}]})
     assert "archive" in out["local_layers"] and "messages" in out["local_layers"]
     assert any(it["layer"] == "archive" for it in out["items"])
+
+
+def test_local_store_adapter_keys_and_reads_its_items_without_being_mapped(catalog):
+    """G3 R6: a store searched by the caller keeps its own key and text in the merge."""
+    keyed, read = [], []
+    archive = StoreAdapter(search=None,
+                           key=lambda it: keyed.append(it) or str(it.get("chunk_id")),
+                           text=lambda it: read.append(it) or str(it.get("excerpt")))
+    assert archive.local and not StoreAdapter(lambda ctx: []).local
+    searchers = {**_searchers(), "archive": archive}
+    items = [{"chunk_id": "c1", "excerpt": "first", "score": 0.9}, {"chunk_id": "c1", "excerpt": "dup", "score": 0.8},
+             {"chunk_id": "c2", "excerpt": "second", "score": 0.7}]
+    out = federated_search("design", caller=BUILDER, catalog=catalog, searchers=searchers, settings=FAST,
+                           extra_store_items={"archive": items})
+    assert "archive" in out["local_layers"]
+    assert "archive" not in out["timing_ms"] and "map.archive" not in out["timing_ms"]  # never mapped
+    merged = [it for it in out["items"] if it["layer"] == "archive"]
+    assert [it["chunk_id"] for it in merged] == ["c1", "c2"]  # keyed by chunk_id: the duplicate collapsed
+    assert keyed  # the adapter's key, not the default "id" (absent here, which would merge c1 and c2)
+
+
+def test_map_reports_a_local_store_as_having_no_searcher(catalog):
+    out = map_stores(["kg", "archive"], "q", catalog=catalog, caller=BUILDER,
+                     searchers={"kg": lambda ctx: [{"id": "k"}], "archive": StoreAdapter(search=None)},
+                     settings=FAST)
+    assert out["results"] == {"kg": {"items": [{"id": "k"}]}}
+    assert out["missing_layers"] == [{"layer": "archive", "reason": "no searcher"}]
+
+
+def test_local_store_text_reaches_the_reranker(catalog):
+    seen = []
+
+    class Recorder:
+        def score(self, query, documents, model):
+            seen.extend(documents)
+            return [1.0 - i * 0.1 for i in range(len(documents))]
+
+    searchers = {"kg": StoreAdapter(lambda ctx: [{"id": "k1", "content": "kg text", "score": 0.5}]),
+                 "archive": StoreAdapter(search=None, key=lambda it: it["chunk_id"], text=lambda it: it["excerpt"])}
+    federated_search("q", caller=BUILDER, catalog=catalog, searchers=searchers,
+                     settings=RetrievalSettings(deadline_s=5, rerank_model="bge"), reranker=Recorder(),
+                     extra_store_items={"archive": [{"chunk_id": "a1", "excerpt": "archive excerpt", "score": 0.4}]})
+    assert "archive excerpt" in seen and "kg text" in seen
