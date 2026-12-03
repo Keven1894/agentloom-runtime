@@ -3,10 +3,20 @@
 Build a ``StoreCatalog`` from the instance's catalog file, a ``Caller`` from
 authentication, a ``RetrievalSettings`` once, and ``StoreAdapter``s for the stores
 this process can search; then call ``federated_search``. See ``federate`` for the
-pipeline and ``catalog`` for the file format.
+pipeline and ``catalog`` for the file format. ``deep`` answers from fully expanded
+sources on top of it, with a ``Reader`` from ``readers``.
 """
 
 from agentloom_runtime.retrieval.catalog import CatalogError, CallerClass, Store, StoreCatalog
+from agentloom_runtime.retrieval.deep import (
+    DeepSettings,
+    Expander,
+    Expansion,
+    QueryHelper,
+    Reader,
+    deep_retrieve,
+    expand_sources,
+)
 from agentloom_runtime.retrieval.federate import (
     UNSCOPED,
     FederationHooks,
@@ -36,4 +46,5 @@ __all__ = [
     "Caller", "Partition",
     "HttpCrossEncoder", "RerankReport", "Reranker", "cascade_rerank_rows", "rerank_rows",
     "RetrievalSettings",
+    "DeepSettings", "Expander", "Expansion", "QueryHelper", "Reader", "deep_retrieve", "expand_sources",
 ]

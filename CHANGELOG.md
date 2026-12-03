@@ -3,6 +3,21 @@
 ## Unreleased
 
 ### Added
+- **Deep retrieval** (G3 step R5): `agentloom_runtime.retrieval.deep`, the lossless cascade from the
+  reference deployment (recall → rerank → expand full sources → one long-context read with verified
+  citations → an optional second round for what the reader names as missing). In the reference
+  deployment's architecture quiz it answered 15/18 with `gpt-5.5` and 17/18 with Claude Opus, against
+  3/18 for plain retrieval.
+  - Instance-specific steps are passed in: `retrieve(query)`, per-store `Expander`s, a `Reader`, and
+    an optional `QueryHelper` for translation and reformulation.
+  - **Expansion follows the catalog**: a store whose `allowed_callers` exclude the caller's class is
+    never expanded; a `scoped` store is expanded only with a viewer; a `partitioned` store's expander
+    receives the partition.
+  - **Explicit settings** (`DeepSettings`). Nothing reads or changes the process environment; the
+    reference changed `os.environ` for the duration of a call, which is unsafe in a server.
+  - **Readers** in `agentloom_runtime.retrieval.readers`, one SDK per module and imported only when
+    built: `OpenAIReader` and `OpenAIQueryHelper` (extra `readers-openai`), `AnthropicReader` (extra
+    `readers-anthropic`); `reader_from_spec("openai:gpt-5.5")`.
 - **Store indexes forward-ported from the reference deployment** (G3 step R2). The runtime's
   copies dated from June; the reference deployment had moved on. Results are now identical to its
   indexes on its production data.
@@ -22,6 +37,9 @@
 - `agentloom_runtime.memory` exports the new entry points.
 
 ### Fixed
+- **`map_stores` searchers now run in a copy of the caller's `contextvars` context.** A pool thread
+  starts with an empty context, so per-request settings or tracing kept in context variables did not
+  reach the searchers.
 - **The query-embedding cache was MySQL-only SQL run on any database.** On SQLite it raised and was
   swallowed. It now uses the dialect (`table_exists`; `INSERT IGNORE` / `INSERT OR IGNORE`), keeps at
   most 512 queries in memory, and reads through the injected connection. The cache key is unchanged,

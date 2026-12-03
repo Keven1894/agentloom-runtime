@@ -264,6 +264,20 @@ are authorities and fail closed.
 The answer always **preserves source identity**: whether a claim came from live
 state, a message, a plan, canonical knowledge or a past session.
 
+### Deep retrieval
+
+For questions whose answer is spread across a long document, snippets are not
+enough. `retrieval.deep` runs federated retrieval, groups the hits by source, loads
+each source's **full text** within a token budget (whole document, or its head plus
+the sections the hits came from), and makes **one long-context read** that answers
+with citations or abstains. Every cited quote is checked against its source, and a
+second round searches once more for what the reader says is missing.
+
+Expansion obeys the catalog like search does: builder-only stores are never expanded
+for other callers, per-person (`scoped`) stores only with a viewer, and partitioned
+stores are expanded with the caller's partition. Only sources that were hits for this
+caller are expanded.
+
 ### Where questions are answered
 
 | Question | Authoritative tier | Also searched |
@@ -307,6 +321,7 @@ state, a message, a plan, canonical knowledge or a past session.
 | One-way sync of authored knowledge into the searchable copy | `kg/sync/` | Implemented, on MySQL or SQLite; file names from the instance manifest |
 | Store catalog with allowed callers; legal set; scoped and partitioned stores | `retrieval/catalog.py`, `retrieval/policy.py` | Implemented (unreleased); reads the reference deployment's catalog file unchanged |
 | Federated retrieval with `missing_layers` (deadline, `unscoped`, `unavailable`), RRF / round-robin / CombMNZ, rerank, current first | `retrieval/federate.py`, `retrieval/fuse.py`, `retrieval/rerank.py` | Implemented (unreleased): the generic pipeline; store searchers, authority annotation and the state block are plugged in by the instance. Ranks identically to the reference deployment on its evaluation sets |
+| Deep retrieval: full-source expansion within budgets, one long-context read with verified citations, second round; readers for OpenAI and Anthropic | `retrieval/deep.py`, `retrieval/readers/` | Implemented (unreleased); expansion follows the catalog (allowed callers, scoped, partitioned) |
 | Authority annotation and current-state block | — | Running in the reference deployment as plug-ins to `retrieval` (hooks `annotate`, `state_block`) |
 
 ## Related
