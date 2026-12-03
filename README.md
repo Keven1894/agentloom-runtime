@@ -14,11 +14,12 @@ keeps its knowledge faithful to what was authored. Extracted from production
 research data lifecycle agent deployments (EnviStor); this repo ships
 framework-neutral library code only.
 
-> **Status:** v0.5.0 (December 2026). Installable modules: `db` (MySQL, or a zero-config
+> **Status:** v0.6.0 (December 2026). Installable modules: `db` (MySQL, or a zero-config
 > local SQLite store), `session` (Layer 0 working-session memory, its service, and
 > `migrate-store`), `hostrules`, `execution` (effect gating), `memory`, `retrieval`
-> (federated and deep retrieval across an instance's stores), `kg`, `fair`, `quality`,
-> plus the migrations for both stores. See [CHANGELOG.md](CHANGELOG.md).
+> (federated and deep retrieval across an instance's stores), `service` (authenticated
+> callers, tool policy, MCP over HTTP), `kg`, `fair`, `quality`, plus the migrations for
+> both stores. See [CHANGELOG.md](CHANGELOG.md).
 
 ## Quickstart
 
@@ -354,7 +355,7 @@ print(report.overall_status)
 | `agentloom_runtime.memory` | In-process embedding indexes + RRF joint retrieval |
 | `agentloom_runtime.kg` | Semantic KG search + file→DB sync pipeline |
 | `agentloom_runtime.retrieval` | Federated retrieval across an instance's stores: catalog, caller policy, map with deadline, rank fusion, rerank; deep retrieval (full-source expansion, one long-context read with verified citations) and its readers |
-| `agentloom_runtime.service` | The service shell: caller tokens (class, audience, scopes; hashed), tool effects and a per-class policy with observe and enforce modes, MCP over HTTP (`agentloom-server`) (unreleased) |
+| `agentloom_runtime.service` | The service shell: caller tokens (class, audience, scopes; hashed), tool effects and a per-class policy with observe and enforce modes, MCP over HTTP (`agentloom-server`) |
 | `agentloom_runtime.fair` | FAIR metadata compliance calculator |
 | `agentloom_runtime.quality` | KG JSON Schema + integrity validators |
 | `agentloom_runtime/migrations/mysql/` | CORE operational schema (no instance-specific tables); shipped in the wheel |
@@ -394,7 +395,7 @@ Four repos, four roles — split by *what they are* and by *agent lifecycle phas
 |------|------|-----------------|-----------------|
 | [**co-agenticOS**](https://github.com/Keven1894/co-agenticOS) | Governance **spec** — culture, five governance principles every field inherits, and per-field domain packs | sets the rules | [v1.1.0](https://github.com/Keven1894/co-agenticOS/releases/tag/v1.1.0) |
 | [**AgentLoom**](https://github.com/Keven1894/AgentLoom) | Build **framework** — knowledge-graph governance, validators, propose-review-accept, the skill contract (`agentloom-skills`), a general skill set, and the specification of the execution mechanisms that enforce the principles | **authoring time** (build & govern the agent) | [v3.3.0](https://github.com/Keven1894/AgentLoom/releases/tag/v3.3.0) |
-| **AgentLoom Runtime** (this repo) | Runtime **library** — four-tier memory including cross-machine working-session memory, federated and deep retrieval, file→DB sync, and effect gating | **run time** (the deployed agent remembers, retrieves and acts within its boundaries) | [v0.5.0](https://github.com/Keven1894/agentloom-runtime/releases/tag/v0.5.0) |
+| **AgentLoom Runtime** (this repo) | Runtime **library** — four-tier memory including cross-machine working-session memory, federated and deep retrieval, file→DB sync, effect gating, and authenticated callers | **run time** (the deployed agent remembers, retrieves and acts within its boundaries) | [v0.6.0](https://github.com/Keven1894/agentloom-runtime/releases/tag/v0.6.0) |
 | [**ucgis-agentloom-2026-workshop**](https://github.com/Keven1894/ucgis-agentloom-2026-workshop) | A concrete **instance** — a worked, forkable example built on the framework | a use of all of the above | — |
 
 In one line:

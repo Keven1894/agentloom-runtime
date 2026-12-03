@@ -83,6 +83,11 @@ call audit log, a future action/evidence log, token admin scripts, and an audit
 report. This enables tracking who called what, revoking/rotating access, proving
 approval/evidence chains, and investigating misuse.
 
+Since v0.6.0 the runtime's `service` package implements steps 5 and 6: hashed tokens
+with a caller class and audience, issue and rotate, a decision audit, a per-class tool
+policy with an observe mode for rolling out, and MCP over HTTP. See
+[`docs/service/service-shell.md`](../service/service-shell.md).
+
 ### 7. Wire the agent into the coordinator's dispatch
 
 An MCP endpoint is not truly part of the system until the coordinating agent can

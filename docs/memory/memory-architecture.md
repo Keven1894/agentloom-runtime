@@ -312,7 +312,7 @@ caller are expanded.
 - Do not use embeddings where a structured DB query is the authoritative path.
 - Do not hide source provenance in synthesized answers.
 
-## What this runtime ships (v0.5.0)
+## What this runtime ships (v0.6.0)
 
 | Component | Module | Status |
 |---|---|---|
@@ -326,7 +326,7 @@ caller are expanded.
 | Store catalog with allowed callers; legal set; scoped and partitioned stores | `retrieval/catalog.py`, `retrieval/policy.py` | Implemented; reads the reference deployment's catalog file unchanged |
 | Federated retrieval with `missing_layers` (deadline, `unscoped`, `unavailable`), RRF / round-robin / CombMNZ, rerank, current first | `retrieval/federate.py`, `retrieval/fuse.py`, `retrieval/rerank.py` | Implemented: the generic pipeline; store searchers, authority annotation and the state block are plugged in by the instance. Ranks identically to the reference deployment on its evaluation sets |
 | Deep retrieval: full-source expansion within budgets, one long-context read with verified citations, second round; readers for OpenAI and Anthropic | `retrieval/deep.py`, `retrieval/readers/` | Implemented; expansion follows the catalog (allowed callers, scoped, partitioned) |
-| Callers established from tokens (class, viewer, partition) for scoped and partitioned stores | `service/` (`caller_for`) | Implemented (unreleased); see `docs/service/service-shell.md` |
+| Callers established from tokens (class, viewer, partition) for scoped and partitioned stores | `service/` (`caller_for`) | Implemented; see `docs/service/service-shell.md` |
 | Authority annotation and current-state block | — | Running in the reference deployment as plug-ins to `retrieval` (hooks `annotate`, `state_block`) |
 
 ## Related
