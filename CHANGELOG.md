@@ -1,6 +1,11 @@
 # Changelog
 
-## 0.6.1 — 2026-12-04
+## 0.6.2 — 2026-12-04
+
+**About 0.6.1:** there is no 0.6.1 release. A release tagged v0.6.1 was created by mistake on the
+0.6.0 code, before this fix was merged. It was withdrawn from GitHub within minutes, but Zenodo
+had already archived it (10.5281/zenodo.24838458). That archive is identical to 0.6.0. Do not
+cite it; cite 0.6.0 or 0.6.2.
 
 ### Fixed
 - **A configured but uninitialized session store gave a traceback.** Running `agentloom-session resume`
