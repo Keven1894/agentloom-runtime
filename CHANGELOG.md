@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.6.2 — 2026-12-04
+
+**About 0.6.1:** there is no 0.6.1 release. A release tagged v0.6.1 was created by mistake on the
+0.6.0 code, before this fix was merged. It was withdrawn from GitHub within minutes, but Zenodo
+had already archived it (10.5281/zenodo.24838458). That archive is identical to 0.6.0. Do not
+cite it; cite 0.6.0 or 0.6.2.
+
+### Fixed
+- **A configured but uninitialized session store gave a traceback.** Running `agentloom-session resume`
+  (or any other command) before `agentloom-session init` failed with
+  `sqlite3.OperationalError: no such table: agent_sessions`. A newcomer hits this first on a fresh clone,
+  where `.agentloom/local.db` is git-ignored.
+  - Every command now says the schema is missing, names the table, and says to run
+    `agentloom-session init`. The exit code is 2.
+  - Other database errors surface as before. The MySQL form (error 1146) is recognized too.
+  - Found by rehearsing a fresh clone of the AgentLoom reference instance.
+
 ## 0.6.0 — 2026-12-03
 
 The service shell: a deployed agent can let other agents, people and apps call its tools
