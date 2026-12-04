@@ -28,7 +28,6 @@ from agentloom_runtime.service.auth import (
     check_identity,
     rotate,
 )
-from agentloom_runtime.service.mcp_http import ToolService, Unauthorized, serve
 from agentloom_runtime.service.policy import (
     DEFAULT_RULES,
     EFFECTS,
@@ -38,6 +37,17 @@ from agentloom_runtime.service.policy import (
     Tool,
     caller_for,
 )
+
+_LAZY = ("ToolService", "Unauthorized", "serve")  # from mcp_http, loaded on first use (see kg.sync)
+
+
+def __getattr__(name: str):
+    if name in _LAZY:
+        from agentloom_runtime.service import mcp_http
+
+        return getattr(mcp_http, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
 
 __all__ = [
     "ANONYMOUS", "CLASS_ANONYMOUS", "SCOPE_ADMIN", "AuditSink", "DbAuditSink", "DbTokenStore", "MemoryAuditSink",
