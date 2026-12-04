@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.6.3 — 2026-12-04
+
+Housekeeping found by an outside evaluation of the 0.6 line. No behaviour change for code that
+already worked.
+
+### Added
+- `agentloom_runtime.__version__`, read from the installed package (AgentLoom has had one all along).
+
+### Fixed
+- **`python -m agentloom_runtime.service.mcp_http` and `python -m agentloom_runtime.kg.sync.rebuild`
+  printed a `RuntimeWarning`** ("found in sys.modules after import of package ... prior to execution").
+  Their package `__init__` imported the module that `python -m` then runs. The names
+  (`ToolService`, `Unauthorized`, `serve`, `rebuild_main`, `validate_main`) still import as before; they
+  load on first use.
+- The ecosystem table in the README listed co-agenticOS 1.1.0 and AgentLoom 3.3.0; it now lists the
+  current releases and the reference instance.
+
+### Changed
+- `pyproject.toml` declares the licence as the SPDX string `license = "MIT"` (build requirement
+  `setuptools>=77`). The old `license = { text = ... }` table is deprecated and setuptools stops
+  accepting it on 2027-02-18.
+
 ## 0.6.2 — 2026-12-04
 
 **About 0.6.1:** there is no 0.6.1 release. A release tagged v0.6.1 was created by mistake on the
