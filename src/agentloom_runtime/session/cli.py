@@ -1304,6 +1304,39 @@ def main(argv: Optional[list[str]] = None) -> int:
     except RemoteUnsupported as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
+    except Exception as exc:  # noqa: BLE001 - only a missing schema is translated; anything else re-raises
+        table = _missing_table(exc)
+        if table is None or args.func is cmd_init:
+            raise
+        print(f"error: the session store has no schema yet (table {table} is missing).\n"
+              f"       Create it once with:  agentloom-session init\n"
+              f"       then run this command again.", file=sys.stderr)
+        return 2
+
+
+def _missing_table(exc: BaseException) -> Optional[str]:
+    """The table name when ``exc`` (or what caused it) says a table does not exist.
+
+    A store that was configured but never initialized (a fresh clone whose
+    ``.agentloom/local.db`` is git-ignored, or a new MySQL database) fails on its
+    first query. SQLite says ``no such table: X``; MySQL raises error 1146,
+    ``Table 'db.X' doesn't exist``.
+    """
+    import re
+
+    seen: set[int] = set()
+    while exc is not None and id(exc) not in seen:
+        seen.add(id(exc))
+        text = str(exc)
+        m = re.search(r"no such table: ([\w.]+)", text)
+        if m:
+            return m.group(1)
+        args0 = exc.args[0] if exc.args else None
+        if args0 == 1146:
+            m = re.search(r"Table '(?:[\w$]+\.)?([\w$]+)' doesn't exist", text)
+            return m.group(1) if m else "?"
+        exc = exc.__cause__ or exc.__context__
+    return None
 
 
 if __name__ == "__main__":
