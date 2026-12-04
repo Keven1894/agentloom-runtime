@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.6.3 — 2026-12-04
+## 0.7.1 — 2026-12-04
 
 Housekeeping found by an outside evaluation of the 0.6 line. No behaviour change for code that
 already worked.
@@ -17,10 +17,46 @@ already worked.
 - The ecosystem table in the README listed co-agenticOS 1.1.0 and AgentLoom 3.3.0; it now lists the
   current releases and the reference instance.
 
+### Fixed (CI)
+- **The `oss-scan` job had been failing on every push** since the migrations moved into the package
+  (0.3.0): it scanned a top-level `migrations/` folder that no longer exists, so the release gate
+  never ran to completion. The migrations are under `src/`, which is scanned, so the stale line is gone.
+
 ### Changed
 - `pyproject.toml` declares the licence as the SPDX string `license = "MIT"` (build requirement
   `setuptools>=77`). The old `license = { text = ... }` table is deprecated and setuptools stops
   accepting it on 2027-02-18.
+
+## 0.7.0 — 2026-12-04
+
+The plan and message writers. The in-process indexes have read the `plan_embeddings` and
+`message_embeddings` tables since 0.5.0; this release adds the code that fills them, so an adopter can
+populate all four federated tiers without writing its own ETL.
+
+### Added
+- **`memory.plan_sync`** (Tier 3): chunks a folder of Markdown plans by section, reads their header fields
+  and lifecycle, and keeps `plan_embeddings` in line with it. `python -m agentloom_runtime.memory.plan_sync`.
+  `PlanLayout` sets the plans folder, the generated file names and the lifecycle names; `--registry` also
+  writes `plan_registry.json` and `.md`.
+- **`memory.message_sync`** (Tier 2): one chunk per message and per reply long enough to keep, written to
+  `message_embeddings`. `python -m agentloom_runtime.memory.message_sync`. The default source reads a
+  `messages` / `message_replies` schema; any other schema passes its own `source` callable.
+- **`memory.embedding_sync`**, the engine under both: a table spec with MySQL and SQLite DDL, the diff by
+  content hash, batched embedding of only the changed chunks, and one-transaction deletes and upserts that
+  roll back on any error. Dry run by default; `--commit`, `--reset`, `--no-embed`, `--limit`, `--report`.
+- **`memory.chunking`**: the section-aware Markdown chunker (`chunk_markdown`, `chunk_id`, the contextual
+  variant), the one definition of a chunk shared by the knowledge-graph, plan and document pipelines.
+- `docs/memory/plan-and-message-sync.md`.
+
+### Verified
+- **Same chunks as the reference deployment.** A golden file produced by that deployment's own collectors
+  on a fixed corpus is checked in CI (a plan split by the packing rule, a section split by the hard maximum,
+  excluded files, every reply threshold, an empty message). On that deployment's real data the two gave
+  identical ids, content hashes and metadata: 2,488 plan chunks from 700 documents, and 8,403 message chunks.
+- A migration-agreement test: `002_memory_embeddings.sql` and the writers' DDL name the same columns.
+
+### Not changed
+- The reference deployment keeps running its own scripts. Moving it onto these modules is its decision.
 
 ## 0.6.2 — 2026-12-04
 

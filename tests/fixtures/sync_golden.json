@@ -1,0 +1,417 @@
+{
+  "plans": [
+    {
+      "id": "plan:09bdad50c104119e528d7db8",
+      "path": "docs/plan/checkpoints/cp-1.md",
+      "lifecycle": "checkpoint",
+      "title": "Checkpoint one",
+      "status": null,
+      "owner": null,
+      "project_id": null,
+      "task_id": null,
+      "message_id": null,
+      "tags": [
+        "checkpoint",
+        "checkpoints",
+        "cp-1"
+      ],
+      "superseded_by": null,
+      "durable_knowledge": false,
+      "promoted_to": null,
+      "date": null,
+      "chunk_index": 0,
+      "chunk_total": 1,
+      "content_hash": "1267d23af36991e3a6e7b2239c64edc3562e4d5920995b8fe319a854da320dea"
+    },
+    {
+      "id": "plan:ce89353f99ea6e21b3aa9cb0",
+      "path": "docs/plan/completed/2026-10-01-old-plan.md",
+      "lifecycle": "completed",
+      "title": "Old plan",
+      "status": "Complete",
+      "owner": null,
+      "project_id": null,
+      "task_id": null,
+      "message_id": null,
+      "tags": [
+        "completed",
+        "old-plan",
+        "plan"
+      ],
+      "superseded_by": null,
+      "durable_knowledge": true,
+      "promoted_to": "docs/guides/x.md",
+      "date": "2026-10-01",
+      "chunk_index": 0,
+      "chunk_total": 1,
+      "content_hash": "8c69503e11653f021b31bbb5ecaa6e03ffa9bd9ec83d151e0926e49718f9e012"
+    },
+    {
+      "id": "plan:7a046fd03a3d20fe24a42a0c",
+      "path": "docs/plan/completed/2026-10-05-replaced-plan.md",
+      "lifecycle": "completed",
+      "title": "Replaced plan",
+      "status": "Superseded",
+      "owner": null,
+      "project_id": null,
+      "task_id": null,
+      "message_id": null,
+      "tags": [
+        "completed",
+        "plan",
+        "replaced",
+        "replaced-plan"
+      ],
+      "superseded_by": "docs/plan/todo/2026-11-01-short-plan.md",
+      "durable_knowledge": false,
+      "promoted_to": null,
+      "date": "2026-10-05",
+      "chunk_index": 0,
+      "chunk_total": 1,
+      "content_hash": "0ea864784797061357004c37de808e206efad49a74dd10f0f543180eb382478b"
+    },
+    {
+      "id": "plan:a7bbbdbfc368c17d9ecfc196",
+      "path": "docs/plan/learning/notes.md",
+      "lifecycle": "learning",
+      "title": "Learning notes",
+      "status": null,
+      "owner": null,
+      "project_id": null,
+      "task_id": null,
+      "message_id": null,
+      "tags": [
+        "learning",
+        "notes"
+      ],
+      "superseded_by": null,
+      "durable_knowledge": false,
+      "promoted_to": null,
+      "date": null,
+      "chunk_index": 0,
+      "chunk_total": 1,
+      "content_hash": "36695ff1f021226aac70bc2cdaecba4260c07833e5ab4cc58553eadcb5713eea"
+    },
+    {
+      "id": "plan:638a62fb2f5e88cf7421872f",
+      "path": "docs/plan/root-level-plan.md",
+      "lifecycle": "root",
+      "title": "Root level",
+      "status": null,
+      "owner": null,
+      "project_id": null,
+      "task_id": null,
+      "message_id": null,
+      "tags": [
+        "level",
+        "root",
+        "root-level-plan"
+      ],
+      "superseded_by": null,
+      "durable_knowledge": false,
+      "promoted_to": null,
+      "date": null,
+      "chunk_index": 0,
+      "chunk_total": 1,
+      "content_hash": "192c584a7b00cacb022b2c376d74ab80fc343ab2def03f543c92a51a9ec0714b"
+    },
+    {
+      "id": "plan:b377265ec7da210719f74eba",
+      "path": "docs/plan/todo/2026-11-01-short-plan.md",
+      "lifecycle": "todo",
+      "title": "Short plan",
+      "status": "Draft",
+      "owner": "builder",
+      "project_id": "project-demo",
+      "task_id": null,
+      "message_id": "MSG-1234",
+      "tags": [
+        "plan",
+        "short",
+        "short-plan",
+        "todo"
+      ],
+      "superseded_by": null,
+      "durable_knowledge": false,
+      "promoted_to": null,
+      "date": "2026-11-01",
+      "chunk_index": 0,
+      "chunk_total": 1,
+      "content_hash": "4ccb248ed7acb00ebe1ad81f6bb4399528afcf216bfa800cb227a07b9701fb00"
+    },
+    {
+      "id": "plan:4fd213eadf8644fc6ba47ef9",
+      "path": "docs/plan/todo/2026-11-02-long-plan.md",
+      "lifecycle": "todo",
+      "title": "Long plan that needs several chunks",
+      "status": "In progress, with a status sentence that runs well past the column width of one hundred and twenty eight characters so that it has to be clamped",
+      "owner": "builder",
+      "project_id": null,
+      "task_id": "task-17",
+      "message_id": null,
+      "tags": [
+        "alpha",
+        "beta",
+        "chunks",
+        "long",
+        "long-plan",
+        "needs",
+        "plan",
+        "several",
+        "that",
+        "todo"
+      ],
+      "superseded_by": null,
+      "durable_knowledge": false,
+      "promoted_to": null,
+      "date": "2026-11-02",
+      "chunk_index": 0,
+      "chunk_total": 2,
+      "content_hash": "cee681b636d2d64324a464f536e68402d8015980dd94ab7175cb83ab4c3ea5bf"
+    },
+    {
+      "id": "plan:4fd213eadf8644fc6ba47ef9#0001",
+      "path": "docs/plan/todo/2026-11-02-long-plan.md",
+      "lifecycle": "todo",
+      "title": "Long plan that needs several chunks",
+      "status": "In progress, with a status sentence that runs well past the column width of one hundred and twenty eight characters so that it has to be clamped",
+      "owner": "builder",
+      "project_id": null,
+      "task_id": "task-17",
+      "message_id": null,
+      "tags": [
+        "alpha",
+        "beta",
+        "chunks",
+        "long",
+        "long-plan",
+        "needs",
+        "plan",
+        "several",
+        "that",
+        "todo"
+      ],
+      "superseded_by": null,
+      "durable_knowledge": false,
+      "promoted_to": null,
+      "date": "2026-11-02",
+      "chunk_index": 1,
+      "chunk_total": 2,
+      "content_hash": "a6c59c8a7749d6a534d171e70aea670311c0acfe1fa67abb703e45742d9c03f8"
+    },
+    {
+      "id": "plan:7eb93ba1429c54ae613c532f",
+      "path": "docs/plan/todo/2026-11-03-one-huge-section.md",
+      "lifecycle": "todo",
+      "title": "One huge section",
+      "status": "Open",
+      "owner": null,
+      "project_id": null,
+      "task_id": null,
+      "message_id": null,
+      "tags": [
+        "huge",
+        "one-huge-section",
+        "section",
+        "todo"
+      ],
+      "superseded_by": null,
+      "durable_knowledge": false,
+      "promoted_to": null,
+      "date": "2026-11-03",
+      "chunk_index": 0,
+      "chunk_total": 4,
+      "content_hash": "688cc87cbbc199999ac589bff3d09753452a543706b29b6ed6dd996cd1725528"
+    },
+    {
+      "id": "plan:7eb93ba1429c54ae613c532f#0001",
+      "path": "docs/plan/todo/2026-11-03-one-huge-section.md",
+      "lifecycle": "todo",
+      "title": "One huge section",
+      "status": "Open",
+      "owner": null,
+      "project_id": null,
+      "task_id": null,
+      "message_id": null,
+      "tags": [
+        "huge",
+        "one-huge-section",
+        "section",
+        "todo"
+      ],
+      "superseded_by": null,
+      "durable_knowledge": false,
+      "promoted_to": null,
+      "date": "2026-11-03",
+      "chunk_index": 1,
+      "chunk_total": 4,
+      "content_hash": "8224efb587ae56ff5fbaabc8d08954cd431cb323e4ddfd310c565a05a25fb469"
+    },
+    {
+      "id": "plan:7eb93ba1429c54ae613c532f#0002",
+      "path": "docs/plan/todo/2026-11-03-one-huge-section.md",
+      "lifecycle": "todo",
+      "title": "One huge section",
+      "status": "Open",
+      "owner": null,
+      "project_id": null,
+      "task_id": null,
+      "message_id": null,
+      "tags": [
+        "huge",
+        "one-huge-section",
+        "section",
+        "todo"
+      ],
+      "superseded_by": null,
+      "durable_knowledge": false,
+      "promoted_to": null,
+      "date": "2026-11-03",
+      "chunk_index": 2,
+      "chunk_total": 4,
+      "content_hash": "796074eea7508172b47d60b41d42c4183739ae8f37197ee725c525e61a51a84c"
+    },
+    {
+      "id": "plan:7eb93ba1429c54ae613c532f#0003",
+      "path": "docs/plan/todo/2026-11-03-one-huge-section.md",
+      "lifecycle": "todo",
+      "title": "One huge section",
+      "status": "Open",
+      "owner": null,
+      "project_id": null,
+      "task_id": null,
+      "message_id": null,
+      "tags": [
+        "huge",
+        "one-huge-section",
+        "section",
+        "todo"
+      ],
+      "superseded_by": null,
+      "durable_knowledge": false,
+      "promoted_to": null,
+      "date": "2026-11-03",
+      "chunk_index": 3,
+      "chunk_total": 4,
+      "content_hash": "94f466a9c32d3f4bad7c892078a5dfcb871bf4cc7a507c99427049379c8aa222"
+    }
+  ],
+  "documents": [
+    {
+      "id": "plan:09bdad50c104119e528d7db8",
+      "chunk_total": 1,
+      "content_hash": "1267d23af36991e3a6e7b2239c64edc3562e4d5920995b8fe319a854da320dea"
+    },
+    {
+      "id": "plan:ce89353f99ea6e21b3aa9cb0",
+      "chunk_total": 1,
+      "content_hash": "8c69503e11653f021b31bbb5ecaa6e03ffa9bd9ec83d151e0926e49718f9e012"
+    },
+    {
+      "id": "plan:7a046fd03a3d20fe24a42a0c",
+      "chunk_total": 1,
+      "content_hash": "0ea864784797061357004c37de808e206efad49a74dd10f0f543180eb382478b"
+    },
+    {
+      "id": "plan:a7bbbdbfc368c17d9ecfc196",
+      "chunk_total": 1,
+      "content_hash": "36695ff1f021226aac70bc2cdaecba4260c07833e5ab4cc58553eadcb5713eea"
+    },
+    {
+      "id": "plan:638a62fb2f5e88cf7421872f",
+      "chunk_total": 1,
+      "content_hash": "192c584a7b00cacb022b2c376d74ab80fc343ab2def03f543c92a51a9ec0714b"
+    },
+    {
+      "id": "plan:b377265ec7da210719f74eba",
+      "chunk_total": 1,
+      "content_hash": "4ccb248ed7acb00ebe1ad81f6bb4399528afcf216bfa800cb227a07b9701fb00"
+    },
+    {
+      "id": "plan:4fd213eadf8644fc6ba47ef9",
+      "chunk_total": 2,
+      "content_hash": "52208a5251f7b9c02af5811b8a53211b5f2941d39e692d537d4ea8be157e6a69"
+    },
+    {
+      "id": "plan:7eb93ba1429c54ae613c532f",
+      "chunk_total": 4,
+      "content_hash": "c8cb502ca1bfae838806bb94ecedc961fdf59834acef3b4464de57ed6d0614ee"
+    }
+  ],
+  "messages": [
+    {
+      "id": "msg:MSG-1:message",
+      "message_id": "MSG-1",
+      "reply_id": null,
+      "chunk_type": "message",
+      "content_hash": "4650b279e86c6451ef78f2444cb23d5ded7bdc9269dda8f9aeeeabd1c0d93857",
+      "content_len": 216
+    },
+    {
+      "id": "msg:MSG-2:message",
+      "message_id": "MSG-2",
+      "reply_id": null,
+      "chunk_type": "message",
+      "content_hash": "7a720ef371658109668bff3773cde30b2bc0bc379e2e33ef0f5b674fee2fcb85",
+      "content_len": 127
+    },
+    {
+      "id": "msg:MSG-3:message",
+      "message_id": "MSG-3",
+      "reply_id": null,
+      "chunk_type": "message",
+      "content_hash": "4e6476b5df59c57099b44af8d18a6050491bb7b4f59b5d485e4fafd3dd9ad97c",
+      "content_len": 122
+    },
+    {
+      "id": "msg:MSG-1:reply:1",
+      "message_id": "MSG-1",
+      "reply_id": "1",
+      "chunk_type": "reply",
+      "content_hash": "7c5d80ca6740e906abfc627f0bd093df3140c6a52e5a27fd4ebc585391b52036",
+      "content_len": 194
+    },
+    {
+      "id": "msg:MSG-1:reply:4",
+      "message_id": "MSG-1",
+      "reply_id": "4",
+      "chunk_type": "reply",
+      "content_hash": "4af8cd2f683563447cc019b6edd2af05c46638a3f1390ebd25c28b4b8f445bc0",
+      "content_len": 362
+    },
+    {
+      "id": "msg:MSG-3:reply:5",
+      "message_id": "MSG-3",
+      "reply_id": "5",
+      "chunk_type": "reply",
+      "content_hash": "bdbf36a8ba8fdfd26f0dca8e6e99e05333fff279168f4a3c50dcb86698f27148",
+      "content_len": 218
+    }
+  ],
+  "messages_msg1": [
+    {
+      "id": "msg:MSG-1:message",
+      "message_id": "MSG-1",
+      "reply_id": null,
+      "chunk_type": "message",
+      "content_hash": "4650b279e86c6451ef78f2444cb23d5ded7bdc9269dda8f9aeeeabd1c0d93857",
+      "content_len": 216
+    },
+    {
+      "id": "msg:MSG-1:reply:1",
+      "message_id": "MSG-1",
+      "reply_id": "1",
+      "chunk_type": "reply",
+      "content_hash": "7c5d80ca6740e906abfc627f0bd093df3140c6a52e5a27fd4ebc585391b52036",
+      "content_len": 194
+    },
+    {
+      "id": "msg:MSG-1:reply:4",
+      "message_id": "MSG-1",
+      "reply_id": "4",
+      "chunk_type": "reply",
+      "content_hash": "4af8cd2f683563447cc019b6edd2af05c46638a3f1390ebd25c28b4b8f445bc0",
+      "content_len": 362
+    }
+  ]
+}

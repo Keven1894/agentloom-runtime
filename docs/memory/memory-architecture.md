@@ -312,7 +312,7 @@ caller are expanded.
 - Do not use embeddings where a structured DB query is the authoritative path.
 - Do not hide source provenance in synthesized answers.
 
-## What this runtime ships (v0.6.0)
+## What this runtime ships (v0.7.0)
 
 | Component | Module | Status |
 |---|---|---|
@@ -322,6 +322,7 @@ caller are expanded.
 | Session identity (agent, operator, workspace key from the VCS remote, lane) | `session/identity.py` | Implemented |
 | Per-store vector indexes: knowledge graph (with partition filtering), messages (viewer filter, in-place patching), plans, DocShare | `memory/` | Implemented, on MySQL or SQLite; the host's own database through `set_connection_factory`; identical results to the reference deployment's indexes |
 | Index invalidation across hosts (marker file + database watermark) | `memory/sync.py` | Implemented |
+| Writers for the plan and message tables, with the shared section chunker (the read side above is the in-process indexes) | `memory/plan_sync.py`, `memory/message_sync.py`, `memory/embedding_sync.py`, `memory/chunking.py` | Implemented, on MySQL or SQLite; chunk ids and hashes identical to the reference deployment's scripts; see [`plan-and-message-sync.md`](plan-and-message-sync.md) |
 | One-way sync of authored knowledge into the searchable copy | `kg/sync/` | Implemented, on MySQL or SQLite; file names from the instance manifest |
 | Store catalog with allowed callers; legal set; scoped and partitioned stores | `retrieval/catalog.py`, `retrieval/policy.py` | Implemented; reads the reference deployment's catalog file unchanged |
 | Federated retrieval with `missing_layers` (deadline, `unscoped`, `unavailable`), RRF / round-robin / CombMNZ, rerank, current first | `retrieval/federate.py`, `retrieval/fuse.py`, `retrieval/rerank.py` | Implemented: the generic pipeline; store searchers, authority annotation and the state block are plugged in by the instance. Ranks identically to the reference deployment on its evaluation sets |
