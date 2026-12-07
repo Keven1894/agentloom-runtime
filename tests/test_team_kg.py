@@ -16,6 +16,7 @@ from pathlib import Path
 
 import pytest
 
+from agentloom_runtime.db import dialect as sql_dialect
 from agentloom_runtime.db.migrate import apply_migrations
 from agentloom_runtime.kg import retrieval, store_owner, team
 from agentloom_runtime.memory import embedding_sync, kg_index
@@ -39,19 +40,37 @@ def one_vec(_text):
     return [1.0, 1.0, 1.0]
 
 
-@pytest.fixture
-def db(tmp_path, monkeypatch):
+MYSQL_URL = os.environ.get("AGENTLOOM_TEST_MYSQL_URL", "").strip()
+BACKENDS = ["sqlite", pytest.param("mysql", marks=pytest.mark.skipif(
+    not MYSQL_URL, reason="set AGENTLOOM_TEST_MYSQL_URL=mysql://user@host:port/db (a disposable database)"))]
+#: Emptied before each MySQL test. The tests delete every row in them: never point at data that matters.
+_MYSQL_TABLES = (team.TEAM_TABLE, team.STATE_TABLE, team.SHARE_TABLE, store_owner.MARKER_TABLE)
+
+
+@pytest.fixture(params=BACKENDS)
+def db(request, tmp_path, monkeypatch):
     from agentloom_runtime import config
     from agentloom_runtime.db import connect
 
     monkeypatch.setenv("AGENTLOOM_ENV_FILE", os.devnull)
     monkeypatch.setattr(config, "_loaded", set())
-    monkeypatch.setenv("AGENTLOOM_DB_DRIVER", "sqlite")
-    monkeypatch.setenv("AGENTLOOM_DB_PATH", str(tmp_path / "local.db"))
-    for var in ("DATABASE_URL", "AGENTLOOM_SESSION_URL", "AGENTLOOM_INSTANCE_ID"):
+    for var in ("DATABASE_URL", "AGENTLOOM_DATABASE_URL", "AGENTLOOM_SESSION_URL", "AGENTLOOM_INSTANCE_ID",
+                "AGENTLOOM_DB_DRIVER", "AGENTLOOM_DB_PATH", "AGENTLOOM_DB_HOST", "AGENTLOOM_DB_NAME",
+                "AGENTLOOM_DB_USER", "AGENTLOOM_DB_PASSWORD"):
         monkeypatch.delenv(var, raising=False)
+    if request.param == "mysql":
+        monkeypatch.setenv("DATABASE_URL", MYSQL_URL)
+    else:
+        monkeypatch.setenv("AGENTLOOM_DB_DRIVER", "sqlite")
+        monkeypatch.setenv("AGENTLOOM_DB_PATH", str(tmp_path / "local.db"))
     c = connect()
     apply_migrations("team", conn=c)
+    if request.param == "mysql":
+        for table in _MYSQL_TABLES:
+            if sql_dialect.table_exists(c, table):
+                c.execute(f"DELETE FROM {table}")
+        c.execute("DROP TABLE IF EXISTS knowledge_embeddings")
+        c.commit()
     kg_index.invalidate_kg_embedding_index()
     yield connect
     c.close()
@@ -233,7 +252,12 @@ def test_leaving_the_team_removes_rows_and_state(conn):
 
 
 def test_the_spec_columns_exist_in_the_migration(conn):
-    columns = {r["name"] for r in conn.execute(f"PRAGMA table_info({team.TEAM_TABLE})").fetchall()}
+    if sql_dialect.of(conn) == "sqlite":
+        columns = {r["name"] for r in conn.execute(f"PRAGMA table_info({team.TEAM_TABLE})").fetchall()}
+    else:
+        columns = {r["COLUMN_NAME"] for r in conn.execute(
+            "SELECT COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ?",
+            [team.TEAM_TABLE]).fetchall()}
     assert set(team.team_spec().insert_columns()) | {"created_at", "updated_at"} <= columns
     assert "CREATE TABLE IF NOT EXISTS `team_kg_embeddings`" in team.team_spec().mysql_ddl
 
