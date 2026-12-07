@@ -385,6 +385,7 @@ retrieval pipeline that serves them.
 | [`docs/memory/adopting-layer-0.md`](docs/memory/adopting-layer-0.md) | **Mounting Layer 0 on your own agent**, without the CORE schema or any particular editor: install, schema, self-check, the bootstrap instruction, and how to add a reader for a host that is not yet supported. |
 | [`docs/memory/adr-001-kg-as-engine.md`](docs/memory/adr-001-kg-as-engine.md) | Architecture decision: the knowledge graph is the runtime *engine* via one graph-first pipeline, not a documentation-only artifact. |
 | [`docs/memory/kg-sync-and-maintenance.md`](docs/memory/kg-sync-and-maintenance.md) | The one-way file → database sync contract that keeps authored knowledge and runtime behavior in agreement. |
+| [`docs/memory/team-of-instances.md`](docs/memory/team-of-instances.md) | **A team of instances**: partners sync their curated knowledge into the owner's store with a token, search their own slice plus what the owner shares, and cannot touch the owner's table. |
 | [`docs/agents/operational-agent-productization-playbook.md`](docs/agents/operational-agent-productization-playbook.md) | An 8-step process for turning a manual workflow into a governed, token-protected, dispatchable MCP agent. |
 
 ## Relationship to the ecosystem

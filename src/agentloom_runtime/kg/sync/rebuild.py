@@ -34,6 +34,10 @@ Modes:
     --no-embed     Skip OpenAI calls; insert content with NULL embedding
                    (keyword fallback still works; useful when offline).
     --reset        Truncate the table first, then full re-embed.
+
+    Owner check: the first committed run records this instance (``instance.id`` in
+    ``.agentloom/instance.json``, or ``$AGENTLOOM_INSTANCE_ID``) as the owner of the table;
+    any run, dry or not, refuses (exit 4) when the table belongs to another instance.
     --only KIND    Restrict to one extractor: domain-skills, builder-knowledge,
                    builder-skills, builder-behaviors, domain-behaviors,
                    domain-docs.
@@ -64,7 +68,8 @@ from typing import Any, Callable, Iterable
 
 from agentloom_runtime.db import connect, get_database_settings, is_mysql
 from agentloom_runtime.db import dialect as sql_dialect
-from agentloom_runtime.kg.paths import get_kg_dir, get_repo_root, get_sync_report_path, kg_files
+from agentloom_runtime.kg.paths import get_instance_id, get_kg_dir, get_repo_root, get_sync_report_path, kg_files
+from agentloom_runtime.kg.store_owner import check_owner, claim
 from agentloom_runtime.kg.sync.graph_sync import run_graph_sync
 
 REPO_ROOT = get_repo_root()
@@ -802,8 +807,18 @@ def main() -> int:
 
     # 2. Load current DB state. Dry-run must not create tables or indexes.
     conn = connect()
+    instance = get_instance_id()
+    owner = check_owner(conn, instance)
+    if not owner.ok:
+        print(f"\n   REFUSED: {owner.reason}")
+        conn.close()
+        return 4
     if not dry_run:
         ensure_table(conn)
+        if instance:
+            claim(conn, instance)
+        else:
+            print("   note: no instance id, so the store is not claimed (set instance.id in .agentloom/instance.json)")
 
     if args.reset and not dry_run:
         print("\n2) --reset: truncating knowledge_embeddings")
@@ -872,9 +887,7 @@ def main() -> int:
     try:
         apply_diff(conn, diff, embeddings, chunks_by_id)
     except Exception as e:
-        print(f"   ERROR: {e}")
-        if backup:
-            print(f"   DB backup preserved at {backup}")
+        print(f"   ERROR: {e}  (rolled back; nothing was written)")
         conn.close()
         return 3
 

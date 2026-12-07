@@ -1,0 +1,536 @@
+"""A team of instances (kg.team, kg.store_owner, service.team_tools), on the local SQLite store.
+
+The exit tests of the design: two instances sync into one store in any order and neither loses a
+row; identical pack chunk ids coexist; a partner never receives a row outside its view, on the
+vector path or the keyword path; a stale clone cannot erase newer knowledge; a partner works with
+only a token; the owner's table cannot be rebuilt by another instance.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+from datetime import datetime, timedelta
+from pathlib import Path
+
+import pytest
+
+from agentloom_runtime.db.migrate import apply_migrations
+from agentloom_runtime.kg import retrieval, store_owner, team
+from agentloom_runtime.memory import embedding_sync, kg_index
+from agentloom_runtime.memory.partition import set_partition_resolver
+from agentloom_runtime.service import MemoryTokenStore, ServicePolicy, ToolService
+from agentloom_runtime.service.mcp_http import Unauthorized
+from agentloom_runtime.service.team_tools import team_tools
+
+OWNER = "owner-inst"
+MODEL = "test-model"
+C1 = "a" * 40
+C2 = "b" * 40
+C3 = "c" * 40
+
+
+def fake_embed(texts, model=None):
+    return [[1.0, float(len(t) % 7), 0.5] for t in texts]
+
+
+def one_vec(_text):
+    return [1.0, 1.0, 1.0]
+
+
+@pytest.fixture
+def db(tmp_path, monkeypatch):
+    from agentloom_runtime import config
+    from agentloom_runtime.db import connect
+
+    monkeypatch.setenv("AGENTLOOM_ENV_FILE", os.devnull)
+    monkeypatch.setattr(config, "_loaded", set())
+    monkeypatch.setenv("AGENTLOOM_DB_DRIVER", "sqlite")
+    monkeypatch.setenv("AGENTLOOM_DB_PATH", str(tmp_path / "local.db"))
+    for var in ("DATABASE_URL", "AGENTLOOM_SESSION_URL", "AGENTLOOM_INSTANCE_ID"):
+        monkeypatch.delenv(var, raising=False)
+    c = connect()
+    apply_migrations("team", conn=c)
+    kg_index.invalidate_kg_embedding_index()
+    yield connect
+    c.close()
+    set_partition_resolver(None)
+    kg_index.invalidate_kg_embedding_index()
+
+
+@pytest.fixture
+def conn(db):
+    c = db()
+    yield c
+    c.close()
+
+
+SETTINGS = team.TeamSettings(owner_instance=OWNER, embedding_model=MODEL)
+
+
+def chunks(*ids, body="knowledge about the coastal sensors"):
+    return [{"chunk_id": cid, "source_file": "domain-skills-graph.json", "node_id": cid.split(":")[-1],
+             "node_type": "skill", "topic": cid, "content": f"{body} ({cid})"} for cid in ids]
+
+
+def rows(conn, instance=None):
+    sql = f"SELECT id, instance_id, chunk_id FROM {team.TEAM_TABLE}"
+    params = []
+    if instance:
+        sql += " WHERE instance_id = ?"
+        params = [instance]
+    return {r["id"] for r in conn.execute(sql, params).fetchall()}
+
+
+def sync(conn, instance, items, commit, expected=None, **kw):
+    return team.sync_instance(conn, instance, items, settings=SETTINGS, commit_sha=commit,
+                              expected_last_commit=expected, embed=fake_embed, **kw)
+
+
+# --- the shared writer engine: scope ------------------------------------------------------------
+
+
+def test_the_engine_scope_confines_diff_and_delete(conn):
+    spec = team.team_spec()
+    a = team.parse_chunks(chunks("kg:skill:x", "kg:skill:y"), "a", SETTINGS)
+    b = team.parse_chunks(chunks("kg:skill:x"), "b", SETTINGS)
+    for slice_, items in (("a", a), ("b", b)):
+        embedding_sync.rebuild(conn, spec, items, model=MODEL, commit=True, embed=fake_embed,
+                               scope={"instance_id": slice_}, log=lambda s: None)
+    result = embedding_sync.rebuild(conn, spec, a[:1], model=MODEL, commit=True, embed=fake_embed,
+                                    scope={"instance_id": "a"}, log=lambda s: None)
+    assert result.diff.to_delete == ["a::kg:skill:y"]
+    assert rows(conn) == {"a::kg:skill:x", "b::kg:skill:x"}
+    embedding_sync.rebuild(conn, spec, [], model=MODEL, commit=True, reset=True, scope={"instance_id": "a"},
+                           log=lambda s: None)
+    assert rows(conn) == {"b::kg:skill:x"}
+
+
+def test_a_scope_column_must_be_a_plain_name(conn):
+    with pytest.raises(ValueError):
+        embedding_sync.load_existing(conn, team.team_spec(), MODEL, {"instance_id = 1 OR 1": "a"})
+
+
+# --- writing ----------------------------------------------------------------------------------------
+
+
+def test_two_instances_sync_in_any_order_and_neither_loses_a_row(conn):
+    sync(conn, "alice", chunks("kg:skill:shared", "kg:skill:a1"), C1)
+    sync(conn, "bob", chunks("kg:skill:shared", "kg:skill:b1"), C1)
+    sync(conn, "alice", chunks("kg:skill:shared", "kg:skill:a1"), C2, expected=C1)
+    sync(conn, "bob", chunks("kg:skill:shared", "kg:skill:b1"), C2, expected=C1)
+    assert rows(conn) == {"alice::kg:skill:shared", "alice::kg:skill:a1", "bob::kg:skill:shared", "bob::kg:skill:b1"}
+
+
+def test_an_unchanged_resync_writes_nothing(conn):
+    sync(conn, "alice", chunks("kg:skill:a1"), C1)
+    again = sync(conn, "alice", chunks("kg:skill:a1"), C2, expected=C1)
+    assert again.summary == {"insert": 0, "update": 0, "unchanged": 1, "delete": 0}
+
+
+def test_content_hash_is_computed_by_the_server(conn):
+    item = chunks("kg:skill:a1")[0] | {"content_hash": "0" * 64}
+    sync(conn, "alice", [item], C1)
+    stored = conn.execute(f"SELECT content_hash FROM {team.TEAM_TABLE}").fetchone()["content_hash"]
+    assert stored != "0" * 64 and len(stored) == 64
+
+
+def test_an_empty_set_is_refused_unless_meant_and_then_deletes_only_that_instance(conn):
+    sync(conn, "alice", chunks("kg:skill:a1"), C1)
+    sync(conn, "bob", chunks("kg:skill:b1"), C1)
+    with pytest.raises(team.TeamSyncRefused) as exc:
+        sync(conn, "alice", [], C2, expected=C1)
+    assert exc.value.code == "empty"
+    sync(conn, "alice", [], C2, expected=C1, allow_empty=True)
+    assert rows(conn) == {"bob::kg:skill:b1"}
+
+
+@pytest.mark.parametrize("secret", [
+    "als_abc123_" + "x" * 20,
+    "sk-" + "A" * 30,
+    "glpat-" + "B" * 20,
+    "ghp_" + "C" * 36,
+    "xoxb-1234567890-abc",
+    "AKIA" + "ABCDEFGHIJKLMNOP",
+    "-----BEGIN RSA PRIVATE KEY-----",
+])
+def test_credential_like_content_is_refused_and_not_echoed(conn, secret):
+    with pytest.raises(team.TeamSyncRefused) as exc:
+        sync(conn, "alice", chunks("kg:skill:a1", body=f"token {secret} here"), C1)
+    assert exc.value.code == "credential"
+    assert secret not in str(exc.value)
+    assert rows(conn) == set()
+
+
+def test_the_owner_and_bad_requests_are_refused(conn):
+    for instance, items, commit, code in (
+        (OWNER, chunks("kg:skill:x"), C1, "owner"),
+        ("../evil", chunks("kg:skill:x"), C1, "bad_instance"),
+        ("alice", chunks("kg:skill:x"), None, "no_commit"),
+        ("alice", chunks("kg:skill:x"), "not-a-sha", "no_commit"),
+        ("alice", [{"chunk_id": "x", "content": "y"}], C1, "bad_request"),
+    ):
+        with pytest.raises(team.TeamSyncRefused) as exc:
+            sync(conn, instance, items, commit)
+        assert exc.value.code == code, instance
+    small = team.TeamSettings(owner_instance=OWNER, embedding_model=MODEL, max_chunks=1)
+    with pytest.raises(team.TeamSyncRefused) as exc:
+        team.sync_instance(conn, "alice", chunks("kg:a", "kg:b"), settings=small, commit_sha=C1, embed=fake_embed)
+    assert exc.value.code == "too_many"
+
+
+def test_a_stale_clone_cannot_erase_newer_knowledge(conn):
+    sync(conn, "alice", chunks("kg:skill:old", "kg:skill:new"), C2)
+    # the other machine has not pulled C2: it would send a set without kg:skill:new
+    with pytest.raises(team.TeamSyncRefused) as exc:
+        sync(conn, "alice", chunks("kg:skill:old"), C3, expected=C1)
+    assert exc.value.code == "stale" and C2 in exc.value.message
+    with pytest.raises(team.TeamSyncRefused):
+        sync(conn, "alice", chunks("kg:skill:old"), C3, expected=None)
+    assert rows(conn, "alice") == {"alice::kg:skill:old", "alice::kg:skill:new"}
+    forced = sync(conn, "alice", chunks("kg:skill:old"), C3, expected=C1, force=True)
+    assert forced.forced and team.sync_status(conn, "alice")["forced"] is True
+    assert team.sync_status(conn, "alice")["last_commit"] == C3
+
+
+def test_a_dry_run_writes_nothing(conn):
+    result = sync(conn, "alice", chunks("kg:skill:a1"), C1, dry_run=True)
+    assert not result.committed and result.summary["insert"] == 1
+    assert rows(conn) == set() and team.sync_status(conn, "alice") is None
+
+
+def test_one_table_one_embedding_model(conn):
+    sync(conn, "alice", chunks("kg:skill:a1"), C1)
+    other = team.TeamSettings(owner_instance=OWNER, embedding_model="another-model")
+    with pytest.raises(team.TeamSyncRefused) as exc:
+        team.sync_instance(conn, "bob", chunks("kg:skill:b1"), settings=other, commit_sha=C1, embed=fake_embed)
+    assert exc.value.code == "model_mismatch"
+
+
+def test_sync_needs_the_team_migrations(tmp_path, monkeypatch):
+    from agentloom_runtime import config
+    from agentloom_runtime.db import connect
+
+    monkeypatch.setenv("AGENTLOOM_ENV_FILE", os.devnull)
+    monkeypatch.setattr(config, "_loaded", set())
+    monkeypatch.setenv("AGENTLOOM_DB_DRIVER", "sqlite")
+    monkeypatch.setenv("AGENTLOOM_DB_PATH", str(tmp_path / "bare.db"))
+    c = connect()
+    try:
+        with pytest.raises(team.TeamSyncRefused) as exc:
+            sync(c, "alice", chunks("kg:skill:a1"), C1)
+        assert exc.value.code == "not_installed"
+    finally:
+        c.close()
+
+
+def test_leaving_the_team_removes_rows_and_state(conn):
+    sync(conn, "alice", chunks("kg:skill:a1", "kg:skill:a2"), C1)
+    sync(conn, "bob", chunks("kg:skill:b1"), C1)
+    assert team.remove_instance(conn, "alice") == {"rows_deleted": 2}
+    assert rows(conn) == {"bob::kg:skill:b1"} and team.sync_status(conn, "alice") is None
+
+
+def test_the_spec_columns_exist_in_the_migration(conn):
+    columns = {r["name"] for r in conn.execute(f"PRAGMA table_info({team.TEAM_TABLE})").fetchall()}
+    assert set(team.team_spec().insert_columns()) | {"created_at", "updated_at"} <= columns
+    assert "CREATE TABLE IF NOT EXISTS `team_kg_embeddings`" in team.team_spec().mysql_ddl
+
+
+# --- the owner marker ---------------------------------------------------------------------------
+
+
+def test_the_owner_marker_refuses_another_instance(conn):
+    assert store_owner.check_owner(conn, "envita").ok  # unclaimed
+    store_owner.claim(conn, "envita")
+    assert store_owner.read_marker(conn) == "envita"
+    assert store_owner.check_owner(conn, "envita").ok
+    other = store_owner.check_owner(conn, "partner-a")
+    assert not other.ok and "would delete" in other.reason
+    assert not store_owner.check_owner(conn, None).ok
+    with pytest.raises(store_owner.StoreOwnedByAnotherInstance):
+        store_owner.claim(conn, "partner-a")
+
+
+def test_rebuild_exits_4_on_another_instances_store(conn, tmp_path, monkeypatch, capsys):
+    from agentloom_runtime.kg.sync import rebuild
+
+    store_owner.claim(conn, "envita")
+    kg_dir = tmp_path / "kg"
+    kg_dir.mkdir()
+    monkeypatch.setattr(rebuild, "KG_DIR", kg_dir)
+    monkeypatch.setattr(rebuild, "EXTRACTORS", {})
+    monkeypatch.setenv("AGENTLOOM_INSTANCE_ID", "partner-a")
+    for argv in (["rebuild"], ["rebuild", "--commit", "--reset", "--no-embed"]):
+        monkeypatch.setattr(sys, "argv", argv)
+        assert rebuild.main() == 4
+    assert "belongs to instance 'envita'" in capsys.readouterr().out
+    monkeypatch.setenv("AGENTLOOM_INSTANCE_ID", "envita")
+    monkeypatch.setattr(sys, "argv", ["rebuild", "--commit", "--no-embed"])
+    monkeypatch.setattr(rebuild, "REPORT", tmp_path / "report.json")
+    assert rebuild.main() == 0
+
+
+# --- reading: the owner's own search, both paths ----------------------------------------------
+
+
+def _owner_rows(conn, items):
+    from agentloom_runtime.kg.sync.rebuild import ensure_table
+
+    ensure_table(conn)
+    for node, content, vec in items:
+        conn.execute("INSERT INTO knowledge_embeddings (id, source_file, node_id, node_type, topic, content, embedding) "
+                     "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                     [f"kg:doc:{node}", "domain-knowledge-graph.json", node, "document", node, content,
+                      json.dumps(vec) if vec else None])
+    conn.commit()
+    kg_index.invalidate_kg_embedding_index()
+
+
+TIERS = {"methods": "internal_research", "runbook": "internal_ops", "salaries": "private_pii",
+         "public-page": "public"}
+
+
+def _resolver(node_id, source_file=None, topic=None, **_kw):
+    return None, TIERS.get(node_id, "internal_ops")
+
+
+def test_search_kg_filters_the_vector_path(conn, monkeypatch):
+    _owner_rows(conn, [(n, f"coastal sensors {n}", [1.0, 1.0, 1.0]) for n in TIERS])
+    set_partition_resolver(_resolver)
+    monkeypatch.setattr(retrieval, "embed_query", lambda q, model=None: [1.0, 1.0, 1.0])
+    hits = retrieval.search_kg("coastal sensors", top_k=10, max_visibility="internal_research")
+    assert {h["node_id"] for h in hits} == {"methods", "public-page"}
+    hits = retrieval.search_kg("coastal sensors", top_k=10, node_ids={"runbook", "methods"})
+    assert {h["node_id"] for h in hits} == {"runbook", "methods"}
+    assert retrieval.search_kg("coastal sensors", node_ids=set()) == []
+
+
+def test_search_kg_filters_the_keyword_fallback_and_can_turn_it_off(conn, monkeypatch):
+    _owner_rows(conn, [(n, f"coastal sensors {n}", None) for n in TIERS])
+    set_partition_resolver(_resolver)
+    monkeypatch.setattr(retrieval, "embed_query", lambda q, model=None: None)
+    unfiltered = retrieval.search_kg("coastal sensors", top_k=10)
+    assert {h["node_id"] for h in unfiltered} == set(TIERS)
+    hits = retrieval.search_kg("coastal sensors", top_k=10, max_visibility="internal_research")
+    assert {h["node_id"] for h in hits} == {"methods", "public-page"}
+    hits = retrieval.search_kg("coastal sensors", top_k=10, node_ids={"salaries"}, max_visibility="internal_ops")
+    assert hits == []
+    assert retrieval.search_kg("coastal sensors", top_k=10, lexical=False) == []
+
+
+def test_the_keyword_filter_does_not_starve_results(conn, monkeypatch):
+    noise = [(f"ops{i}", "coastal sensors " + "x" * (200 - i), None) for i in range(6)]
+    _owner_rows(conn, noise + [("methods", "coastal sensors short", None)])
+    set_partition_resolver(_resolver)
+    monkeypatch.setattr(retrieval, "embed_query", lambda q, model=None: None)
+    hits = retrieval.search_kg("coastal sensors", top_k=1, max_visibility="internal_research")
+    assert [h["node_id"] for h in hits] == ["methods"]
+
+
+# --- sharing ----------------------------------------------------------------------------------------
+
+
+def test_revoke_wins_and_grants_expire(conn):
+    fields = {"methods": frozenset({"*"}), "runbook": frozenset({"alice"})}
+    now = datetime(2026, 12, 7, 12, 0)
+    team.add_share(conn, OWNER, "public-page", audience="alice", now=now - timedelta(days=40))  # expired
+    team.add_share(conn, OWNER, "glossary", audience="*", now=now)
+    team.add_share(conn, OWNER, "methods", audience="bob", action="revoke", expires_days=None, now=now)
+    live = team.load_share_rows(conn, OWNER, now=now)
+    assert team.effective_shares(fields, live, "alice") == {"methods", "runbook", "glossary"}
+    assert team.effective_shares(fields, live, "bob") == {"glossary"}
+    drift = {(d["node_id"], d["kind"]) for d in team.share_drift(fields, live)}
+    assert drift == {("glossary", "grant_not_in_kg"), ("methods", "revoke_not_in_kg")}
+    with pytest.raises(ValueError):
+        team.add_share(conn, OWNER, "x", expires_days=None)
+
+
+def test_share_fields_are_read_from_the_graphs(tmp_path):
+    (tmp_path / "domain-knowledge-graph.json").write_text(json.dumps({"documents": [
+        {"id": "methods", "share": "team"},
+        {"id": "runbook", "share": ["alice", "bob"]},
+        {"id": "private"},
+        {"id": "nested", "children": [{"id": "inner", "share": True}]},
+    ]}), encoding="utf-8")
+    assert team.load_share_fields(tmp_path) == {
+        "methods": frozenset({"*"}), "runbook": frozenset({"alice", "bob"}), "inner": frozenset({"*"})}
+
+
+def test_the_ceiling_reports_withheld_shares():
+    set_partition_resolver(_resolver)
+    try:
+        withheld = team.shares_above_ceiling({"methods", "runbook", "unclassified"}, "internal_research")
+    finally:
+        set_partition_resolver(None)
+    assert {w["node_id"] for w in withheld} == {"runbook", "unclassified"}
+
+
+def test_private_pii_cannot_be_a_partner_ceiling():
+    with pytest.raises(ValueError):
+        team.TeamSettings(owner_instance=OWNER, partner_ceiling="private_pii")
+
+
+# --- reading: views -------------------------------------------------------------------------------
+
+
+@pytest.fixture
+def team_world(db, conn, monkeypatch):
+    _owner_rows(conn, [(n, f"coastal sensors {n}", [1.0, 1.0, 1.0]) for n in TIERS])
+    set_partition_resolver(_resolver)
+    monkeypatch.setattr(retrieval, "embed_query", lambda q, model=None: [1.0, 1.0, 1.0])
+    vec = lambda texts, model=None: [[1.0, 1.0, 1.0] for _ in texts]  # noqa: E731
+    team.sync_instance(conn, "alice", chunks("kg:skill:a1"), settings=SETTINGS, commit_sha=C1, embed=vec)
+    team.sync_instance(conn, "bob", chunks("kg:skill:b1"), settings=SETTINGS, commit_sha=C1, embed=vec)
+    fields = {"methods": frozenset({"*"}), "runbook": frozenset({"*"}), "salaries": frozenset({"*"})}
+    shares = team.SharePolicy(OWNER, fields=lambda: fields, connect=db, ttl_s=0)
+    return team.TeamIndex(db), shares
+
+
+def _ids(hits):
+    return {(h["instance_id"], h.get("node_id")) for h in hits}
+
+
+def test_the_owner_sees_everything_attributed(team_world):
+    index, shares = team_world
+    hits = team.search_team("coastal sensors", team.TeamView(OWNER, True), settings=SETTINGS, index=index,
+                            shares=shares, top_k=20, embed=one_vec)
+    assert ("alice", "a1") in _ids(hits) and ("bob", "b1") in _ids(hits)
+    assert (OWNER, "salaries") in _ids(hits)
+
+
+def test_a_partner_sees_its_own_slice_and_shared_nodes_under_the_ceiling(team_world):
+    index, shares = team_world
+    hits = team.search_team("coastal sensors", team.TeamView("alice", False), settings=SETTINGS, index=index,
+                            shares=shares, top_k=20, embed=one_vec)
+    # runbook (internal_ops) and salaries (private_pii) are shared but above the ceiling; bob is invisible
+    assert _ids(hits) == {("alice", "a1"), (OWNER, "methods")}
+
+
+def test_a_partner_gets_no_keyword_fallback(team_world, monkeypatch):
+    index, shares = team_world
+    monkeypatch.setattr(retrieval, "embed_query", lambda q, model=None: None)
+    hits = team.search_team("coastal sensors", team.TeamView("alice", False), settings=SETTINGS, index=index,
+                            shares=shares, top_k=20, embed=lambda q: None)
+    assert hits == []
+
+
+def test_a_revoke_takes_effect_without_a_rebuild(team_world, conn):
+    index, shares = team_world
+    team.add_share(conn, OWNER, "methods", audience="alice", action="revoke", expires_days=None)
+    hits = team.search_team("coastal sensors", team.TeamView("alice", False), settings=SETTINGS, index=index,
+                            shares=shares, top_k=20, embed=one_vec)
+    assert _ids(hits) == {("alice", "a1")}
+
+
+# --- the service tools ------------------------------------------------------------------------------
+
+
+AUD = "owner-service"
+
+
+@pytest.fixture
+def service(team_world, db):
+    index, shares = team_world
+    store = MemoryTokenStore()
+    tools = team_tools(SETTINGS, connect=db, index=index, shares=shares, token_store=store, audience=AUD,
+                       embed_texts=lambda texts, model=None: [[1.0, 1.0, 1.0] for _ in texts], embed_query=one_vec)
+    svc = ToolService(tools, ServicePolicy(mode="enforce", audience=AUD), store)
+    tokens = {
+        "alice": store.issue("alice", "worker", AUD, scopes={"kg:sync", "kg:read"})[0],
+        "carol": store.issue("carol", "worker", AUD, scopes={"kg:read"})[0],
+        "admin": store.issue(OWNER, "operator", AUD, scopes={"admin"})[0],
+    }
+    return svc, store, tokens
+
+
+def call(svc, name, args, token=None):
+    result = svc.call_tool({"name": name, "arguments": dict(args)}, token)
+    text = result["content"][0]["text"]
+    return result["isError"], (text if result["isError"] else json.loads(text))
+
+
+def test_a_partner_syncs_with_only_a_token_and_its_instance_comes_from_the_token(service, conn):
+    svc, _store, tokens = service
+    status = call(svc, "kg/sync_status", {}, tokens["alice"])[1]
+    error, out = call(svc, "kg/sync", {"chunks": chunks("kg:skill:a2"), "commit_sha": C2, "instance": "bob",
+                                       "expected_last_commit": status["state"]["last_commit"]}, tokens["alice"])
+    assert not error and out["success"] and out["instance_id"] == "alice"
+    assert rows(conn, "alice") == {"alice::kg:skill:a2"} and rows(conn, "bob") == {"bob::kg:skill:b1"}
+
+
+def test_a_refused_sync_is_a_result_not_a_crash(service):
+    svc, _store, tokens = service
+    error, out = call(svc, "kg/sync", {"chunks": chunks("kg:skill:a2"), "commit_sha": C2}, tokens["alice"])
+    assert not error and out == {"success": False, "code": "stale", "error": out["error"]}
+
+
+def test_scopes_and_classes_are_enforced(service):
+    svc, _store, tokens = service
+    assert call(svc, "kg/sync", {"chunks": chunks("kg:x"), "commit_sha": C1}, tokens["carol"])[0]  # no kg:sync
+    assert call(svc, "kg/search", {"query": "coastal"}, None)[0]                                 # anonymous
+    assert call(svc, "kg/share", {"node_id": "methods"}, tokens["alice"])[0]                      # not admin
+    assert call(svc, "kg/team_remove", {"instance": "bob"}, tokens["alice"])[0]
+
+
+def test_search_views_through_the_service(service):
+    svc, _store, tokens = service
+    partner = call(svc, "kg/search", {"query": "coastal sensors", "top_k": 20}, tokens["alice"])[1]
+    assert partner["view"] == "partner"
+    assert {(r["instance_id"], r["node_id"]) for r in partner["results"]} == {("alice", "a1"), (OWNER, "methods")}
+    owner = call(svc, "kg/search", {"query": "coastal sensors", "top_k": 20}, tokens["admin"])[1]
+    assert owner["view"] == "owner" and ("bob", "b1") in {(r["instance_id"], r["node_id"]) for r in owner["results"]}
+
+
+def test_removing_a_partner_revokes_its_tokens_and_rows(service, conn):
+    svc, store, tokens = service
+    error, out = call(svc, "kg/team_remove", {"instance": "alice"}, tokens["admin"])
+    assert not error and out["rows_deleted"] == 1 and out["tokens_revoked"] == 1
+    assert rows(conn, "alice") == set()
+    with pytest.raises(Unauthorized):
+        call(svc, "kg/sync_status", {}, tokens["alice"])
+
+
+def test_share_and_report_through_the_service(service):
+    svc, _store, tokens = service
+    error, out = call(svc, "kg/share", {"node_id": "glossary", "audience": "alice"}, tokens["admin"])
+    assert not error and out["action"] == "grant" and out["expires_at"]
+    report = call(svc, "kg/share_report", {"partner": "alice"}, tokens["admin"])[1]
+    assert {"node_id": "glossary", "audience": "alice"}.items() <= report["drift"][0].items()
+    assert {w["node_id"] for w in report["above_ceiling"]} >= {"runbook", "salaries"}
+
+
+# --- the partner's chunk set ---------------------------------------------------------------------
+
+
+def test_partner_chunks_leave_out_framework_files_and_root_nodes(tmp_path, monkeypatch):
+    from agentloom_runtime.kg.sync import rebuild
+
+    root = tmp_path / "partner"
+    kg_dir = root / "agents" / "knowledge-graphs"
+    (root / ".agentloom").mkdir(parents=True)
+    kg_dir.mkdir(parents=True)
+    (root / "agents" / "skills").mkdir()
+    body = "A skill body long enough to be kept as a chunk by the extractor."
+    for name in ("own", "packed"):
+        (root / "agents" / "skills" / f"{name}.md").write_text(f"# {name}\n\n{body}", encoding="utf-8")
+    (kg_dir / "domain-skills-graph.json").write_text(json.dumps({"skills": [
+        {"id": "own", "name": "Own", "path": "agents/skills/own.md"},
+        {"id": "packed", "name": "Packed", "path": "agents/skills/packed.md"},
+        {"id": "domain:root", "name": "Root", "description": body},
+    ]}), encoding="utf-8")
+    (root / ".agentloom" / "instance.json").write_text(json.dumps({
+        "schema_version": 1, "instance": {"id": "alice"},
+        "managed_files": {"agents/skills/packed.md": {"owner": "framework", "generator": "pack:general",
+                                                      "sha256": "0"}}}), encoding="utf-8")
+    monkeypatch.setenv("AGENTLOOM_REPO_ROOT", str(root))
+    monkeypatch.setattr(rebuild, "REPO_ROOT", root)
+    monkeypatch.setattr(rebuild, "KG_DIR", kg_dir)
+    monkeypatch.setattr(rebuild, "EXTRACTORS", {"domain-skills": ("domain-skills-graph.json",
+                                                                  rebuild.extract_domain_skills)})
+    got = team.collect_partner_chunks()
+    assert [c["chunk_id"] for c in got] == ["kg:skill:own"]
+    from agentloom_runtime.kg.paths import get_instance_id
+
+    assert get_instance_id() == "alice"

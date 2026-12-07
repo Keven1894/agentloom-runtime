@@ -145,6 +145,34 @@ def kg_file(name: str) -> Optional[Path]:
     return get_kg_dir() / fname if fname else None
 
 
+def get_instance_id() -> Optional[str]:
+    """This instance's id: ``$AGENTLOOM_INSTANCE_ID``, else the manifest's ``instance.id``, else ``None``."""
+    override = os.environ.get("AGENTLOOM_INSTANCE_ID", "").strip()
+    if override:
+        return override
+    manifest = load_manifest()
+    if manifest is None:
+        return None
+    instance = manifest.get("instance")
+    value = instance.get("id") if isinstance(instance, dict) else None
+    return value.strip() if isinstance(value, str) and value.strip() else None
+
+
+def framework_managed_paths() -> set[str]:
+    """Repository-relative paths the manifest records as framework-managed (templates and packs)."""
+    manifest = load_manifest()
+    if manifest is None:
+        return set()
+    files = manifest.get("managed_files") or {}
+    if not isinstance(files, dict):
+        return set()
+    return {
+        path.replace("\\", "/")
+        for path, record in files.items()
+        if isinstance(record, dict) and record.get("owner") == "framework"
+    }
+
+
 def get_sync_report_path() -> Path:
     override = os.environ.get("AGENTLOOM_KG_SYNC_REPORT", "").strip()
     if override:

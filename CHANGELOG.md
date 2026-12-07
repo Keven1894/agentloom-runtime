@@ -1,5 +1,42 @@
 # Changelog
 
+## Unreleased
+
+A team of instances: partners share curated knowledge through the owner's service, with a token and
+no database credential (agentloom-runtime#33). Guide: `docs/memory/team-of-instances.md`.
+
+### Added
+- **`kg.team`**: a separate team table (`team_kg_embeddings`, one slice per `instance_id`, row id
+  `<instance>::<chunk_id>`), its sync state, and the `kg_share` table. `sync_instance` replaces only the
+  caller's slice and refuses an empty set, credential-like content, a set without a commit, a stale clone
+  (compare-and-swap on the last commit; `force` is recorded), and a second embedding model.
+  `search_team` serves the owner view (everything, attributed) and the partner view (its own slice plus
+  owner nodes shared with it, at or below a partner ceiling, `internal_research` by default and never
+  `private_pii`; no keyword fallback). Sharing has two forms, the node `share` field and expiring
+  `kg_share` grants; a revoke wins and drift is reported. `collect_partner_chunks` builds a partner's set
+  without framework-managed files and `:root` nodes.
+- **`service.team_tools`**: `kg/sync`, `kg/sync_status` (scope `kg:sync`), `kg/search` (`kg:read`),
+  `kg/share`, `kg/share_report`, `kg/team_remove` (`admin`). The caller's instance comes from its token,
+  never from the arguments. `kg/team_remove` deletes a partner's rows and sync state and revokes its tokens.
+- **Migration group `team`**: MySQL `025_team_kg.sql`, SQLite `0003_team_kg.sql`
+  (`agentloom-session init --group team`).
+- **`kg.store_owner`**: `kg.sync.rebuild --commit` claims `knowledge_embeddings` for its instance, and
+  every later run against a table claimed by another instance (or with no instance id) exits 4 before
+  touching the table, so a partner's checkout cannot erase the owner's knowledge.
+- `kg.paths.get_instance_id()` (`$AGENTLOOM_INSTANCE_ID`, else `instance.id` in the manifest) and
+  `framework_managed_paths()`.
+- `memory.embedding_sync`: an optional `scope` (column → value) confines the diff, the delete and
+  `reset` to one slice of a table; `apply_diff(commit=False)` lets the caller add statements to the same
+  transaction.
+
+### Fixed
+- **`search_kg` keyword fallback ignored partitions.** `search_kg` now takes `max_visibility`,
+  `allowed_categories` and `node_ids`, and applies them to the vector path (before the top-k cut) and to
+  the keyword fallback (paging until the list fills); `lexical=False` turns the fallback off. With no
+  filter arguments it behaves as before.
+- `kg.sync.rebuild`: a failed apply raised `NameError` (`backup` was undefined) instead of reporting the
+  rollback.
+
 ## 0.7.1 — 2026-12-04
 
 Housekeeping found by an outside evaluation of the 0.6 line. No behaviour change for code that
