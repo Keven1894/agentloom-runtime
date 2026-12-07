@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.8.0 — 2026-12-07
 
 A team of instances: partners share curated knowledge through the owner's service, with a token and
 no database credential (agentloom-runtime#33). Guide: `docs/memory/team-of-instances.md`.
