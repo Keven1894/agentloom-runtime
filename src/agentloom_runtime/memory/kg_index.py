@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import threading
-from typing import Any
+from typing import Any, Iterable
 
 import numpy as np
 
@@ -115,10 +115,18 @@ def search_kg_ids_by_vector(
     node_types: list[str] | None = None,
     allowed_categories: list[str] | None = None,
     max_visibility: str | None = None,
+    node_ids: Iterable[str] | None = None,
 ) -> list[tuple[str, float, dict[str, Any]]]:
-    """Return (row_id, cosine score, meta) sorted by score descending."""
+    """Return (row_id, cosine score, meta) sorted by score descending.
+
+    ``node_ids`` keeps only rows of those nodes (an allowlist; empty means none), applied with the
+    partition filter before the top-k cut.
+    """
     matrix, _row_ids, meta = _ensure_matrix()
     if matrix.size == 0 or not meta:
+        return []
+    node_set = set(node_ids) if node_ids is not None else None
+    if node_set is not None and not node_set:
         return []
 
     q = np.array(query_vec, dtype=np.float32)
@@ -130,6 +138,8 @@ def search_kg_ids_by_vector(
     for idx, score in enumerate(scores):
         m = meta[idx]
         if type_set and (m.get("node_type") or "").lower() not in type_set:
+            continue
+        if node_set is not None and m.get("node_id") not in node_set:
             continue
         if allowed_categories is not None or max_visibility is not None:
             if not is_node_allowed(
