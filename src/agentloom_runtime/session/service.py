@@ -84,6 +84,10 @@ POLICY: dict[str, str] = {
 
 assert set(POLICY) == set(codec.OPERATIONS), "every remote operation needs a policy"
 
+#: Operations whose rows carry the id of the token that wrote them (``source_token_id``). The service
+#: fills it from the authenticated principal; a value a client sends is dropped for every operation.
+STAMPED_OPERATIONS = frozenset({"checkpoint", "store_transcript"})
+
 
 class Denied(Exception):
     def __init__(self, status: int, code: str, message: str = ""):
@@ -140,6 +144,9 @@ class SessionService:
             if op not in POLICY:
                 raise Denied(HTTPStatus.BAD_REQUEST, "unknown_operation", op)
             call_args = codec.decode_args(args or {})
+            call_args.pop("source_token_id", None)  # provenance is the server's to decide, never the client's
+            if op in STAMPED_OPERATIONS:
+                call_args["source_token_id"] = principal.token_id
             fn = self._authorize(principal, op, call_args)
             value = fn(**call_args)
             value = self._filter(principal, op, value)
