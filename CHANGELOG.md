@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+- `kg.team.sync_instance`: two concurrent syncs with the same `expected_last_commit` could both commit,
+  leaving a slice that matched neither and a wrong `chunk_count` (#37). The version check and the write
+  now run under a per-instance lock (`GET_LOCK` on MySQL, the write lock on SQLite), which `remove_instance`
+  also takes. A sync that cannot get the lock is refused as `busy`. On SQLite other writers to the store
+  wait while a sync embeds.
+
 ## 0.8.0 — 2026-12-07
 
 A team of instances: partners share curated knowledge through the owner's service, with a token and
