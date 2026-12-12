@@ -29,13 +29,16 @@ Reading (``search_team``)
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
+import sqlite3
 import threading
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any, Callable, Iterable, Mapping, Optional, Sequence
+from typing import Any, Callable, Iterable, Iterator, Mapping, Optional, Sequence
 
 import numpy as np
 
@@ -53,6 +56,7 @@ DEFAULT_EMBED_MODEL = "text-embedding-3-small"
 DEFAULT_MAX_CHUNKS = 5000
 DEFAULT_MAX_CONTENT_CHARS = 6000
 DEFAULT_GRANT_DAYS = 30
+LOCK_WAIT_SECONDS = 60
 PARTNER_CEILINGS = ("public", "internal_research", "internal_ops")
 
 _INSTANCE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
@@ -242,6 +246,43 @@ def sync_status(conn: Any, instance: str) -> Optional[dict[str, Any]]:
             "synced_by": row["synced_by"], "synced_at": str(row["synced_at"]) if row["synced_at"] else None}
 
 
+@contextmanager
+def _instance_lock(conn: Any, instance: str) -> Iterator[None]:
+    """Hold one instance's slice from the version check to the commit.
+
+    Without it two syncs carrying the same ``expected_last_commit`` both pass the check. MySQL takes
+    a named lock per database and instance. SQLite takes the store's write lock, so other writers to
+    that file wait while this sync embeds. Either way an earlier read view on ``conn`` is ended first,
+    so the check reads what the previous holder committed. The block commits; anything it leaves
+    uncommitted is rolled back.
+    """
+    busy = TeamSyncRefused("busy", f"another write of {instance} is still running; try again")
+    if sql_dialect.of(conn) == sql_dialect.MYSQL:
+        database = conn.execute("SELECT DATABASE() AS db").fetchone()["db"]
+        # Server-wide names of at most 64 characters; the table's collation ignores case, so must this.
+        name = "agentloom_team:" + hashlib.sha256(f"{database}\0{instance}".lower().encode()).hexdigest()[:40]
+        if conn.execute("SELECT GET_LOCK(?, ?) AS got", [name, LOCK_WAIT_SECONDS]).fetchone()["got"] != 1:
+            raise busy
+        try:
+            conn.commit()
+            yield
+        finally:
+            conn.rollback()
+            conn.execute("SELECT RELEASE_LOCK(?) AS released", [name]).fetchone()
+    else:
+        conn.commit()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+        except sqlite3.OperationalError as exc:
+            if "locked" not in str(exc).lower() and "busy" not in str(exc).lower():
+                raise
+            raise busy from None
+        try:
+            yield
+        finally:
+            conn.rollback()
+
+
 def sync_instance(
     conn: Any,
     instance: str,
@@ -274,6 +315,30 @@ def sync_instance(
         raise TeamSyncRefused("empty", "an empty set would delete every row of this instance; "
                               "pass allow_empty to mean it")
 
+    args = dict(commit_sha=commit_sha, expected_last_commit=expected_last_commit, force=force, dry_run=dry_run,
+                synced_by=synced_by, embed=embed, mysql=mysql, log=log)
+    if dry_run:  # writes nothing, so needs no lock
+        return _apply_sync(conn, instance, chunks, settings, **args)
+    with _instance_lock(conn, instance):
+        return _apply_sync(conn, instance, chunks, settings, **args)
+
+
+def _apply_sync(
+    conn: Any,
+    instance: str,
+    chunks: list[TeamChunk],
+    settings: TeamSettings,
+    *,
+    commit_sha: Optional[str],
+    expected_last_commit: Optional[str],
+    force: bool,
+    dry_run: bool,
+    synced_by: Optional[str],
+    embed: Optional[Callable[..., list[list[float]]]],
+    mysql: Optional[bool],
+    log: Callable[[str], None],
+) -> TeamSyncResult:
+    """The version check, diff and write of :func:`sync_instance`."""
     state = sync_status(conn, instance)
     previous = state["last_commit"] if state else None
     if not force and previous and expected_last_commit != previous:
@@ -323,14 +388,12 @@ def remove_instance(conn: Any, instance: str) -> dict[str, int]:
     """Delete one instance's rows and sync state (leaving the team). Its Git repository is untouched."""
     check_instance_id(instance)
     _require_installed(conn)
-    rows = conn.execute(f"SELECT COUNT(*) AS n FROM {TEAM_TABLE} WHERE instance_id = ?", [instance]).fetchone()["n"]
-    try:
+    with _instance_lock(conn, instance):
+        rows = conn.execute(f"SELECT COUNT(*) AS n FROM {TEAM_TABLE} WHERE instance_id = ?",
+                            [instance]).fetchone()["n"]
         conn.execute(f"DELETE FROM {TEAM_TABLE} WHERE instance_id = ?", [instance])
         conn.execute(f"DELETE FROM {STATE_TABLE} WHERE instance_id = ?", [instance])
         conn.commit()
-    except Exception:
-        conn.rollback()
-        raise
     return {"rows_deleted": int(rows)}
 
 

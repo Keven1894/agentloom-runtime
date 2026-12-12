@@ -77,6 +77,7 @@ skills) and `:root` nodes. The service still checks every chunk:
 | `stale` | `expected_last_commit` is not the commit of the slice's last sync |
 | `model_mismatch` | the table holds vectors from another embedding model |
 | `owner` | the owner does not sync into the team table |
+| `busy` | another write of the same instance held its lock for more than 60 seconds |
 
 Row ids are `<instance>::<chunk_id>` and content hashes are computed by the server, so two partners
 with the same pack chunk id keep separate rows, and a client cannot fake "unchanged".
@@ -89,6 +90,9 @@ first asks `kg/sync_status`, checks that the returned commit is an ancestor of i
 AgentLoom CLI, `git merge-base --is-ancestor`), and sends it back as `expected_last_commit`. If another
 machine synced in between, the service refuses with `stale`. `force` overrides and is recorded in
 `team_kg_sync_state.forced`.
+
+The check and the write run under a per-instance lock, so two syncs that overlap cannot both pass it.
+On SQLite that lock is the store's write lock: other writers to the file wait while a sync embeds.
 
 ## What a partner sees
 

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 import sys
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -211,6 +212,69 @@ def test_a_stale_clone_cannot_erase_newer_knowledge(conn):
     forced = sync(conn, "alice", chunks("kg:skill:old"), C3, expected=C1, force=True)
     assert forced.forced and team.sync_status(conn, "alice")["forced"] is True
     assert team.sync_status(conn, "alice")["last_commit"] == C3
+
+
+def _concurrent_syncs(db, commit_a, commit_b, expected):
+    """Two syncs of one instance that overlap between the version check and the write."""
+    barrier = threading.Barrier(2)
+    outcome = {}
+
+    def slow_embed(texts, model=None):
+        try:
+            barrier.wait(timeout=1)  # breaks, harmlessly, when the other sync is held at the lock
+        except threading.BrokenBarrierError:
+            pass
+        return fake_embed(texts)
+
+    def run(name, commit):
+        c = db()
+        try:
+            team.sync_instance(c, "alice", chunks("kg:skill:base", f"kg:skill:{name}"), settings=SETTINGS,
+                               commit_sha=commit, expected_last_commit=expected, embed=slow_embed)
+            outcome[name] = "committed"
+        except team.TeamSyncRefused as exc:
+            outcome[name] = exc.code
+        except Exception as exc:  # noqa: BLE001
+            outcome[name] = type(exc).__name__
+        finally:
+            c.close()
+
+    threads = [threading.Thread(target=run, args=a) for a in (("x", commit_a), ("y", commit_b))]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    return outcome
+
+
+def test_concurrent_syncs_from_the_same_state_commit_only_once(db, conn):
+    sync(conn, "alice", chunks("kg:skill:base"), C1)
+    outcome = _concurrent_syncs(db, C2, C3, expected=C1)
+    assert sorted(outcome.values()) == ["committed", "stale"]
+    winner = next(k for k, v in outcome.items() if v == "committed")
+    conn.commit()
+    assert rows(conn, "alice") == {"alice::kg:skill:base", f"alice::kg:skill:{winner}"}
+    assert team.sync_status(conn, "alice")["chunk_count"] == 2
+
+
+def test_concurrent_first_syncs_commit_only_once(db, conn):
+    outcome = _concurrent_syncs(db, C1, C2, expected=None)
+    assert sorted(outcome.values()) == ["committed", "stale"]
+    conn.commit()
+    assert len(rows(conn, "alice")) == team.sync_status(conn, "alice")["chunk_count"] == 2
+
+
+def test_an_open_read_view_does_not_hide_a_newer_sync(db, conn):
+    sync(conn, "alice", chunks("kg:skill:x"), C1)
+    other = db()
+    try:
+        assert team.sync_status(other, "alice")["last_commit"] == C1  # opens a read view on MySQL
+        sync(conn, "alice", chunks("kg:skill:x", "kg:skill:y"), C2, expected=C1)
+        with pytest.raises(team.TeamSyncRefused) as exc:
+            sync(other, "alice", chunks("kg:skill:x"), C3, expected=C1)
+        assert exc.value.code == "stale"
+    finally:
+        other.close()
 
 
 def test_a_dry_run_writes_nothing(conn):
