@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.8.1 — 2026-12-12
 
 ### Fixed
 - `kg.team.sync_instance`: two concurrent syncs with the same `expected_last_commit` could both commit,
