@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+### Added
+- **Which device token wrote each checkpoint and transcript** (#40). Migration 026 (MySQL) adds a nullable
+  `source_token_id` to `session_checkpoints` and `session_transcripts`; 0004 (SQLite) adds it to
+  `session_checkpoints`. The session service fills it from the authenticated principal for `checkpoint` and
+  `store_transcript` and drops any value a client sends; direct-database clients and history stay NULL. The
+  column is part of an INSERT only when a value is given, so an unmigrated database still accepts every other
+  writer. `resume` and `session_get_checkpoint` return `provenance` on the last checkpoint (`{"source": <token note>,
+  "revoked": bool}`, or `{"source": "unknown"}`) and print `recorded on: <device>  (reported as <host> / <ide>)`. The
+  token must belong to the same agent: another agent's device names are never resolved. Provenance is shown, never a
+  filter. No foreign key, so a revoked or purged token does not hide the history it wrote. Apply 026 before deploying a
+  stamping service.
+
 ## 0.8.1 — 2026-12-12
 
 ### Fixed

@@ -81,6 +81,31 @@ Transcripts are redacted on the client before upload, and the redactor knows thi
 service's token format (`als_<token_id>_<secret>`). A token pasted into a
 conversation is stored as `[redacted:session-token]`.
 
+## Which device wrote a checkpoint
+
+A person who works on two computers has one token per computer, and the token's `note` names the device
+(`agentloom-session-admin token issue --agent <id> --note device:laptop-b`). The service stamps the id of the
+authenticated token on every checkpoint and transcript it writes (`source_token_id`, migration 026). A value a
+client sends is ignored; a client that talks to the database directly leaves the column NULL, as does every row
+written before the migration.
+
+`resume` and `session_get_checkpoint` then say where the last checkpoint was recorded:
+
+```
+recorded on: laptop-a  (reported as hotel-wifi-12 / cursor)
+```
+
+The name comes from the writing token's note, so it does not change when the host name does. A revoked token shows
+`laptop-a (token revoked)`; its checkpoints stay. When the origin cannot be resolved the line falls back to the
+client-reported host and IDE, and `provenance` in the checkpoint is `{"source": "unknown"}`.
+
+What provenance is not: it is **shown, never used as a filter**, so resume still finds the same session from any
+device, and it grants nothing. A token that belongs to another agent is never resolved, so one person's device names
+do not reach another person: a team partner's resume sees no owner devices.
+
+Apply migration 026 **before** deploying a service that stamps the column; older runtimes keep working against the
+migrated database (their statements name their columns).
+
 ## Running the service
 
 ```bash
