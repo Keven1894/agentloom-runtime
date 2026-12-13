@@ -222,7 +222,7 @@ def search_message_chunks_by_vector(
                 batch = ids[start:start + 500]
                 marks = ",".join("?" for _ in batch)
                 rows = conn.execute("SELECT source_id FROM business_versions WHERE source_kind = 'message' "
-                                    f"AND version > 0 AND source_id IN ({marks})", batch).fetchall()
+                                    f"AND source_id IN ({marks})", batch).fetchall()
                 managed.update(row["source_id"] for row in rows)
         finally:
             conn.close()

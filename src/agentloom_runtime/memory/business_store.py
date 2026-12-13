@@ -195,6 +195,33 @@ def reply_message(conn: Any, *, actor: str, event_id: str, message_id: str,
                     "status": final_status, "index_state": "pending"})
 
 
+def enqueue_existing(conn: Any, *, kind: str, actor: str, after_id: str = "", limit: int = 200) -> dict:
+    """Queue one explicit keyset batch without rewriting existing business rows.
+
+    The adapter authorizes task access. Message backfill includes only the
+    actor's sent/received messages. Register version zero as managed so legacy
+    vector readers can stop serving the old copy during this cutover.
+    """
+    if kind not in {"task", "message"} or not actor:
+        raise ValueError("provide a business kind and authorized actor")
+    _begin(conn)
+    table = "tasks" if kind == "task" else "messages"
+    participant = " AND (reporter = ? OR recipient = ?)" if kind == "message" else ""
+    params = [after_id] + ([actor, actor] if kind == "message" else []) + [min(1000, max(1, int(limit)))]
+    rows = conn.execute(f"SELECT id FROM {table} WHERE id > ?{participant} ORDER BY id LIMIT ?", params).fetchall()
+    count = 0
+    d = sql.of(conn)
+    for row in rows:
+        snapshot = _snapshot(conn, kind, row["id"])
+        if snapshot is None:
+            continue
+        conn.execute("INSERT INTO business_versions (source_kind, source_id, version) VALUES (?, ?, 0) " +
+                     sql.upsert(d, ["source_kind", "source_id"], {"source_id": sql.incoming(d, "source_id")}), [kind, row["id"]])
+        index_events.enqueue(conn, kind, row["id"], _sha(snapshot))
+        count += 1
+    return {"kind": kind, "queued": count, "after_id": rows[-1]["id"] if rows else after_id, "scanned": len(rows)}
+
+
 def index_pending(*, limit: int = 20, connect_fn: Callable = connect) -> list[dict]:
     def handle(event):
         conn = connect_fn()

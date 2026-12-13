@@ -49,6 +49,13 @@ draft replies are excluded. Parent-row locks and source fingerprints prevent
 an old worker from replacing a newer document. Source changes during indexing
 enqueue the latest revision and replay safely.
 
+Use `enqueue_existing` explicitly during cutover to backfill existing rows in
+keyset batches. It preserves their content and baseline version, registers them
+as managed, and atomically queues their current fingerprints. Message batches
+include only the actor's sent/received messages. Repeating a completed batch
+does not create duplicate index work. The normal worker does not automatically
+broaden this scope to other business data.
+
 `business_store.search` accepts `kind`, `query`, `actor` and `limit`. Message
 results are restricted to the actor's sent/received messages. Task access must
 be restricted by the service adapter; the Owner adapter grants it only to its

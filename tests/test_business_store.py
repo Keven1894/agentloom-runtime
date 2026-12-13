@@ -178,3 +178,36 @@ def test_business_cutover_excludes_stale_vectors_even_from_a_warm_cache(business
     monkeypatch.setattr(message_index, "connect", store.connect)
     monkeypatch.setenv("AGENTLOOM_BUSINESS_READS", "1")
     assert message_index.search_message_chunks_by_vector([1., 0.]) == []
+
+
+def test_existing_task_backfill_keeps_source_version_and_is_idempotent(business_db):
+    assert task()["version"] == 0
+    before = task()
+    first = write(business.enqueue_existing, kind="task", actor="owner", limit=1)
+    assert first["queued"] == 1 and task() == before
+    assert business.index_pending(connect_fn=store.connect)[0]["state"] == "indexed"
+    second = write(business.enqueue_existing, kind="task", actor="owner", limit=1)
+    assert second == first and business.index_pending(connect_fn=store.connect) == []
+    assert write(business.enqueue_existing, kind="task", actor="owner", after_id=first["after_id"])["scanned"] == 0
+    with store.connect() as conn:
+        assert business.search(conn, kind="task", query="original description", actor="owner")
+
+
+def test_message_backfill_is_participant_scoped_and_registers_version_zero(business_db, monkeypatch):
+    import numpy as np
+    from agentloom_runtime.memory import message_index
+    with store.connect() as conn:
+        for identity, sender, recipient in (("owner-seed", "alice", "bob"), ("other-seed", "charlie", "dave")):
+            conn.execute("INSERT INTO messages (id, reporter, recipient, title, description, category, severity, status) "
+                         "VALUES (?, ?, ?, 'Synthetic', 'existing synthetic message content', 'team_message', 'normal', 'open')",
+                         [identity, sender, recipient])
+        conn.commit()
+    assert write(business.enqueue_existing, kind="message", actor="alice")["queued"] == 1
+    with store.connect() as conn:
+        rows = conn.execute("SELECT source_id, version FROM business_versions").fetchall()
+        assert [(row["source_id"], row["version"]) for row in rows] == [("owner-seed", 0)]
+    row = {"message_id": "owner-seed", "chunk_type": "message", "reply_id": None}
+    monkeypatch.setattr(message_index, "_ensure_matrix", lambda model: (np.array([[1., 0.]]), [row]))
+    monkeypatch.setattr(message_index, "connect", store.connect)
+    monkeypatch.setenv("AGENTLOOM_BUSINESS_READS", "1")
+    assert message_index.search_message_chunks_by_vector([1., 0.]) == []
