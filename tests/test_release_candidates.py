@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import sqlite3
 import subprocess
@@ -31,7 +32,7 @@ from agentloom_runtime.memory.release_preview import (
     preview_release,
 )
 from agentloom_runtime.memory.release_validation import CandidateError, CandidateSources
-from agentloom_runtime.memory.release_store import LegacyCoverageError, ReleaseConflict, ReleaseStore
+from agentloom_runtime.memory.release_store import LegacyCoverageError, ReleaseConflict, ReleaseStore, _same_embedding
 from agentloom_runtime.retrieval import Caller, RetrievalSettings, StoreCatalog, map_stores
 from agentloom_runtime.service.auth import Principal
 from agentloom_runtime.service.team_tools import team_tools
@@ -688,6 +689,22 @@ def test_unapproved_uncached_rows_stop_the_entire_embedding_batch(preview_repo, 
         )
     assert blocked.value.blocked == {"knowledge": 0, "plans": 1}
     assert store.state("fixture").active_release is None
+
+
+def test_finite_json_vector_roundoff_is_accepted_while_corruption_is_rejected(preview_repo, release_store):
+    root, policy, git = preview_repo
+    store, _ = release_store
+    component = 0.00038933753967285156
+    assert _same_embedding([math.nextafter(component, 0.0), 1.0], [component, 1.0])
+    assert not _same_embedding([component * 1.001, 1.0], [component, 1.0])
+    assert not _same_embedding([float("nan"), 1.0], [component, 1.0])
+    assert not _same_embedding([component], [component, 1.0])
+    assert not _same_embedding(None, [component, 1.0])
+    candidate = build_release_candidate(root, git("rev-parse", "HEAD"), policy)
+    vectors = prepare_release_vectors(candidate, embed=lambda texts, **_: [[component, 1.0] for _ in texts])
+    active = store.publish(candidate, vectors, expected=store.state("fixture"),
+                           trusted_head=lambda: candidate.manifest["commit"], is_ancestor=lambda *_: True)
+    assert active.active_release is not None
 
 
 def test_federated_knowledge_and_plan_reads_share_the_request_release(preview_repo, release_store, monkeypatch):

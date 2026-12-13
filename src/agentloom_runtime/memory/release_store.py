@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
@@ -88,6 +89,24 @@ def _read_rows(rows: Any) -> list[ReleaseRow]:
         )
         for row in rows
     ]
+
+
+def _same_embedding(actual: list[float] | None, expected: list[float] | None) -> bool:
+    if expected is None:
+        return actual is None
+    if not valid_vector(actual, len(expected)):
+        return False
+    # MySQL JSON can round a finite double by one ULP while serializing it.
+    return all(abs(left - right) <= 2 * max(math.ulp(left), math.ulp(right))
+               for left, right in zip(actual, expected))
+
+
+def _readback_matches(stored: list[ReleaseRow], expected: dict[tuple[str, str], ReleaseRow]) -> bool:
+    observed = {(row.layer, row.row_id): row for row in stored}
+    return observed.keys() == expected.keys() and all(
+        observed[key].payload == row.payload and _same_embedding(observed[key].embedding, row.embedding)
+        for key, row in expected.items()
+    )
 
 
 def _require_legacy_coverage(conn: Any, candidate: ReleaseCandidate) -> None:
@@ -374,7 +393,7 @@ class ReleaseStore:
                 stored = _read_rows(raw_rows)
             except ValueError:
                 stored = []
-            matches = {(row.layer, row.row_id): row for row in stored} == rows
+            matches = _readback_matches(stored, rows)
             if not matches:
                 self._reject(conn, instance, release)
                 if current.active_release == release:
