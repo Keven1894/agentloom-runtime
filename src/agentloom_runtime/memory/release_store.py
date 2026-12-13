@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
@@ -182,6 +183,46 @@ class ReleaseStore:
         with self._connect() as conn:
             if _state(conn, candidate.manifest["source"]["instance"]).active_release is None:
                 _require_legacy_coverage(conn, candidate)
+
+    def legacy_plan_vectors(self, candidate: ReleaseCandidate, *, reviewed_scope: str) -> dict[str, str]:
+        """Read exact, model-labelled plan vectors in the reviewed Owner scope."""
+        manifest = candidate.manifest
+        if reviewed_scope != manifest["permission_fingerprint"]:
+            raise CandidateError("Legacy plan reuse approval names a different permission scope")
+        instance = manifest["source"]["instance"]
+        requested = {chunk.id: chunk for chunk in candidate.chunks["plans"]}
+        verified: dict[str, str] = {}
+        with self._connect() as conn:
+            if _state(conn, instance).active_release is not None:
+                return verified
+            if check_owner(conn, instance).marker != instance:
+                raise CandidateError("Legacy plan reuse requires the same confirmed Owner instance")
+            if not dialect.table_exists(conn, "plan_embeddings"):
+                return verified
+            ids = sorted(requested)
+            for start in range(0, len(ids), 500):
+                batch = ids[start:start + 500]
+                marks = ",".join("?" for _ in batch)
+                rows = conn.execute(
+                    "SELECT id, path, content, content_hash, embedding, embedding_model "
+                    f"FROM plan_embeddings WHERE id IN ({marks}) AND embedding_model = ?",
+                    [*batch, manifest["model"]],
+                ).fetchall()
+                for row in rows:
+                    chunk = requested.get(row["id"])
+                    content = row["content"]
+                    if (chunk is None or chunk.path != row["path"] or not isinstance(content, str)
+                            or row["embedding_model"] != manifest["model"]
+                            or chunk.content_hash != row["content_hash"]
+                            or chunk.content_hash != hashlib.sha256(content.encode("utf-8")).hexdigest()):
+                        continue
+                    try:
+                        vector = json.loads(row["embedding"])
+                    except (TypeError, ValueError):
+                        continue
+                    if valid_vector(vector, manifest["dimensions"]):
+                        verified[chunk.id] = json.dumps(vector)
+        return verified
 
     def require_scope(self, instance: str, permission_scope: str) -> None:
         """Refuse revoked material before sending candidate text to a provider."""

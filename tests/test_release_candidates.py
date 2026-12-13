@@ -16,6 +16,7 @@ from agentloom_runtime.db import DatabaseSettings, connect
 from agentloom_runtime.db.adapter import MySQLConnectionAdapter
 from agentloom_runtime.db.migrate import apply_migrations
 from agentloom_runtime.kg import retrieval
+from agentloom_runtime.kg.store_owner import claim
 from agentloom_runtime.kg.team import TeamSettings
 from agentloom_runtime.kg.sync.rebuild import collect_candidate_chunks
 from agentloom_runtime.memory.owner_publisher import publish_owner_head
@@ -23,6 +24,7 @@ from agentloom_runtime.memory.plan_index import search_plan_chunks_by_vector
 from agentloom_runtime.memory.plan_sync import collect_plan_candidate
 from agentloom_runtime.memory.release_reader import current_owner_release, owner_release_request
 from agentloom_runtime.memory.release_preview import (
+    EmbeddingApprovalError,
     build_release_candidate,
     main as preview_main,
     prepare_release_vectors,
@@ -591,6 +593,101 @@ def test_first_owner_release_rechecks_legacy_catalog_before_activation(preview_r
     with pytest.raises(LegacyCoverageError, match="1 legacy plan documents"):
         store.publish(candidate, vectors, expected=store.state("fixture"), trusted_head=head, is_ancestor=lambda *_: True)
     assert checks == 2 and store.state("fixture").active_release is None
+
+
+def _seed_legacy_plan_vectors(open_db, candidate):
+    with open_db() as conn:
+        claim(conn, candidate.manifest["source"]["instance"])
+        embedding_type = "JSON" if conn.dialect == "mysql" else "TEXT"
+        conn.execute(
+            "CREATE TABLE plan_embeddings (id VARCHAR(191) PRIMARY KEY, path VARCHAR(512), content TEXT, "
+            f"content_hash CHAR(64), embedding {embedding_type}, embedding_model VARCHAR(191))"
+        )
+        conn.executemany(
+            "INSERT INTO plan_embeddings (id, path, content, content_hash, embedding, embedding_model) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            [(row.id, row.path, row.content, row.content_hash, "[3.0, 4.0]", candidate.manifest["model"])
+             for row in candidate.chunks["plans"]],
+        )
+        conn.commit()
+
+
+def test_legacy_plan_reuse_keeps_unapproved_plan_text_out_of_provider_calls(preview_repo, release_store):
+    root, policy, git = preview_repo
+    store, open_db = release_store
+    head = lambda: git("rev-parse", "HEAD")
+    approved = {**policy, "embedding_approved_paths": [REFERENCE]}
+    candidate = build_release_candidate(root, head(), approved)
+    scope = candidate.manifest["permission_fingerprint"]
+    _seed_legacy_plan_vectors(open_db, candidate)
+    approved["legacy_plan_reuse_permission_fingerprint"] = scope
+    provider_calls = []
+    reports = []
+    approved_texts = {row.content for row in candidate.chunks["knowledge"]}
+
+    def embed(texts, model):
+        assert model == candidate.manifest["model"]
+        assert set(texts) <= approved_texts
+        provider_calls.extend(texts)
+        return [[1.0, 2.0] for _ in texts]
+
+    active = publish_owner_head(store, root, approved, trusted_head=head, embed=embed, on_candidate=reports.append)
+    assert active.active_release is not None
+    assert set(provider_calls) == approved_texts
+    assert reports[0]["legacy_plan_vectors_reused"] == len(candidate.chunks["plans"])
+    assert reports[0]["layers"]["plans"]["missing"] == 0
+    assert all(row.embedding == [3.0, 4.0] for row in store.pin("fixture").rows("plans"))
+
+
+def test_legacy_plan_reuse_requires_matching_owner_scope_and_vector_metadata(preview_repo, release_store):
+    root, policy, git = preview_repo
+    store, open_db = release_store
+    candidate = build_release_candidate(root, git("rev-parse", "HEAD"), policy)
+    scope = candidate.manifest["permission_fingerprint"]
+    with pytest.raises(CandidateError, match="confirmed Owner"):
+        store.legacy_plan_vectors(candidate, reviewed_scope=scope)
+    _seed_legacy_plan_vectors(open_db, candidate)
+    with pytest.raises(CandidateError, match="different permission scope"):
+        store.legacy_plan_vectors(candidate, reviewed_scope="unreviewed scope")
+    first = candidate.chunks["plans"][0]
+    assert first.id in store.legacy_plan_vectors(candidate, reviewed_scope=scope)
+    with open_db() as conn:
+        changes = (
+            ("path", "docs/plan/other.md", first.path),
+            ("content_hash", "0" * 64, first.content_hash),
+            ("content", "Stale body", first.content),
+            ("embedding_model", "different-model", candidate.manifest["model"]),
+            ("embedding", "[0, 0]", "[3.0, 4.0]"),
+        )
+        for column, bad, original in changes:
+            conn.execute(f"UPDATE plan_embeddings SET {column} = ? WHERE id = ?", [bad, first.id])
+            conn.commit()
+            assert first.id not in store.legacy_plan_vectors(candidate, reviewed_scope=scope)
+            conn.execute(f"UPDATE plan_embeddings SET {column} = ? WHERE id = ?", [original, first.id])
+            conn.commit()
+    assert first.id in store.legacy_plan_vectors(candidate, reviewed_scope=scope)
+
+
+def test_unapproved_uncached_rows_stop_the_entire_embedding_batch(preview_repo, release_store):
+    root, policy, git = preview_repo
+    store, open_db = release_store
+    head = lambda: git("rev-parse", "HEAD")
+    limited = {**policy, "embedding_approved_paths": [REFERENCE]}
+    candidate = build_release_candidate(root, head(), limited)
+    scope = candidate.manifest["permission_fingerprint"]
+    _seed_legacy_plan_vectors(open_db, candidate)
+    first = candidate.chunks["plans"][0]
+    with open_db() as conn:
+        conn.execute("UPDATE plan_embeddings SET embedding = NULL WHERE id = ?", [first.id])
+        conn.commit()
+    limited["legacy_plan_reuse_permission_fingerprint"] = scope
+    with pytest.raises(EmbeddingApprovalError) as blocked:
+        publish_owner_head(
+            store, root, limited, trusted_head=head,
+            embed=lambda *_args, **_kwargs: pytest.fail("The candidate with an unapproved row reached the provider"),
+        )
+    assert blocked.value.blocked == {"knowledge": 0, "plans": 1}
+    assert store.state("fixture").active_release is None
 
 
 def test_federated_knowledge_and_plan_reads_share_the_request_release(preview_repo, release_store, monkeypatch):

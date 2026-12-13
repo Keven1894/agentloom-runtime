@@ -35,6 +35,15 @@ class ReleaseCandidate:
     plans: list[PlanChunk]
     graphs: dict[str, Any]
     approved_deletions: dict[str, frozenset[str]]
+    embedding_approved_paths: frozenset[str] | None
+
+
+class EmbeddingApprovalError(CandidateError):
+    """One or more uncached rows lack permission to use the provider."""
+
+    def __init__(self, blocked: dict[str, int]):
+        super().__init__("Owner release needs external embedding approval for uncached sources")
+        self.blocked = blocked
 
 
 def _git(repo: Path, *args: str) -> bytes:
@@ -97,6 +106,13 @@ def build_release_candidate(
     source_identity = {name: policy[name] for name in ("instance", "repository", "branch")}
     scope = release_digest({"source": source_identity, "permission_scope": policy["permission_scope"]})
     approved_paths = frozenset(policy["approved_paths"])
+    approved_for_embedding = policy.get("embedding_approved_paths")
+    if approved_for_embedding is not None and (
+        not isinstance(approved_for_embedding, (list, tuple))
+        or any(not isinstance(name, str) or name not in approved_paths for name in approved_for_embedding)
+    ):
+        raise CandidateError("Embedding approval must name only approved source paths")
+    embedding_paths = None if approved_for_embedding is None else frozenset(approved_for_embedding)
     source_hashes = policy.get("approved_source_hashes")
     if source_hashes is not None and (
         not isinstance(source_hashes, Mapping)
@@ -171,7 +187,7 @@ def build_release_candidate(
     }
     return ReleaseCandidate(
         manifest, summary, {"knowledge": list(knowledge), "plans": list(plans)}, documents, graph_documents,
-        approved_deletions,
+        approved_deletions, embedding_paths,
     )
 
 
@@ -216,10 +232,24 @@ def prepare_release_vectors(
             for layer, chunks in candidate.chunks.items()
         })
     missing: dict[str, Chunk | PlanChunk] = {}
-    for chunks in candidate.chunks.values():
+    pending_approval: dict[str, list[str]] = {layer: [] for layer in LAYERS}
+    approved = candidate.embedding_approved_paths
+    for layer, chunks in candidate.chunks.items():
         for chunk in chunks:
-            if chunk.content_hash not in cache:
-                missing.setdefault(chunk.content_hash, chunk)
+            digest = chunk.content_hash
+            if digest in cache:
+                continue
+            path = (chunk.md_path or chunk.source_file) if isinstance(chunk, Chunk) else chunk.path
+            if approved is not None and path not in approved:
+                pending_approval[layer].append(digest)
+                continue
+            missing.setdefault(digest, chunk)
+    blocked = {
+        layer: sum(digest not in missing for digest in digests)
+        for layer, digests in pending_approval.items()
+    }
+    if any(blocked.values()):
+        raise EmbeddingApprovalError(blocked)
     generated = embed_chunks(
         list(missing.values()), no_embed=False, model=manifest["model"], embed=embed,
         strict_dimensions=dimensions, log=lambda _: None,
