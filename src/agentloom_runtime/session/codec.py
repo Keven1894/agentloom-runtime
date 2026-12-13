@@ -107,6 +107,7 @@ OPERATIONS: dict[str, str] = {
     # one session
     "get_session": "session_opt",
     "checkpoint": "plain",
+    "get_checkpoint": "plain",
     "list_checkpoints": "plain",
     "hours_since_last_checkpoint": "plain",
     "list_decisions": "plain",
@@ -122,6 +123,8 @@ OPERATIONS: dict[str, str] = {
     "get_workspace_session_tree": "plain",
     # transcripts and archive
     "store_transcript": "pair",
+    "get_transcript_index_state": "plain",
+    "index_pending": "plain",
     "count_transcripts": "plain",
     "list_transcripts": "transcript_record_list",
     "get_transcript_record": "transcript_record_opt",

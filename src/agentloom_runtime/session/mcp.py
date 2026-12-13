@@ -344,7 +344,7 @@ def tool_session_get_context(arguments: dict[str, Any]) -> str:
 def tool_session_get_checkpoint(arguments: dict[str, Any]) -> str:
     session_id = arguments.get("session_id")
     if session_id:
-        cps = store.list_checkpoints(session_id, limit=3)
+        cps = store.list_checkpoints(session_id, limit=3, include_history=False)
         if not cps:
             return f"No checkpoints found for session: {session_id}"
         lines = [f"# Checkpoints for Session `{session_id}`\n"]

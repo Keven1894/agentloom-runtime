@@ -48,7 +48,7 @@ Session memory is advisory to the agent's work; authorization is not.
 
 | Situation | Behavior |
 |---|---|
-| Service unreachable | Commands warn and exit 0. `checkpoint` writes the resume point to a local **spool**; `agentloom-session spool flush` replays it when the service is back. The spool stores the identity and lane, not a session id, because only the service can resolve the session. |
+| Service unreachable | Commands warn and exit 0. `checkpoint` writes an immutable event to a local **spool**; `agentloom-session spool flush` replays it in predecessor order. A known target session is pinned. Stale predecessors become history and cannot replace another host's progress. |
 | Token missing, unknown, expired or revoked | 401. The client stops (exit 1). The reason is recorded in the audit trail, not returned to the caller. |
 | Operation outside the token's scope | 403. The client stops (exit 1). |
 | Audit write fails | The call still completes; a warning goes to stderr. |
@@ -58,15 +58,20 @@ Session memory is advisory to the agent's work; authorization is not.
 | Kind | Operations | Rule for an `agent` token |
 |---|---|---|
 | identity | `open_session`, `resume`, `search_sessions` | The agent id is replaced with the token's agent. Forking from another agent's session is refused. |
-| session | `checkpoint`, `list_checkpoints`, `list_decisions`, `park_session`, `close_session`, `set_session_title`, `get_session_lineage`, `hours_since_last_checkpoint`, `live_hosts`, `get_session` | The session must belong to the token's agent. An unknown id and someone else's id get the same 403, so existence is not confirmed. |
+| session | `checkpoint`, `get_checkpoint`, `list_checkpoints`, `list_decisions`, `park_session`, `close_session`, `set_session_title`, `get_session_lineage`, `hours_since_last_checkpoint`, `live_hosts`, `get_session` | The session must belong to the token's agent. An unknown id and someone else's id get the same 403, so existence is not confirmed. |
 | workspace | `resolve_workspace_key`, `list_workspace_aliases`, `get_workspace_session_tree` | Read-only; the tree is pruned to the agent's own sessions. |
 | upload | `store_transcript` | Written as the token's agent, into its own session. Transcripts are redacted on the client before upload. |
 | archive | `list_transcripts`, `count_transcripts`, `load_transcript`, `search_archive` | Filtered to the token's agent. Archive chunks carry no agent column, so search scopes through the owning transcript, and a scoped search always uses the scan rather than the channel search. |
-| archive record | `get_transcript_record` | The transcript must belong to the token's agent. |
-| admin | `add_workspace_alias`, `index_workspace`, `compact_embeddings`, `backfill_content_cjk` | Admin only. |
+| archive record | `get_transcript_record`, `get_transcript_index_state` | The transcript must belong to the token's agent. |
+| admin | `add_workspace_alias`, `index_workspace`, `index_pending`, `compact_embeddings`, `backfill_content_cjk` | Admin only. |
 
 An `admin` token may act on every session. Give it to the deployment operator,
 not to agents.
+
+Protocol 2 requires idempotent checkpoint event fields and refuses unguarded
+legacy writes. Summary checkpoints do not automatically archive conversations.
+Read the [upgrade and archival guide](checkpoint-events-and-archive.md) before
+upgrading a running deployment.
 
 ## Archive search without an embedding key
 

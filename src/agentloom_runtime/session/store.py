@@ -20,7 +20,7 @@ import sys
 import uuid
 import zlib
 from dataclasses import asdict, dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
 from functools import lru_cache
 from typing import Any, Optional
 
@@ -49,6 +49,7 @@ __all__ = [
     "SessionRecord",
     "TranscriptRecord",
     "checkpoint",
+    "get_checkpoint",
     "close_session",
     "list_session_hosts",
     "live_hosts",
@@ -56,6 +57,8 @@ __all__ = [
     "get_session_lineage",
     "get_workspace_session_tree",
     "index_transcript",
+    "index_pending",
+    "get_transcript_index_state",
     "compact_embeddings",
     "count_transcripts",
     "index_workspace",
@@ -556,11 +559,7 @@ def open_session(
             return SessionRecord.from_row(existing), False
 
         if parent_session_id and not fork_checkpoint_id:
-            cp_row = conn.execute(
-                "SELECT checkpoint_id FROM session_checkpoints "
-                "WHERE session_id = ? ORDER BY created_at DESC LIMIT 1",
-                [parent_session_id],
-            ).fetchone()
+            cp_row = _latest_checkpoint(conn, parent_session_id)
             if cp_row:
                 fork_checkpoint_id = cp_row["checkpoint_id"]
             if not fork_reason:
@@ -636,11 +635,60 @@ def checkpoint(
     transcript_citations: Optional[list[Any]] = None,
     payload: Optional[dict[str, Any]] = None,
     host: Optional[HostContext] = None,
+    event_id: Optional[str] = None,
+    occurred_at: Optional[str] = None,
+    expected_checkpoint_id: Optional[str] = None,
+    check_previous: bool = False,
 ) -> str:
-    """Record a resume point for a session. Returns the checkpoint id."""
-    checkpoint_id = str(uuid.uuid4())
+    """Save an idempotent event, retaining stale progress as history.
+
+    Guarded clients name the head they observed. A mismatch is archived but
+    cannot change the resume point. The session row serializes both the check
+    and write across hosts. Event metadata lives in the existing JSON payload
+    so this protocol does not require a destructive schema migration.
+    """
+    checkpoint_id = str(uuid.UUID(event_id)) if event_id else str(uuid.uuid4())
+    if occurred_at:
+        when = datetime.fromisoformat(occurred_at.replace("Z", "+00:00"))
+        if when.tzinfo is None:
+            raise ValueError("occurred_at must include a timezone")
+    if payload and "checkpoint_event" in payload:
+        raise ValueError("checkpoint_event is reserved metadata")
+    body = dict(session_id=session_id, next_action=next_action, open_plan_path=open_plan_path,
+                vcs_head=vcs_head, vcs_branch=vcs_branch, vcs_status_summary=vcs_status_summary,
+                decisions=decisions, transcript_citations=transcript_citations, payload=payload,
+                host=asdict(host) if host else None, occurred_at=occurred_at,
+                expected_checkpoint_id=expected_checkpoint_id, check_previous=check_previous)
+    digest = hashlib.sha256(json.dumps(body, sort_keys=True, ensure_ascii=False,
+                                      separators=(",", ":")).encode()).hexdigest()
     conn = connect()
     try:
+        if sql.of(conn) == sql.SQLITE:
+            conn.execute("BEGIN IMMEDIATE")
+        suffix = " FOR UPDATE" if sql.of(conn) == sql.MYSQL else ""
+        session = conn.execute("SELECT session_id, status FROM agent_sessions WHERE session_id = ?" + suffix,
+                               [session_id]).fetchone()
+        if session is None:
+            raise ValueError("unknown session")
+        existing = conn.execute(f"SELECT {_CHECKPOINT_COLUMNS} FROM session_checkpoints "
+                                "WHERE checkpoint_id = ?", [checkpoint_id]).fetchone()
+        if existing:
+            event = (_from_json(existing["payload_json"]) or {}).get("checkpoint_event", {})
+            if existing["session_id"] != session_id or event.get("body_sha256") != digest:
+                raise ValueError("checkpoint event ID was already used for a different body")
+            conn.commit()
+            return checkpoint_id
+        previous = _latest_checkpoint(conn, session_id)
+        previous_id = previous["checkpoint_id"] if previous else None
+        previous_event = (_from_json(previous["payload_json"]) or {}).get("checkpoint_event", {}) if previous else {}
+        historical = bool(check_previous and (expected_checkpoint_id != previous_id or session["status"] != "open"))
+        enriched = dict(payload or {})
+        enriched["checkpoint_event"] = {
+            "event_id": checkpoint_id, "occurred_at": occurred_at or datetime.now(timezone.utc).isoformat(),
+            "expected_checkpoint_id": expected_checkpoint_id, "observed_checkpoint_id": previous_id,
+            "historical": historical, "sequence": int(previous_event.get("sequence", 0)) + 1,
+            "body_sha256": digest,
+        }
         conn.execute(
             """
             INSERT INTO session_checkpoints
@@ -662,15 +710,15 @@ def checkpoint(
                 next_action,
                 _as_json(decisions),
                 _as_json(transcript_citations),
-                _as_json(payload),
+                _as_json(enriched),
             ],
         )
         now = sql.now(sql.of(conn))
-        conn.execute(
-            f"UPDATE agent_sessions SET last_checkpoint_at = {now}, updated_at = {now} "
-            "WHERE session_id = ?",
-            [session_id],
-        )
+        if not historical:
+            conn.execute(
+                f"UPDATE agent_sessions SET last_checkpoint_at = {now}, updated_at = {now} "
+                "WHERE session_id = ?", [session_id],
+            )
         conn.commit()
         if host:
             _touch_host(conn, session_id, host)
@@ -701,13 +749,45 @@ def _checkpoint_from_row(row: Any) -> dict[str, Any]:
     }
 
 
-def list_checkpoints(session_id: str, limit: int = 10) -> list[dict[str, Any]]:
+def _current_checkpoint_filter(conn: Any) -> str:
+    expr = "JSON_EXTRACT(payload_json, '$.checkpoint_event.historical')"
+    if sql.of(conn) == sql.MYSQL:
+        return f"COALESCE(JSON_UNQUOTE({expr}), 'false') != 'true'"
+    return f"COALESCE({expr}, 0) = 0"
+
+
+def _checkpoint_order(conn: Any) -> str:
+    expr = "JSON_EXTRACT(payload_json, '$.checkpoint_event.sequence')"
+    if sql.of(conn) == sql.MYSQL:
+        expr = f"CAST(JSON_UNQUOTE({expr}) AS UNSIGNED)"
+    return f"COALESCE({expr}, 0) DESC, created_at DESC, checkpoint_id DESC"
+
+
+def _latest_checkpoint(conn: Any, session_id: str) -> Any:
+    return conn.execute(f"SELECT {_CHECKPOINT_COLUMNS} FROM session_checkpoints WHERE session_id = ? "
+                        f"AND {_current_checkpoint_filter(conn)} ORDER BY {_checkpoint_order(conn)} LIMIT 1",
+                        [session_id]).fetchone()
+
+
+def get_checkpoint(session_id: str, checkpoint_id: str) -> Optional[dict[str, Any]]:
     conn = connect()
     try:
+        row = conn.execute(f"SELECT {_CHECKPOINT_COLUMNS} FROM session_checkpoints "
+                           "WHERE session_id = ? AND checkpoint_id = ?", [session_id, checkpoint_id]).fetchone()
+        return _checkpoint_from_row(row) if row else None
+    finally:
+        conn.close()
+
+
+def list_checkpoints(session_id: str, limit: int = 10, include_history: bool = False) -> list[dict[str, Any]]:
+    conn = connect()
+    try:
+        current_only = "" if include_history else f" AND {_current_checkpoint_filter(conn)}"
+        order = "created_at DESC, checkpoint_id DESC" if include_history else _checkpoint_order(conn)
         rows = conn.execute(
             f"""
             SELECT {_CHECKPOINT_COLUMNS} FROM session_checkpoints
-            WHERE session_id = ? ORDER BY created_at DESC, checkpoint_id DESC LIMIT ?
+            WHERE session_id = ? {current_only} ORDER BY {order} LIMIT ?
             """,
             [session_id, int(limit)],
         ).fetchall()
@@ -914,7 +994,7 @@ def hours_since_last_checkpoint(session_id: str) -> Optional[float]:
         row = conn.execute(
             f"""
             SELECT {sql.minutes_since(sql.of(conn), "MAX(created_at)")} AS age_minutes
-            FROM session_checkpoints WHERE session_id = ?
+            FROM session_checkpoints WHERE session_id = ? AND {_current_checkpoint_filter(conn)}
             """,
             [session_id],
         ).fetchone()
@@ -957,6 +1037,7 @@ def list_decisions(
             SELECT checkpoint_id, session_id, created_at, host_hint, decisions_json, payload_json
             FROM session_checkpoints
             WHERE session_id IN ({placeholders})
+              AND {_current_checkpoint_filter(conn)}
               AND (decisions_json IS NOT NULL OR payload_json LIKE '%supersedes%')
             ORDER BY created_at DESC, checkpoint_id DESC
             LIMIT ?
@@ -1029,13 +1110,7 @@ def resume(
             return None
 
         session = SessionRecord.from_row(row)
-        latest = conn.execute(
-            f"""
-            SELECT {_CHECKPOINT_COLUMNS} FROM session_checkpoints
-            WHERE session_id = ? ORDER BY created_at DESC, checkpoint_id DESC LIMIT 1
-            """,
-            [session.session_id],
-        ).fetchone()
+        latest = _latest_checkpoint(conn, session.session_id)
 
         # Read liveness before recording our own, or this host shows up as its
         # own company on the very first resume.
@@ -1411,12 +1486,16 @@ def store_transcript(
     conn = _archive_connect()
     try:
         existing = conn.execute(
-            "SELECT transcript_id, content_sha256, title, title_source FROM session_transcripts "
-            "WHERE source_host = ? AND source_ref = ?",
+            "SELECT transcript_id, content_sha256, title, title_source, agent_id, workspace_key FROM session_transcripts "
+            "WHERE source_host = ? AND source_ref = ? FOR UPDATE",
             [doc.source_host, doc.source_ref],
         ).fetchone()
 
         if existing:
+            if agent_id and existing["agent_id"] and existing["agent_id"] != agent_id:
+                raise PermissionError("conversation already belongs to another agent")
+            if existing["workspace_key"].casefold() != workspace_key.casefold():
+                raise ValueError("conversation belongs to another memory workspace; use an explicit remap")
             transcript_id = existing["transcript_id"]
             title, title_source = next_archive_title(
                 derived_title, existing["title"], existing["title_source"]
@@ -1424,7 +1503,8 @@ def store_transcript(
             if existing["content_sha256"] == digest:
                 if when is not None:
                     _stamp_captured_at(conn, transcript_id, when)
-                    conn.commit()
+                _queue_transcript_index(conn, transcript_id)
+                conn.commit()
                 return transcript_id, False
             conn.execute(
                 """
@@ -1483,6 +1563,7 @@ def store_transcript(
                     when,
                 ],
             )
+        _queue_transcript_index(conn, transcript_id)
         conn.commit()
         return transcript_id, True
     except Exception:
@@ -1663,6 +1744,7 @@ def set_transcript_presentation(transcript_id: str, payload: Any) -> TranscriptR
             "captured_at = captured_at WHERE transcript_id = ?",
             [_as_json(pack), transcript_id],
         )
+        _queue_transcript_index(conn, transcript_id)
         conn.commit()
         updated = conn.execute(
             f"SELECT {_TRANSCRIPT_COLUMNS} FROM session_transcripts WHERE transcript_id = ?",
@@ -1865,11 +1947,63 @@ def _load_transcript_row(
         conn.close()
 
 
+def _archive_index_version(row: Any) -> str:
+    return hashlib.sha256(json.dumps({
+        "content_sha256": row["content_sha256"], "workspace_key": row["workspace_key"],
+        "presentation": _parse_presentation(_row_value(row, "presentation_json")),
+    }, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def _queue_transcript_index(conn: Any, transcript_id: str) -> None:
+    from agentloom_runtime.memory.index_events import enqueue
+    row = conn.execute("SELECT content_sha256, workspace_key, presentation_json FROM session_transcripts "
+                       "WHERE transcript_id = ?", [transcript_id]).fetchone()
+    if row:
+        enqueue(conn, "transcript", transcript_id, _archive_index_version(row))
+
+
+def get_transcript_index_state(transcript_id: str) -> Optional[dict[str, Any]]:
+    from agentloom_runtime.memory.index_events import get_state
+    from agentloom_runtime.memory.embedding_provider import get_embedding_model
+    conn = _archive_connect()
+    try:
+        state = get_state(conn, "transcript", transcript_id)
+        if state is None:
+            return None
+        row = conn.execute("SELECT COUNT(*) AS n FROM session_transcript_chunks "
+                           "WHERE transcript_id = ? AND embedding_model = ?",
+                           [transcript_id, get_embedding_model()]).fetchone()
+        state["chunks"] = int(row["n"])
+        state["search_state"] = ("lexical_ready" if state["chunks"] else "no_indexable_prose") if state["state"] == "indexed" else state["state"]
+        return state
+    finally:
+        conn.close()
+
+
+def index_pending(limit: int = 20) -> list[dict[str, Any]]:
+    """Replay committed archive jobs lexically, without any external provider."""
+    from agentloom_runtime.memory.index_events import SourceChanged, process
+    from agentloom_runtime.memory.embedding_provider import get_embedding_model
+    def handle(event):
+        try:
+            index_transcript(event.source_id, model=get_embedding_model(), expected_version=event.source_version)
+        except SourceChanged:
+            conn = _archive_connect()
+            try:
+                _queue_transcript_index(conn, event.source_id)
+                conn.commit()
+            finally:
+                conn.close()
+            raise
+    return process({"transcript": handle}, limit=limit, connect_fn=_archive_connect)
+
+
 def index_transcript(
     transcript_id: str,
     *,
     model: str,
     embed_fn: Optional[Any] = None,
+    expected_version: Optional[str] = None,
 ) -> dict[str, int]:
     """Chunk one archived conversation and upsert its index rows.
 
@@ -1885,6 +2019,10 @@ def index_transcript(
     row = _load_transcript_row(transcript_id=transcript_id)
     if row is None or row.get("body_zlib") is None:
         return {"chunks": 0, "embedded": 0, "unchanged": 0}
+    from agentloom_runtime.memory.index_events import SourceChanged
+    version = _archive_index_version(row)
+    if expected_version and expected_version != version:
+        raise SourceChanged("archive changed before indexing")
 
     doc = TranscriptDocument.from_dict(
         json.loads(zlib.decompress(row["body_zlib"]).decode("utf-8"))
@@ -1916,6 +2054,12 @@ def index_transcript(
 
     conn = _archive_connect()
     try:
+        # Archive writes take this same parent lock. Even a worker whose lease
+        # expired cannot overwrite an index for a newer source fingerprint.
+        current = conn.execute("SELECT content_sha256, workspace_key, presentation_json FROM session_transcripts "
+                               "WHERE transcript_id = ? FOR UPDATE", [transcript_id]).fetchone()
+        if current is None or _archive_index_version(current) != version:
+            raise SourceChanged("archive changed before index commit")
         # Test for a vector's presence rather than selecting it: re-indexing
         # only needs to know whether one exists, and pulling the column here
         # would move the whole archive's embeddings for a no-op run.

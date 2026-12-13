@@ -14,12 +14,14 @@ replayed later. Authentication errors are not offline errors: they raise
 from __future__ import annotations
 
 import json
+import hashlib
 import os
 import socket
+import tempfile
 import urllib.error
 import urllib.request
 import uuid
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
 
@@ -140,28 +142,83 @@ def default_spool_dir() -> Path:
 class Spool:
     """Checkpoints written while the service was unreachable.
 
-    An entry records the *identity and lane*, not a session id, because the
-    session id itself can only be resolved by the service. Replay resolves
-    the session first, then writes the checkpoint.
+    Entries retain the identity, lane, event ID, original time and predecessor.
+    A known session ID is pinned before sending, so a lost acknowledgement
+    cannot replay into a different session. Unknown predecessors are guarded
+    too: they become history when the server already has progress.
     """
 
     def __init__(self, directory: Optional[Path] = None):
         self.directory = directory or default_spool_dir()
 
+    @staticmethod
+    def _write(path: Path, payload: dict[str, Any]) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
+                                         prefix=".pending-", delete=False) as tmp:
+            temporary = Path(tmp.name)
+            try:
+                json.dump(payload, tmp, ensure_ascii=False, indent=2)
+                tmp.flush()
+                os.fsync(tmp.fileno())
+            except BaseException:
+                temporary.unlink(missing_ok=True)
+                raise
+        try:
+            os.replace(temporary, path)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+    def _head_path(self, identity: dict[str, Any]) -> Path:
+        identity = dict(identity, lane=identity.get("lane", "default"))
+        key = hashlib.sha256(json.dumps(identity, sort_keys=True).casefold().encode()).hexdigest()
+        return self.directory / "heads" / f"{key}.json"
+
+    def remember(self, identity: dict[str, Any], session_id: str, checkpoint_id: Optional[str]) -> None:
+        self._write(self._head_path(identity), {"session_id": session_id, "checkpoint_id": checkpoint_id})
+
+    def observed(self, identity: dict[str, Any]) -> dict[str, Any]:
+        path = self._head_path(identity)
+        return json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+
     def add(self, entry: dict[str, Any]) -> Path:
         """Spool ``{"identity": {...}, "checkpoint": {store.checkpoint kwargs}}``."""
-        self.directory.mkdir(parents=True, exist_ok=True)
         payload = dict(entry)
-        payload["checkpoint"] = codec.encode_args(dict(entry.get("checkpoint") or {}))
-        payload.setdefault("spooled_at", datetime.now().isoformat())
-        path = self.directory / f"{datetime.now():%Y%m%dT%H%M%S}-{uuid.uuid4().hex[:8]}.json"
-        path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        cp = dict(entry.get("checkpoint") or {})
+        observed = self.observed(entry["identity"])
+        # Consecutive offline writes form a chain. Two concurrent writers that
+        # saw the same predecessor remain a visible fork, rather than guessing.
+        if "expected_checkpoint_id" not in cp:
+            pending = [json.loads(p.read_text(encoding="utf-8")) for p in self.entries()]
+            same_lane = [p for p in pending if p["identity"] == entry["identity"]]
+            predecessor = same_lane[-1]["checkpoint"].get("event_id") if same_lane else observed.get("checkpoint_id")
+            cp["expected_checkpoint_id"] = predecessor
+        cp.setdefault("check_previous", True)
+        cp.setdefault("event_id", str(uuid.uuid4()))
+        cp.setdefault("occurred_at", datetime.now(timezone.utc).isoformat())
+        payload.setdefault("session_id", observed.get("session_id"))
+        payload["checkpoint"] = codec.encode_args(cp)
+        payload.setdefault("spooled_at", cp["occurred_at"])
+        path = self.directory / f"{datetime.now(timezone.utc):%Y%m%dT%H%M%S%f}-{cp['event_id']}.json"
+        self._write(path, payload)
         return path
 
     def entries(self) -> list[Path]:
         if not self.directory.is_dir():
             return []
-        return sorted(self.directory.glob("*.json"))
+        pending = [(p, json.loads(p.read_text(encoding="utf-8")))
+                   for p in sorted(self.directory.glob("*.json"))]
+        result = []
+        # Follow causal order even if a laptop's clock moved backwards.
+        while pending:
+            ids = {e["checkpoint"].get("event_id") for _, e in pending} - {None}
+            ready = [(p, e) for p, e in pending if e["checkpoint"].get("expected_checkpoint_id") not in ids]
+            if not ready:
+                raise ValueError("checkpoint spool contains a predecessor cycle")
+            ready_paths = {p for p, _ in ready}
+            result.extend(p for p, _ in ready)
+            pending = [(p, e) for p, e in pending if p not in ready_paths]
+        return result
 
     def flush(self, remote: RemoteStore) -> list[dict[str, Any]]:
         """Replay spooled checkpoints, oldest first. Stops at the first offline error."""
@@ -169,18 +226,44 @@ class Spool:
         for path in self.entries():
             entry = json.loads(path.read_text(encoding="utf-8"))
             ident = entry["identity"]
+            # Upgrade pre-protocol entries once, before making any request.
+            # An unknown predecessor is deliberately not replaced by today's head.
+            cp = entry["checkpoint"]
+            cp.setdefault("event_id", str(uuid.uuid5(uuid.NAMESPACE_URL, path.name)))
+            cp.setdefault("occurred_at", entry.get("spooled_at") or datetime.now(timezone.utc).isoformat())
+            if datetime.fromisoformat(cp["occurred_at"].replace("Z", "+00:00")).tzinfo is None:
+                cp["occurred_at"] = datetime.fromisoformat(cp["occurred_at"]).astimezone(timezone.utc).isoformat()
+            cp.setdefault("expected_checkpoint_id", None)
+            cp["check_previous"] = True
+            self._write(path, entry)
             # Spooled offline, so the workspace alias was never resolved.
             workspace_key = remote.resolve_workspace_key(ident["workspace_key"])
             lane = ident.get("lane", "default")
             pack = remote.resume(ident["agent_id"], ident["operator_id"], workspace_key, lane=lane, peek=True)
-            if pack is None:
+            if entry.get("session_id"):
+                session_id = entry["session_id"]
+            elif pack is None:
                 session, _ = remote.open_session(
                     ident["agent_id"], ident["operator_id"], workspace_key, lane=lane
                 )
                 session_id = session.session_id
             else:
                 session_id = pack.session.session_id
-            checkpoint_id = remote.checkpoint(session_id, **codec.decode_args(entry["checkpoint"]))
-            path.unlink()
-            results.append({"spooled_at": entry.get("spooled_at"), "session_id": session_id, "checkpoint_id": checkpoint_id})
+            # Persist the resolved target too, so a retry cannot drift into a
+            # replacement session opened while the acknowledgement was lost.
+            entry["session_id"] = session_id
+            self._write(path, entry)
+            checkpoint_id = remote.checkpoint(session_id, **codec.decode_args(cp))
+            receipt = remote.get_checkpoint(session_id, checkpoint_id)
+            event = ((receipt or {}).get("payload") or {}).get("checkpoint_event", {})
+            if event.get("event_id") != cp["event_id"]:
+                raise RuntimeError("checkpoint receipt missing; entry retained for a compatible service")
+            current = remote.resume(ident["agent_id"], ident["operator_id"], workspace_key, lane=lane, peek=True)
+            if current:
+                self.remember(ident, current.session.session_id, (current.checkpoint or {}).get("checkpoint_id"))
+            path.unlink(missing_ok=True)
+            results.append({"spooled_at": entry.get("spooled_at"), "session_id": session_id,
+                            "checkpoint_id": checkpoint_id,
+                            "status": "history_conflict" if event.get("historical") else "saved",
+                            "observed_checkpoint_id": event.get("observed_checkpoint_id")})
         return results

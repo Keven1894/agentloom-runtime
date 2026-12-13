@@ -11,6 +11,8 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import uuid
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
 
@@ -152,6 +154,9 @@ def cmd_resume(args: argparse.Namespace) -> int:
     payload = pack.to_dict() if pack else None
     if payload is not None:
         payload["host_switch"] = store.detect_host_switch(pack, host.host_hint)
+        Spool().remember(dict(agent_id=agent_id, operator_id=operator_id,
+                              workspace_key=workspace_key, lane=_lane(args)),
+                         pack.session.session_id, (pack.checkpoint or {}).get("checkpoint_id"))
 
     _emit(
         payload,
@@ -181,6 +186,8 @@ def _archive_sources(
             continue
         if not doc.turns:
             continue
+        if (doc.source_host, doc.source_ref) != (source.host, source.ref):
+            raise ValueError("reader returned a different conversation than the authorized source")
         transcript_id, changed = store.store_transcript(
             doc,
             workspace_key=workspace_key,
@@ -197,6 +204,7 @@ def _archive_sources(
                 "turns": doc.turn_count,
                 "redactions": doc.redaction_count,
                 "action": "stored" if changed else "unchanged",
+                "index_state": store.get_transcript_index_state(transcript_id),
             }
         )
     return archived
@@ -204,6 +212,8 @@ def _archive_sources(
 
 def cmd_checkpoint_or_spool(args: argparse.Namespace) -> int:
     """``checkpoint`` as registered on the command line: spool when offline."""
+    args._event_id = str(uuid.uuid4())
+    args._occurred_at = datetime.now(timezone.utc).isoformat()
     try:
         return cmd_checkpoint(args)
     except RemoteUnavailable as exc:
@@ -227,7 +237,7 @@ def _spool_checkpoint(args: argparse.Namespace, exc: RemoteUnavailable) -> int:
         raise SystemExit("error: no agent id. Pass --agent or set AGENTLOOM_AGENT_ID.")
     workspace_path = Path(args.path) if args.path else Path.cwd()
     vcs = collect_vcs_state(workspace_path) if not args.no_vcs else None
-    path = Spool().add(
+    entry = (
         {
             "identity": {
                 "agent_id": agent_id,
@@ -248,8 +258,15 @@ def _spool_checkpoint(args: argparse.Namespace, exc: RemoteUnavailable) -> int:
             },
         }
     )
+    if hasattr(args, "_checkpoint_for_spool"):
+        entry["checkpoint"] = args._checkpoint_for_spool
+        entry["session_id"] = args._target_session_id
+    else:
+        entry["checkpoint"].update(event_id=args._event_id, occurred_at=args._occurred_at)
+    path = Spool().add(entry)
     _emit(
-        {"spooled": str(path)},
+        {"spooled": str(path), "checkpoint_state": "queued", "archive_state": "not_confirmed",
+         "search_state": "not_confirmed"},
         f"warning: {exc}\ncheckpoint spooled locally at {path}; "
         "run 'agentloom-session spool flush' when the service is reachable",
         args.json,
@@ -263,7 +280,11 @@ def cmd_spool(args: argparse.Namespace) -> int:
         if store.mode != "remote":
             raise SystemExit("error: spool flush needs AGENTLOOM_SESSION_URL (remote mode).")
         results = spool.flush(store.remote())
-        _emit(results, f"replayed {len(results)} spooled checkpoint(s)", args.json)
+        conflicts = sum(r["status"] == "history_conflict" for r in results)
+        text = f"replayed {len(results)} spooled checkpoint(s); {conflicts} retained as history due to a changed lane"
+        if conflicts:
+            text += "\nResume and reconcile the current lane before authoring a new next action."
+        _emit(results, text, args.json)
         return 0
     entries = [str(p) for p in spool.entries()]
     _emit(entries, "\n".join(entries) if entries else "spool is empty", args.json)
@@ -309,23 +330,28 @@ def cmd_checkpoint(args: argparse.Namespace) -> int:
 
     next_action = args.next
     open_plan_path = args.plan
+    previous = store.list_checkpoints(session_id, limit=1, include_history=False)
+    previous_id = previous[0]["checkpoint_id"] if previous else None
     if args.auto:
         # Carry the current resume point forward. Decisions are deliberately
         # not inherited: next action and plan are current-state fields where
         # the newest row wins, but a decision is an append-only event, and
         # copying it into every automatic checkpoint would repeat it once per
         # run in `agentloom-session decisions`.
-        previous = store.list_checkpoints(session_id, limit=1)
         if previous:
             next_action = previous[0].get("next_action")
             open_plan_path = previous[0].get("open_plan_path")
 
-    # Archive the conversation this checkpoint belongs to and cite it, so the
-    # checkpoint's "what" can always be expanded into the underlying "why".
+    # Summary checkpoints never guess which host conversation is current.
     citations = list(args.cite or [])
     archived: list[dict[str, Any]] = []
-    if not args.no_archive:
-        sources = discover_transcripts(workspace_path)[:1]
+    archive_host = getattr(args, "archive_host", None)
+    archive_ref = getattr(args, "archive_ref", None)
+    if archive_host or archive_ref:
+        if args.no_archive:
+            raise SystemExit("error: --no-archive conflicts with an explicit archive selection")
+        sources = _selected_sources(Path(args.source_path) if args.source_path else workspace_path,
+                                    archive_host, archive_ref)
         try:
             archived = _archive_sources(sources, workspace_key, session_id, agent_id, operator_id)
         except ArchiveUnavailableError:
@@ -338,8 +364,7 @@ def cmd_checkpoint(args: argparse.Namespace) -> int:
         ]
 
     vcs = collect_vcs_state(workspace_path) if not args.no_vcs else None
-    checkpoint_id = store.checkpoint(
-        session_id,
+    checkpoint_args = dict(
         next_action=next_action,
         open_plan_path=open_plan_path,
         vcs_head=vcs.head if vcs else None,
@@ -349,28 +374,64 @@ def cmd_checkpoint(args: argparse.Namespace) -> int:
         transcript_citations=citations or None,
         payload=_checkpoint_payload(args),
         host=host,
+        event_id=getattr(args, "_event_id", None) or str(uuid.uuid4()),
+        occurred_at=getattr(args, "_occurred_at", None) or datetime.now(timezone.utc).isoformat(),
+        expected_checkpoint_id=previous_id,
+        check_previous=True,
     )
-    lines = [f"checkpoint {checkpoint_id} saved for session {session_id}"]
+    args._checkpoint_for_spool = checkpoint_args
+    args._target_session_id = session_id
+    checkpoint_id = store.checkpoint(session_id, **checkpoint_args)
+    receipt = store.get_checkpoint(session_id, checkpoint_id)
+    event = ((receipt or {}).get("payload") or {}).get("checkpoint_event", {})
+    historical = event.get("historical", False)
+    if not historical:
+        Spool().remember(dict(agent_id=agent_id, operator_id=operator_id,
+                              workspace_key=workspace_key, lane=_lane(args)), session_id, checkpoint_id)
+    status = "history_conflict" if historical else "saved"
+    lines = [f"checkpoint {checkpoint_id} {status} for session {session_id}"]
+    if historical:
+        lines.append("The lane changed; this event is history. Resume and reconcile before updating the next action.")
     lines += [
         f"  transcript {a['ref']} ({a.get('turns', '?')} turns, "
-        f"{a.get('redactions', 0)} redacted): {a.get('action', a.get('error'))}"
+        f"{a.get('redactions', 0)} redacted): {a.get('action', a.get('error'))}; "
+        f"index {(a.get('index_state') or {}).get('state', 'untracked')}"
         for a in archived
     ]
+    index_states = [(a.get("index_state") or {}).get("search_state", "untracked") for a in archived if a.get("transcript_id")]
+    search_state = index_states[0] if index_states and len(set(index_states)) == 1 else ("mixed" if index_states else "not_requested")
     _emit(
-        {"checkpoint_id": checkpoint_id, "session_id": session_id, "transcripts": archived},
+        {"checkpoint_id": checkpoint_id, "session_id": session_id, "transcripts": archived,
+         "checkpoint_state": status,
+         "archive_state": ("stored" if any(a.get("transcript_id") for a in archived) else "unavailable") if archive_host else "not_requested",
+         "search_state": search_state},
         "\n".join(lines),
         args.json,
     )
     return 0
 
 
+def _selected_sources(source_path: Path, host: Optional[str], ref: Optional[str], *, all_sources: bool = False) -> list:
+    if not host or (not ref and not all_sources):
+        raise SystemExit("error: select --host and --ref, or explicitly authorize --host and --all with --source-path")
+    sources = discover_transcripts(source_path, host=host)
+    if ref:
+        sources = [s for s in sources if s.ref == ref]
+        if len(sources) != 1:
+            raise SystemExit("error: the selected conversation is not uniquely present in this source workspace")
+    return sources
+
+
 def cmd_archive(args: argparse.Namespace) -> int:
     agent_id, operator_id, workspace_key = _identity(args)
     workspace_path = Path(args.path) if args.path else Path.cwd()
 
-    sources = discover_transcripts(workspace_path, host=args.host)
-    if not args.all:
-        sources = sources[: args.limit]
+    if args.all and (args.ref or not args.source_path):
+        raise SystemExit("error: --all requires an explicit --source-path and cannot be combined with --ref")
+    sources = _selected_sources(Path(args.source_path) if args.source_path else workspace_path,
+                                args.host, args.ref, all_sources=args.all)
+    if args.limit:
+        sources = sources[:args.limit]
     if not sources:
         _emit([], "no host transcripts found for this workspace", args.json)
         return 0
@@ -495,6 +556,12 @@ def cmd_index(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_index_pending(args: argparse.Namespace) -> int:
+    results = store.index_pending(limit=args.limit)
+    _emit(results, f"processed {len(results)} archive index event(s); lexical search only", args.json)
+    return 0
+
+
 def cmd_compact(args: argparse.Namespace) -> int:
     _, _, workspace_key = _identity(args)
     stats = store.compact_embeddings(
@@ -608,13 +675,15 @@ def cmd_park(args: argparse.Namespace) -> int:
 
 def cmd_checkpoints(args: argparse.Namespace) -> int:
     session_id = _resolve_session_id(args)
-    rows = store.list_checkpoints(session_id, limit=args.limit)
+    rows = store.list_checkpoints(session_id, limit=args.limit, include_history=True)
     lines = []
     for cp in rows:
         origin = " / ".join(
             x for x in (cp.get("host_hint"), cp.get("ide_hint")) if x
         )
-        lines.append(f"{cp['created_at']}  {origin or '?'}")
+        event = (cp.get("payload") or {}).get("checkpoint_event", {})
+        status = "  [history conflict]" if event.get("historical") else ""
+        lines.append(f"{cp['created_at']}  {origin or '?'}{status}")
         if cp.get("next_action"):
             lines.append(f"  next: {cp['next_action']}")
         if cp.get("open_plan_path"):
@@ -1097,16 +1166,26 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--no-archive",
         action="store_true",
-        help="do not archive and cite this host's current transcript",
+        help="summary only (the default); conflicts with explicit archive selection",
     )
+    p.add_argument("--archive-host", help="authorize archiving one named host conversation")
+    p.add_argument("--archive-ref", help="exact conversation reference; requires --archive-host")
+    p.add_argument("--source-path", help="IDE source workspace, separate from --path/--workspace memory identity")
     p.set_defaults(func=cmd_checkpoint_or_spool)
 
     p = sub.add_parser("archive", help="capture this host's conversation transcripts")
     _add_common(p)
     p.add_argument("--host", help="only read one host's transcripts")
+    p.add_argument("--ref", help="exact conversation reference in the source workspace")
+    p.add_argument("--source-path", help="actual IDE workspace used to discover the selected conversation")
     p.add_argument("--all", action="store_true", help="archive every transcript found")
-    p.add_argument("--limit", type=int, default=1, help="how many newest to archive")
+    p.add_argument("--limit", type=int, help="optional cap within an explicitly selected batch")
     p.set_defaults(func=cmd_archive)
+
+    p = sub.add_parser("index-pending", help="replay committed archive index events without external embedding (admin)")
+    _add_common(p)
+    p.add_argument("--limit", type=int, default=20)
+    p.set_defaults(func=cmd_index_pending)
 
     p = sub.add_parser("transcripts", help="list archived transcripts for this workspace")
     _add_common(p)

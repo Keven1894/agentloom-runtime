@@ -154,10 +154,10 @@ agentloom-session open --fork-from <id> --reason host_switch   # branch session 
 agentloom-session tree         # render ASCII DAG session hierarchy
 agentloom-session lineage      # inspect session ancestry and child branches
 
-agentloom-session archive --all      # capture this host's conversations
+agentloom-session archive --host cursor --ref <id> --source-path /actual/ide/workspace
 agentloom-session transcripts        # list what is archived for this workspace
 agentloom-session replay --last 20   # read the most recent conversation back
-agentloom-session index --all        # build the archive locator (prose chunks + embeddings)
+agentloom-session index-pending      # operator: replay lexical index jobs after commit
 agentloom-session search "password policy"   # pointers into the archive
 # then: agentloom-session replay --ref <id> --around <seq>
 agentloom-session present --ref <id>         # trilingual overlay via local chat model

@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import socket
 import threading
+import uuid
 from datetime import datetime, timedelta
 from types import SimpleNamespace
 
@@ -34,6 +35,11 @@ from agentloom_runtime.session.tokens import (
 from agentloom_runtime.session.transcript import TranscriptDocument
 
 HOST = HostContext(host_hint="host-a", ide_hint="editor", workspace_path_hint="/work/widget")
+
+
+def _event_args():
+    return dict(event_id=str(uuid.uuid4()), occurred_at="2026-12-13T10:00:00+00:00",
+                expected_checkpoint_id=None, check_previous=True)
 
 # --------------------------------------------------------------------------
 # fixtures
@@ -61,6 +67,7 @@ class FakeStore:
             "s-bob": _record("s-bob", "bob"),
         }
         self.calls: list[tuple[str, dict]] = []
+        self.checkpoints = {}
 
     def _log(self, name, **kw):
         self.calls.append((name, kw))
@@ -92,9 +99,16 @@ class FakeStore:
 
     def checkpoint(self, session_id, **kw):
         self._log("checkpoint", session_id=session_id, **kw)
-        return f"cp-{len(self.calls)}"
+        checkpoint_id = kw.get("event_id") or f"cp-{len(self.calls)}"
+        self.checkpoints[checkpoint_id] = {"session_id": session_id, "payload": {
+            "checkpoint_event": {"event_id": checkpoint_id, "historical": False}}}
+        return checkpoint_id
 
-    def list_checkpoints(self, session_id, limit=10):
+    def get_checkpoint(self, session_id, checkpoint_id):
+        row = self.checkpoints.get(checkpoint_id)
+        return row if row and row["session_id"] == session_id else None
+
+    def list_checkpoints(self, session_id, limit=10, include_history=False):
         return [{"next_action": "x"}]
 
     def hours_since_last_checkpoint(self, session_id):
@@ -208,7 +222,7 @@ def test_agent_is_taken_from_the_token_not_the_request(world):
 
 def leaks(service: SessionService, attacker_token: str, victim_session: str) -> bool:
     """True if a token can write a checkpoint into another agent's session."""
-    status, _ = service.handle(attacker_token, "checkpoint", {"session_id": victim_session, "next_action": "x"})
+    status, _ = service.handle(attacker_token, "checkpoint", {"session_id": victim_session, "next_action": "x", **_event_args()})
     return status == 200
 
 
@@ -217,7 +231,7 @@ def test_an_agent_cannot_touch_another_agents_session(world):
     status, body = world.service.handle(world.alice, "list_checkpoints", {"session_id": "s-bob"})
     assert status == 403 and body["error"]["code"] == "not_your_session"
     # Own session works; an unknown id gets the same answer as someone else's.
-    assert world.service.handle(world.alice, "checkpoint", {"session_id": "s-alice", "next_action": "x"})[0] == 200
+    assert world.service.handle(world.alice, "checkpoint", {"session_id": "s-alice", "next_action": "x", **_event_args()})[0] == 200
     assert world.service.handle(world.alice, "checkpoint", {"session_id": "s-nobody"})[1]["error"]["code"] == "not_your_session"
 
 
@@ -231,6 +245,17 @@ def test_the_isolation_test_can_fail():
     tokens = MemoryTokenStore()
     alice, _ = tokens.issue("alice")
     assert leaks(Broken(tokens, MemoryAuditSink(), store=FakeStore()), alice, "s-bob")
+
+
+def test_legacy_unguarded_checkpoint_clients_are_refused(world):
+    status, body = world.service.handle(world.alice, "checkpoint", {"session_id": "s-alice", "next_action": "old client"})
+    assert status == 400 and body["error"]["code"] == "checkpoint_protocol_required"
+    assert not any(name == "checkpoint" for name, _ in world.store.calls)
+
+
+def test_checkpoint_receipts_cannot_read_another_agents_session(world):
+    assert world.service.handle(world.alice, "get_checkpoint", {
+        "session_id": "s-bob", "checkpoint_id": "anything"})[0] == 403
 
 
 def test_forking_from_another_agents_session_is_refused(world):
@@ -343,7 +368,8 @@ def test_remote_store_round_trips_typed_results(live):
     assert live.store.calls[-1][1]["host"] == HOST
     session, created = remote.open_session("alice", "op", "w")
     assert isinstance(session, SessionRecord) and created is False
-    assert remote.checkpoint("s-alice", next_action="ship it", decisions=["d1"], host=HOST).startswith("cp-")
+    event = _event_args()
+    assert remote.checkpoint("s-alice", next_action="ship it", decisions=["d1"], host=HOST, **event) == event["event_id"]
 
 
 def test_remote_errors_come_back_as_the_local_types(live):
@@ -379,7 +405,7 @@ def test_spooled_checkpoints_replay_into_the_resolved_session(live, tmp_path):
     })
     results = spool.flush(RemoteStore(live.url, live.alice))
     assert results[0]["session_id"] == "s-alice" and spool.entries() == []
-    name, kw = live.store.calls[-1]
+    name, kw = [call for call in live.store.calls if call[0] == "checkpoint"][-1]
     assert name == "checkpoint" and kw["next_action"] == "written offline" and kw["host"] == HOST
 
 

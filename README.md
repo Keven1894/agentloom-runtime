@@ -254,17 +254,19 @@ Checkpoints are deliberately terse — they load on every resume. When you need
 the actual conversation behind one, the archive holds it:
 
 ```bash
-agentloom-session archive --all      # capture this host's conversations (read-only)
-agentloom-session index --all        # locate later: prose windows + optional embeddings
+agentloom-session archive --host cursor --ref <id> --source-path /actual/ide/workspace
+agentloom-session index-pending      # service operator: asynchronous lexical indexing
 agentloom-session search "password policy"
 agentloom-session replay --ref <id> --around 14
 ```
 
 Capture reads the local editor's transcript store, so it has to run on each
 machine that talks to an agent — no server-side process can do it for you.
-Schedule `archive --all && index --all` on every such host; both are idempotent
-and store by content hash, so re-running costs a scan rather than duplicate
-rows.
+Authorize the exact host conversation before archival. Bulk capture requires
+`--host`, `--all`, and an explicit `--source-path` for the authorized workspace.
+Install `init --group events` and schedule `index-pending` on the service host.
+Checkpoints default to summary only. See [checkpoint events and archival](docs/memory/checkpoint-events-and-archive.md)
+for offline conflict handling and the protocol-2 upgrade order.
 
 #### Dynamic recall for agents (MCP Server)
 AI coding agents (Cursor, Cline, OpenCode, Claude Desktop) can dynamically recall past conversations on demand:

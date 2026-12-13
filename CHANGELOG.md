@@ -3,6 +3,12 @@
 ## Unreleased
 
 ### Changed
+- Checkpoints default to summary only. Explicit archival selects an exact host,
+  conversation and IDE workspace. Protocol-2 checkpoint events replay
+  idempotently, preserve original times and retain stale predecessors as history.
+- Archive and presentation writes enqueue a transactional index event. The
+  additive `events` migration group and administrative `index-pending` worker
+  provide durable lexical indexing with retry and fenced leases.
 - README ecosystem table: AgentLoom v3.9.1, the reference instance, and the UCGIS workshop repo marked as a
   frozen teaching instance.
 

@@ -37,7 +37,7 @@ from agentloom_runtime.session.tokens import (
     verify,
 )
 
-SERVICE_VERSION = "1"
+SERVICE_VERSION = "2"
 MAX_BODY_BYTES = 32 * 1024 * 1024  # a redacted transcript can be large
 
 # --------------------------------------------------------------------------
@@ -59,6 +59,7 @@ POLICY: dict[str, str] = {
     "search_sessions": "identity",
     "get_session": "session",
     "checkpoint": "session",
+    "get_checkpoint": "session",
     "list_checkpoints": "session",
     "hours_since_last_checkpoint": "session",
     "list_decisions": "session",
@@ -71,6 +72,8 @@ POLICY: dict[str, str] = {
     "list_workspace_aliases": "workspace",
     "get_workspace_session_tree": "workspace",
     "store_transcript": "upload",
+    "get_transcript_index_state": "archive_record",
+    "index_pending": "admin",
     "count_transcripts": "archive",
     "list_transcripts": "archive",
     "get_transcript_record": "archive_record",
@@ -141,6 +144,12 @@ class SessionService:
                 raise Denied(HTTPStatus.BAD_REQUEST, "unknown_operation", op)
             call_args = codec.decode_args(args or {})
             fn = self._authorize(principal, op, call_args)
+            if op == "checkpoint" and (
+                not call_args.get("event_id") or not call_args.get("occurred_at")
+                or call_args.get("check_previous") is not True or "expected_checkpoint_id" not in call_args
+            ):
+                raise Denied(HTTPStatus.BAD_REQUEST, "checkpoint_protocol_required",
+                             "Upgrade the checkpoint client to protocol 2 before writing this lane")
             value = fn(**call_args)
             value = self._filter(principal, op, value)
             body = {"ok": True, "result": codec.encode_result(op, value)}

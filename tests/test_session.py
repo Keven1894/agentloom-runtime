@@ -1074,7 +1074,7 @@ def test_auto_carries_the_plan_forward_but_never_the_decisions():
     from agentloom_runtime.session import cli
 
     source = inspect.getsource(cli.cmd_checkpoint)
-    block = source[source.index("if args.auto:") : source.index("# Archive the")]
+    block = source[source.index("if args.auto:") : source.index("# Summary checkpoints")]
     code = "\n".join(
         line for line in block.splitlines() if not line.lstrip().startswith("#")
     )
@@ -1135,7 +1135,7 @@ def test_staleness_is_checked_before_the_expensive_work():
     from agentloom_runtime.session import cli
 
     source = inspect.getsource(cli.cmd_checkpoint)
-    assert source.index("args.if_stale") < source.index("discover_transcripts")
+    assert source.index("args.if_stale") < source.index("_selected_sources")
 
 
 def test_checkpoint_age_is_measured_on_the_server():
