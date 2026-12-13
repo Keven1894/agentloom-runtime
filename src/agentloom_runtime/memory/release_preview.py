@@ -7,6 +7,7 @@ preview binds files to a commit. Deployment must verify the remote protected ref
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import re
 import subprocess
@@ -45,7 +46,9 @@ def _git(repo: Path, *args: str) -> bytes:
     return result.stdout
 
 
-def _stage_commit(repo: Path, commit: str, sources: CandidateSources) -> None:
+def _stage_commit(
+    repo: Path, commit: str, sources: CandidateSources, source_hashes: Mapping[str, str] | None,
+) -> None:
     if not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", commit):
         raise CandidateError("A full commit ID is required")
     if _git(repo, "rev-parse", "--verify", f"{commit}^{{commit}}").strip().decode("ascii") != commit:
@@ -61,9 +64,12 @@ def _stage_commit(repo: Path, commit: str, sources: CandidateSources) -> None:
         mode, kind, object_id = parts[0].split()
         if kind != b"blob" or mode not in (b"100644", b"100755"):
             raise CandidateError(f"Approved source is not a regular file: {name}")
+        content = _git(repo, "cat-file", "blob", object_id.decode("ascii"))
+        if source_hashes is not None and hashlib.sha256(content).hexdigest() != source_hashes[name]:
+            raise CandidateError(f"Source needs renewed content approval: {name}")
         target = sources.root / path
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(_git(repo, "cat-file", "blob", object_id.decode("ascii")))
+        target.write_bytes(content)
 
 
 def _compare_rows(
@@ -89,7 +95,16 @@ def build_release_candidate(
     """Build and validate release rows before opening a database or calling a model."""
     source_identity = {name: policy[name] for name in ("instance", "repository", "branch")}
     scope = release_digest({"source": source_identity, "permission_scope": policy["permission_scope"]})
-    approved_sources = release_digest(sorted(set(policy["approved_paths"])))
+    approved_paths = frozenset(policy["approved_paths"])
+    source_hashes = policy.get("approved_source_hashes")
+    if source_hashes is not None and (
+        not isinstance(source_hashes, Mapping)
+        or source_hashes.keys() != approved_paths
+        or any(not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{64}", value)
+               for value in source_hashes.values())
+    ):
+        raise CandidateError("Approved source hashes must cover exactly the approved paths")
+    approved_sources = release_digest(source_hashes if source_hashes is not None else sorted(approved_paths))
     model = policy["embedding_model"]
     dimensions = policy["embedding_dimensions"]
     if type(dimensions) is not int or dimensions <= 0:
@@ -101,8 +116,8 @@ def build_release_candidate(
     graphs = policy["graphs"]
     approved_deletions = policy.get("approved_deletions", {})
     with tempfile.TemporaryDirectory(prefix="agentloom-release-preview-") as temp:
-        sources = CandidateSources(Path(temp), frozenset(policy["approved_paths"]))
-        _stage_commit(repo, commit, sources)
+        sources = CandidateSources(Path(temp), approved_paths)
+        _stage_commit(repo, commit, sources, source_hashes)
         knowledge = collect_candidate_chunks(
             sources, graphs,
             previous_ids={row["id"] for row in previous_rows["knowledge"]},

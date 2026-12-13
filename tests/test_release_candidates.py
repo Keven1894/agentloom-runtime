@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import sqlite3
@@ -505,6 +506,19 @@ def test_head_is_rechecked_after_staging_without_exposing_staged_rows(preview_re
         publish(store, staged, expected=first, head=head)
     assert checks == 2
     assert store.state("fixture") == first
+
+
+def test_content_approved_pilot_refuses_changes_under_an_approved_path(preview_repo):
+    root, policy, git = preview_repo
+    hashes = {name: hashlib.sha256((root / name).read_bytes()).hexdigest() for name in policy["approved_paths"]}
+    pinned = {**policy, "approved_source_hashes": hashes}
+    baseline = git("rev-parse", "HEAD")
+    assert preview_release(root, baseline, pinned)[0]["rows"]["plans"]
+    with pytest.raises(CandidateError, match="cover exactly the approved paths"):
+        preview_release(root, baseline, {**pinned, "approved_source_hashes": {PLAN: hashes[PLAN]}})
+    change_plan(preview_repo, "Requires renewed content approval")
+    with pytest.raises(CandidateError, match="Source needs renewed content approval"):
+        preview_release(root, git("rev-parse", "HEAD"), pinned)
 
 
 def test_federated_knowledge_and_plan_reads_share_the_request_release(preview_repo, release_store, monkeypatch):
