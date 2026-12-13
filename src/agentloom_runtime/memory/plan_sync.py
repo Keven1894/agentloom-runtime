@@ -22,6 +22,7 @@ import hashlib
 import json
 import re
 import sys
+from collections.abc import Collection
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -35,6 +36,7 @@ from agentloom_runtime.memory.embedding_sync import (
     rebuild,
     write_report,
 )
+from agentloom_runtime.memory.release_validation import CandidateError, CandidateSources, validate_candidate_ids
 
 DEFAULT_LIFECYCLES = {
     "todo": "todo",
@@ -240,7 +242,7 @@ def plan_files(layout: PlanLayout) -> list[Path]:
             if p.name not in layout.generated_names and p.name.lower() != "readme.md"]
 
 
-def _plan_document(layout: PlanLayout, md_path: Path) -> tuple[dict[str, Any], str, list[str]]:
+def _plan_document(layout: PlanLayout, md_path: Path, *, strict: bool = False) -> tuple[dict[str, Any], str, list[str]]:
     """Metadata, the whole-document body, and the document's chunk bodies.
 
     The header is passed to ``chunk_markdown`` as the title, so a chunk retrieved on its own still
@@ -248,7 +250,9 @@ def _plan_document(layout: PlanLayout, md_path: Path) -> tuple[dict[str, Any], s
     """
     rel_path = md_path.relative_to(layout.repo_root).as_posix()
     plan_rel = md_path.relative_to(layout.plan_root).as_posix()
-    text = md_path.read_text(encoding="utf-8", errors="replace")
+    text = md_path.read_text(encoding="utf-8", errors="strict" if strict else "replace")
+    if strict and not text.strip():
+        raise CandidateError(f"Blank plan source: {rel_path}")
     title = _title(md_path, text)
     lifecycle = _lifecycle(layout, plan_rel)
     header = f"Plan: {title}\nPath: {rel_path}\nLifecycle: {lifecycle}"
@@ -295,15 +299,49 @@ def collect_plan_chunks(layout: PlanLayout) -> list[PlanChunk]:
     chunks: list[PlanChunk] = []
     for md_path in plan_files(layout):
         fields, _whole, parts = _plan_document(layout, md_path)
-        # A plan that fits in one chunk keeps its original unsuffixed id and its exact previous
-        # content, so chunking churns only the long plans that were being truncated.
-        if len(parts) == 1:
-            chunks.append(PlanChunk(**fields, content=parts[0], chunk_total=1))
-            continue
-        for index, body in enumerate(parts):
-            chunks.append(PlanChunk(**{**fields, "id": chunk_id(fields["id"], index)}, content=body,
-                                    chunk_index=index, chunk_total=len(parts)))
+        chunks.extend(_plan_chunks(fields, parts))
     return chunks
+
+
+def _plan_chunks(fields: dict[str, Any], parts: list[str]) -> list[PlanChunk]:
+    # A plan that fits in one chunk keeps its original unsuffixed id and content.
+    return [
+        PlanChunk(**{**fields, "id": chunk_id(fields["id"], index)}, content=body,
+                  chunk_index=index, chunk_total=len(parts))
+        for index, body in enumerate(parts)
+    ]
+
+
+def collect_plan_candidate(
+    sources: CandidateSources,
+    plan_paths: Collection[str],
+    *,
+    plan_dir: str = "docs/plan",
+    previous_ids: Collection[str] = (),
+    approved_deletions: Collection[str] = (),
+) -> tuple[list[PlanChunk], list[PlanChunk]]:
+    """Build plan registry documents and embedding rows from the same approved files."""
+    layout = PlanLayout(repo_root=sources.root.resolve(), plan_dir=plan_dir)
+    plan_root = layout.plan_root
+    if not plan_root.is_relative_to(layout.repo_root) or ".." in Path(plan_dir).parts:
+        raise CandidateError(f"Plan directory is outside the source tree: {plan_dir}")
+    documents: list[PlanChunk] = []
+    chunks: list[PlanChunk] = []
+    for name in sorted(plan_paths):
+        path = sources.require(name)
+        if (not path.is_relative_to(plan_root) or path.suffix != ".md"
+                or path.name in layout.generated_names or path.name.lower() == "readme.md"):
+            raise CandidateError(f"Invalid candidate plan: {name}")
+        fields, whole, parts = _plan_document(layout, path, strict=True)
+        documents.append(PlanChunk(**fields, content=whole, chunk_total=len(parts)))
+        chunks.extend(_plan_chunks(fields, parts))
+    validate_candidate_ids(
+        (chunk.id for chunk in chunks),
+        previous_ids=previous_ids,
+        approved_deletions=approved_deletions,
+        layer="plan",
+    )
+    return documents, chunks
 
 
 def rollup_status(documents: list[PlanChunk], chunk_status: dict[str, str]) -> dict[str, str]:

@@ -25,11 +25,14 @@ Behaviour is moved, not rewritten, from the reference deployment's two rebuild s
 from __future__ import annotations
 
 import json
+import math
 import time
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Mapping, Optional, Sequence
+
+from agentloom_runtime.memory.release_validation import CandidateError
 
 BATCH_SIZE = 50
 PAUSE_BETWEEN_BATCHES_S = 0.3
@@ -150,8 +153,11 @@ def compute_diff(chunks: Sequence[Any], existing: dict[str, tuple[str, Optional[
 
 def embed_chunks(chunks: Sequence[Any], *, no_embed: bool, model: str,
                  embed: Optional[Callable[..., list[list[float]]]] = None,
-                 log: Callable[[str], None] = print) -> dict[str, Optional[str]]:
+                 log: Callable[[str], None] = print,
+                 strict_dimensions: Optional[int] = None) -> dict[str, Optional[str]]:
     """``{chunk id: JSON vector}``; ``None`` for every chunk with ``no_embed``."""
+    if strict_dimensions is not None and (no_embed or strict_dimensions <= 0):
+        raise CandidateError("Release candidates require vectors with a positive dimension")
     if no_embed:
         return {c.id: None for c in chunks}
     if embed is None:
@@ -160,12 +166,26 @@ def embed_chunks(chunks: Sequence[Any], *, no_embed: bool, model: str,
     for start in range(0, len(chunks), BATCH_SIZE):
         batch = chunks[start:start + BATCH_SIZE]
         vectors = embed([c.content for c in batch], model=model)
+        if strict_dimensions is not None:
+            if len(vectors) != len(batch):
+                raise CandidateError("Release embedding count does not match the batch")
+            if not all(valid_vector(vector, strict_dimensions) for vector in vectors):
+                raise CandidateError("Release embedding is empty, invalid, or has the wrong dimension")
         for chunk, vector in zip(batch, vectors):
             out[chunk.id] = json.dumps(vector)
         log(f"  embedded {start + len(batch)}/{len(chunks)}")
         if start + BATCH_SIZE < len(chunks):
             time.sleep(PAUSE_BETWEEN_BATCHES_S)
     return out
+
+
+def valid_vector(vector: Any, dimension: int) -> bool:
+    if not isinstance(vector, (list, tuple)) or len(vector) != dimension:
+        return False
+    try:
+        return all(type(value) in (int, float) and math.isfinite(value) for value in vector) and any(vector)
+    except OverflowError:
+        return False
 
 
 def apply_diff(conn: Any, spec: TableSpec, diff: Diff, embeddings: dict[str, Optional[str]], model: str,
