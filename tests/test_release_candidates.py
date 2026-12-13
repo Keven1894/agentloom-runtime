@@ -1,18 +1,26 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
-from threading import Barrier
+from threading import Barrier, Event
+from uuid import uuid4
 
+import pymysql
 import pytest
 
 from agentloom_runtime.db import DatabaseSettings, connect
+from agentloom_runtime.db.adapter import MySQLConnectionAdapter
 from agentloom_runtime.db.migrate import apply_migrations
+from agentloom_runtime.kg import retrieval
+from agentloom_runtime.kg.team import TeamSettings
 from agentloom_runtime.kg.sync.rebuild import collect_candidate_chunks
 from agentloom_runtime.memory.owner_publisher import publish_owner_head
+from agentloom_runtime.memory.plan_index import search_plan_chunks_by_vector
 from agentloom_runtime.memory.plan_sync import collect_plan_candidate
+from agentloom_runtime.memory.release_reader import current_owner_release, owner_release_request
 from agentloom_runtime.memory.release_preview import (
     build_release_candidate,
     main as preview_main,
@@ -21,6 +29,9 @@ from agentloom_runtime.memory.release_preview import (
 )
 from agentloom_runtime.memory.release_validation import CandidateError, CandidateSources
 from agentloom_runtime.memory.release_store import ReleaseConflict, ReleaseStore
+from agentloom_runtime.retrieval import Caller, RetrievalSettings, StoreCatalog, map_stores
+from agentloom_runtime.service.auth import Principal
+from agentloom_runtime.service.team_tools import team_tools
 
 GRAPH = "graphs/domain-knowledge.json"
 REFERENCE = "docs/entry.md"
@@ -217,16 +228,44 @@ def test_stage_vectors_rejects_invalid_model_output(preview_repo, vector):
         prepare_release_vectors(candidate, embed=lambda *_args, **_kwargs: [])
 
 
-@pytest.fixture
-def release_store(tmp_path):
-    settings = DatabaseSettings(driver="sqlite", path=str(tmp_path / "releases.db"))
+OWNER_MYSQL_SOCKET = os.environ.get("AGENTLOOM_TEST_OWNER_MYSQL_SOCKET")
+
+
+@pytest.fixture(params=[
+    "sqlite",
+    pytest.param("mysql", marks=pytest.mark.skipif(
+        not OWNER_MYSQL_SOCKET, reason="requires a disposable local MySQL socket",
+    )),
+])
+def release_store(request, tmp_path):
+    if request.param == "sqlite":
+        settings = DatabaseSettings(driver="sqlite", path=str(tmp_path / "releases.db"))
+
+        def open_db():
+            return connect(settings=settings)
+
+        with open_db() as conn:
+            apply_migrations("owner", conn=conn)
+        yield ReleaseStore(open_db), open_db
+        return
+
+    database = f"owner_release_test_{uuid4().hex}"
 
     def open_db():
-        return connect(settings=settings)
+        return MySQLConnectionAdapter(pymysql.connect(
+            unix_socket=OWNER_MYSQL_SOCKET, user="root", database=database, charset="utf8mb4",
+        ))
 
-    with open_db() as conn:
-        apply_migrations("owner", conn=conn)
-    return ReleaseStore(open_db), open_db
+    with pymysql.connect(unix_socket=OWNER_MYSQL_SOCKET, user="root", autocommit=True) as admin:
+        with admin.cursor() as cursor:
+            cursor.execute(f"CREATE DATABASE `{database}`")
+        try:
+            with open_db() as conn:
+                apply_migrations("owner", conn=conn)
+            yield ReleaseStore(open_db), open_db
+        finally:
+            with admin.cursor() as cursor:
+                cursor.execute(f"DROP DATABASE `{database}`")
 
 
 def stage(preview_repo, previous=None, *, scope=None):
@@ -288,21 +327,36 @@ def test_failed_database_write_and_incomplete_readback_keep_previous_release(pre
     change_plan(preview_repo, "next version")
     staged = stage(preview_repo)
     with open_db() as conn:
-        conn.execute(
-            "CREATE TRIGGER fail_plan BEFORE INSERT ON owner_release_rows "
-            "WHEN NEW.layer = 'plans' BEGIN SELECT RAISE(ABORT, 'injected plan write failure'); END"
-        )
-    with pytest.raises(sqlite3.IntegrityError, match="injected plan write failure"):
+        mysql = conn.dialect == "mysql"
+        if mysql:
+            conn.execute(
+                "CREATE TRIGGER fail_plan BEFORE INSERT ON owner_release_rows FOR EACH ROW "
+                "BEGIN IF NEW.layer = 'plans' THEN SIGNAL SQLSTATE '45000' "
+                "SET MESSAGE_TEXT = 'injected plan write failure'; END IF; END"
+            )
+        else:
+            conn.execute(
+                "CREATE TRIGGER fail_plan BEFORE INSERT ON owner_release_rows "
+                "WHEN NEW.layer = 'plans' BEGIN SELECT RAISE(ABORT, 'injected plan write failure'); END"
+            )
+    error_type = pymysql.MySQLError if mysql else sqlite3.IntegrityError
+    with pytest.raises(error_type, match="injected plan write failure"):
         publish(store, staged, expected=first)
     assert store.state("fixture") == first
 
     with open_db() as conn:
         assert conn.execute("SELECT COUNT(*) FROM owner_releases").fetchone()[0] == 1
         conn.execute("DROP TRIGGER fail_plan")
-        conn.execute(
-            "CREATE TRIGGER ignore_plan BEFORE INSERT ON owner_release_rows "
-            "WHEN NEW.layer = 'plans' BEGIN SELECT RAISE(IGNORE); END"
-        )
+        if mysql:
+            conn.execute(
+                "CREATE TRIGGER ignore_plan BEFORE INSERT ON owner_release_rows FOR EACH ROW "
+                "SET NEW.payload_json = IF(NEW.layer = 'plans', JSON_OBJECT('changed', TRUE), NEW.payload_json)"
+            )
+        else:
+            conn.execute(
+                "CREATE TRIGGER ignore_plan BEFORE INSERT ON owner_release_rows "
+                "WHEN NEW.layer = 'plans' BEGIN SELECT RAISE(IGNORE); END"
+            )
     with pytest.raises(CandidateError, match="readback failed"):
         publish(store, staged, expected=first)
     assert store.state("fixture") == first
@@ -451,3 +505,96 @@ def test_head_is_rechecked_after_staging_without_exposing_staged_rows(preview_re
         publish(store, staged, expected=first, head=head)
     assert checks == 2
     assert store.state("fixture") == first
+
+
+def test_federated_knowledge_and_plan_reads_share_the_request_release(preview_repo, release_store, monkeypatch):
+    root, _, git = preview_repo
+    store, _ = release_store
+    first = publish(store, stage(preview_repo))
+    write(root, REFERENCE, LONG_BODY + "\nnew release knowledge\n")
+    write(root, PLAN, LONG_BODY + "\nnew release plan\n")
+    git("add", REFERENCE, PLAN)
+    git("commit", "-m", "Update both memory layers")
+    staged = stage(preview_repo)
+    published = Event()
+
+    def embed(query, model):
+        assert model == "fixture-model"
+        return [1.0, 2.0]
+
+    monkeypatch.setattr(retrieval, "embed_query", embed)
+    catalog = StoreCatalog.from_dict({
+        "version": 1,
+        "entries": [{"id": name, "allowed_callers": ["domain"]} for name in ("kg", "plans")],
+        "intent_routes": {"answer_question": {"standard": {"domain": ["kg", "plans"]}}},
+    })
+
+    def knowledge(_context):
+        result = retrieval.search_kg("entry", top_k=10)
+        publish(store, staged, expected=first)
+        published.set()
+        return result
+
+    def plans(_context):
+        assert published.wait(3)
+        return [row for row, _ in search_plan_chunks_by_vector([1.0, 2.0])]
+
+    with owner_release_request(store, "fixture"):
+        result = map_stores(
+            ["kg", "plans"], "entry", catalog=catalog, caller=Caller("domain"),
+            searchers={"kg": knowledge, "plans": plans}, settings=RetrievalSettings(deadline_s=5),
+        )
+    assert not result["missing_layers"]
+    for layer in ("kg", "plans"):
+        items = result["results"][layer]["items"]
+        assert items and all("new release" not in item["content"] for item in items)
+    with owner_release_request(store, "fixture"):
+        assert any("new release knowledge" in row["content"] for row in retrieval.search_kg("entry", top_k=10))
+        assert any("new release plan" in row["content"] for row, _ in search_plan_chunks_by_vector([1.0, 2.0]))
+        assert search_plan_chunks_by_vector([1.0, 2.0], model="different-model") == []
+    assert current_owner_release() is None
+
+
+def test_owner_search_preserves_permissions_and_never_falls_back_to_legacy_when_revoked(
+    preview_repo, release_store, monkeypatch,
+):
+    store, _ = release_store
+    staged = stage(preview_repo)
+    publish(store, staged)
+    monkeypatch.setattr(retrieval, "embed_query", lambda query, model: None)
+    monkeypatch.setattr(retrieval, "connect", lambda: pytest.fail("Legacy KG should not be read"))
+    with owner_release_request(store, "fixture"):
+        hits = retrieval.search_kg("paragraph", max_visibility="internal_ops", node_ids={"entry"})
+        assert hits and all(hit["node_id"] == "entry" and hit["search_mode"] == "keyword" for hit in hits)
+        assert retrieval.search_kg("paragraph", max_visibility="public") == []
+        assert retrieval.search_kg("paragraph", node_ids=set()) == []
+        assert retrieval.search_kg("paragraph", lexical=False) == []
+
+        store.revoke_scope("fixture", staged[0].manifest["permission_fingerprint"])
+        assert retrieval.search_kg("paragraph") == []
+        assert search_plan_chunks_by_vector([1.0, 2.0]) == []
+
+
+def test_team_service_opt_in_pins_only_the_owner_reader(release_store, preview_repo):
+    store, open_db = release_store
+    first = publish(store, stage(preview_repo))
+    observed = []
+
+    class SharedNodes:
+        def shared_with(self, instance):
+            return {"entry"}
+
+    def search_owner(query, **filters):
+        pin = current_owner_release()
+        observed.append((pin.state.active_release if pin else None, filters))
+        return []
+
+    tools = team_tools(
+        TeamSettings(owner_instance="fixture"), connect=open_db, shares=SharedNodes(), embed_query=lambda _: None,
+        owner_search=search_owner, owner_release_store=store,
+    )
+    search = next(tool.handler for tool in tools if tool.name == "kg/search")
+    assert search({"query": "entry"}, Principal("fixture", "operator"))["view"] == "owner"
+    assert search({"query": "entry"}, Principal("partner", "operator"))["view"] == "partner"
+    assert observed[0][0] == first.active_release
+    assert observed[1][0] is None and observed[1][1]["node_ids"] == {"entry"}

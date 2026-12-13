@@ -12,6 +12,7 @@ import numpy as np
 from agentloom_runtime.memory.sync import embeddings_sync_mtime
 from agentloom_runtime.memory.partition import is_node_allowed, resolve_partition as resolve_node_partition
 from agentloom_runtime.memory.connection import connect
+from agentloom_runtime.memory.release_reader import current_owner_release, release_rows
 
 logger = logging.getLogger("agentloom-runtime.memory.kg_index")
 
@@ -46,7 +47,10 @@ def _load_matrix() -> tuple[np.ndarray, list[str], list[dict[str, Any]]]:
         ).fetchall()
     finally:
         conn.close()
+    return _matrix_from_rows(rows)
 
+
+def _matrix_from_rows(rows: Iterable[dict[str, Any]]) -> tuple[np.ndarray, list[str], list[dict[str, Any]]]:
     row_ids: list[str] = []
     meta: list[dict[str, Any]] = []
     vectors: list[list[float]] = []
@@ -116,17 +120,25 @@ def search_kg_ids_by_vector(
     allowed_categories: list[str] | None = None,
     max_visibility: str | None = None,
     node_ids: Iterable[str] | None = None,
+    model: str | None = None,
 ) -> list[tuple[str, float, dict[str, Any]]]:
     """Return (row_id, cosine score, meta) sorted by score descending.
 
     ``node_ids`` keeps only rows of those nodes (an allowlist; empty means none), applied with the
     partition filter before the top-k cut.
     """
-    matrix, _row_ids, meta = _ensure_matrix()
-    if matrix.size == 0 or not meta:
-        return []
     node_set = set(node_ids) if node_ids is not None else None
-    if node_set is not None and not node_set:
+    if limit <= 0 or (node_set is not None and not node_set):
+        return []
+    release = current_owner_release()
+    if release is None:
+        matrix, _row_ids, meta = _ensure_matrix()
+    else:
+        manifest = release.manifest()
+        if manifest is None or (model is not None and manifest["model"] != model):
+            return []
+        matrix, _row_ids, meta = _matrix_from_rows(release_rows(release, "knowledge"))
+    if not meta or matrix.size == 0 or matrix.shape[1] != len(query_vec):
         return []
 
     q = np.array(query_vec, dtype=np.float32)

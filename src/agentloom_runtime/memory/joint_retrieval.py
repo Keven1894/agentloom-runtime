@@ -72,6 +72,7 @@ def search_kg_docshare_joint(
         limit=top_k_per_store,
         min_score=0.0,
         node_types=node_types,
+        model=model,
     )
     doc_ranked = search_doc_ids_by_vector(
         query_vec,

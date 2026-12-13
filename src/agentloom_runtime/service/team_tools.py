@@ -19,11 +19,16 @@ the policy before a handler runs.
 
 from __future__ import annotations
 
-from typing import Any, Callable, Optional
+from contextlib import nullcontext
+from typing import TYPE_CHECKING, Any, Callable, Optional
 
 from agentloom_runtime.kg import team
+from agentloom_runtime.memory.release_reader import owner_release_request
 from agentloom_runtime.service.auth import Principal
 from agentloom_runtime.service.policy import Tool
+
+if TYPE_CHECKING:
+    from agentloom_runtime.memory.release_store import ReleaseStore
 
 SCOPE_SYNC = "kg:sync"
 SCOPE_READ = "kg:read"
@@ -49,6 +54,7 @@ def team_tools(
     embed_texts: Optional[Callable[..., list[list[float]]]] = None,
     embed_query: Optional[Callable[[str], Optional[list[float]]]] = None,
     owner_search: Optional[Callable[..., list[dict[str, Any]]]] = None,
+    owner_release_store: Optional[ReleaseStore] = None,
 ) -> list[Tool]:
     """The six tools. ``connect`` opens a connection to the owner's store; the rest have defaults."""
     index = index or team.TeamIndex(connect)
@@ -96,10 +102,13 @@ def team_tools(
             return {"success": False, "error": "query is required"}
         owner = is_owner(principal)
         view = team.TeamView(settings.owner_instance if owner else caller_instance(principal), owner)
-        hits = team.search_team(query, view, settings=settings, index=index, shares=shares,
-                                top_k=_bounded(args.get("top_k"), 5, 1, 20),
-                                min_score=float(args.get("min_score") or 0.3),
-                                embed=embed_query, owner_search=owner_search)
+        request = (owner_release_request(owner_release_store, settings.owner_instance)
+                   if owner and owner_release_store is not None else nullcontext())
+        with request:
+            hits = team.search_team(query, view, settings=settings, index=index, shares=shares,
+                                    top_k=_bounded(args.get("top_k"), 5, 1, 20),
+                                    min_score=float(args.get("min_score") or 0.3),
+                                    embed=embed_query, owner_search=owner_search)
         limit = _bounded(args.get("max_content_chars"), 800, 0, 4000)
         results = [{"instance_id": h["instance_id"], "store": h["store"], "id": h.get("id"),
                     "node_id": h.get("node_id"), "node_type": h.get("node_type"), "topic": h.get("topic"),

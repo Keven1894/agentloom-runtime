@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import threading
+from collections.abc import Iterable
 from typing import Any
 
 import numpy as np
@@ -12,6 +13,7 @@ import numpy as np
 from agentloom_runtime.memory.sync import embeddings_sync_mtime
 from agentloom_runtime.memory.embedding_provider import get_embedding_model
 from agentloom_runtime.memory.connection import connect
+from agentloom_runtime.memory.release_reader import current_owner_release, release_rows
 
 logger = logging.getLogger("agentloom-runtime.memory.plan_index")
 
@@ -48,7 +50,10 @@ def _load_matrix(model: str) -> tuple[np.ndarray, list[dict[str, Any]]]:
         ).fetchall()
     finally:
         conn.close()
+    return _matrix_from_rows(rows)
 
+
+def _matrix_from_rows(rows: Iterable[dict[str, Any]]) -> tuple[np.ndarray, list[dict[str, Any]]]:
     meta: list[dict[str, Any]] = []
     vectors: list[list[float]] = []
     for row in rows:
@@ -127,8 +132,15 @@ def search_plan_chunks_by_vector(
     model: str | None = None,
 ) -> list[tuple[dict[str, Any], float]]:
     """Return (meta, cosine score) sorted by score descending."""
-    matrix, meta = _ensure_matrix(model)
-    if matrix.size == 0 or not meta:
+    release = current_owner_release()
+    if release is None:
+        matrix, meta = _ensure_matrix(model)
+    else:
+        manifest = release.manifest()
+        if manifest is None or (model is not None and manifest["model"] != model):
+            return []
+        matrix, meta = _matrix_from_rows(release_rows(release, "plans"))
+    if limit <= 0 or not meta or matrix.size == 0 or matrix.shape[1] != len(query_vec):
         return []
 
     filters = filters or {}

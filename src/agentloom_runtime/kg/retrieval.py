@@ -15,6 +15,7 @@ from agentloom_runtime.db import connect
 from agentloom_runtime.memory.embedding_provider import embed_query, get_embedding_model
 from agentloom_runtime.memory.kg_index import search_kg_ids_by_vector
 from agentloom_runtime.memory.partition import is_node_allowed, resolve_partition
+from agentloom_runtime.memory.release_reader import current_owner_release
 
 logger = logging.getLogger("agentloom-runtime.kg.retrieval")
 
@@ -55,6 +56,24 @@ def _keyword_search(
     words = [w.strip() for w in query.lower().split() if len(w.strip()) > 3]
     if not words:
         return []
+    release = current_owner_release()
+    if release is not None:
+        fields = ("id", "source_file", "node_id", "node_type", "topic", "content")
+        types = {kind.lower() for kind in node_types or ()}
+        matches = []
+        for row in release.rows("knowledge"):
+            item = {name: row.payload.get(name) for name in fields}
+            if types and (item["node_type"] or "").lower() not in types:
+                continue
+            content = item["content"].lower()
+            topic = (item["topic"] or "").lower()
+            if not any(word in content or word in topic for word in words):
+                continue
+            if _row_allowed(item, allowed_categories=allowed_categories,
+                            max_visibility=max_visibility, node_set=node_set):
+                matches.append({**item, "score": 0.5, "search_mode": "keyword"})
+        return sorted(matches, key=lambda item: (-len(item["content"]), item["id"]))[:top_k]
+
     conn = connect()
     try:
         conditions = " OR ".join(
@@ -113,6 +132,7 @@ def _vector_search(
     allowed_categories: list[str] | None = None,
     max_visibility: str | None = None,
     node_ids: Iterable[str] | None = None,
+    model: str | None = None,
 ) -> list[dict[str, Any]]:
     ranked = search_kg_ids_by_vector(
         query_vec,
@@ -122,6 +142,7 @@ def _vector_search(
         allowed_categories=allowed_categories,
         max_visibility=max_visibility,
         node_ids=node_ids,
+        model=model,
     )
     return [
         {
@@ -156,16 +177,23 @@ def search_kg(
     embeddings are available, otherwise keyword fallback (unless ``lexical=False``).
     Every filter applies to both paths.
     """
-    if not query or not query.strip():
+    if top_k <= 0 or not query or not query.strip():
         return []
     if node_ids is not None:
         node_ids = set(node_ids)
 
-    model = get_embedding_model()
+    release = current_owner_release()
+    if release is not None:
+        manifest = release.manifest()
+        if manifest is None:
+            return []
+        model = manifest["model"]
+    else:
+        model = get_embedding_model()
     query_vec = embed_query(query.strip(), model=model)
     if query_vec:
         results = _vector_search(query_vec, top_k, node_types, allowed_categories=allowed_categories,
-                                 max_visibility=max_visibility, node_ids=node_ids)
+                                 max_visibility=max_visibility, node_ids=node_ids, model=model)
         results = [row for row in results if row["score"] >= min_score]
         if results:
             logger.info(
