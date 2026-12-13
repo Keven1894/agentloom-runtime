@@ -14,6 +14,10 @@
   filter. No foreign key, so a revoked or purged token does not hide the history it wrote. Apply 026 before deploying a
   stamping service.
 
+### Changed
+- README ecosystem table: AgentLoom v3.9.1, the reference instance, and the UCGIS workshop repo marked as a
+  frozen teaching instance.
+
 ## 0.8.1 — 2026-12-12
 
 ### Fixed
