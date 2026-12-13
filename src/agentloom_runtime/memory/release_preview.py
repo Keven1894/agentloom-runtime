@@ -171,6 +171,7 @@ def prepare_release_vectors(
     embed: Callable[..., list[list[float]]],
     previous_manifest: dict[str, Any] | None = None,
     previous_vectors: Mapping[str, Mapping[str, str | None]] | None = None,
+    on_missing: Callable[[dict[str, int]], None] | None = None,
 ) -> dict[str, dict[str, str]]:
     """Reuse valid vectors within the same permission scope and stage all missing vectors."""
     manifest = candidate.manifest
@@ -191,6 +192,11 @@ def prepare_release_vectors(
                 if valid_vector(vector, dimensions):
                     cache[row["sha256"]] = stored
 
+    if on_missing is not None:
+        on_missing({
+            layer: sum(chunk.content_hash not in cache for chunk in chunks)
+            for layer, chunks in candidate.chunks.items()
+        })
     missing: dict[str, Chunk | PlanChunk] = {}
     for chunks in candidate.chunks.values():
         for chunk in chunks:

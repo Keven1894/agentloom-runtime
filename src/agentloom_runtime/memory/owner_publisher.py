@@ -10,7 +10,7 @@ from typing import Any
 
 from agentloom_runtime.memory.release_preview import LAYERS, build_release_candidate, prepare_release_vectors
 from agentloom_runtime.memory.release_store import ReleaseState, ReleaseStore
-from agentloom_runtime.memory.release_validation import CandidateError
+from agentloom_runtime.memory.release_validation import CandidateError, release_digest
 
 
 def publish_owner_head(
@@ -20,6 +20,7 @@ def publish_owner_head(
     *,
     trusted_head: Callable[[], str],
     embed: Callable[..., list[list[float]]],
+    on_candidate: Callable[[dict[str, Any]], None] | None = None,
 ) -> ReleaseState:
     """Build from the supplied trusted ref and recheck it just before publishing.
 
@@ -38,12 +39,31 @@ def publish_owner_head(
     pinned = store.pin(policy["instance"])
     previous = pinned.manifest()
     candidate = build_release_candidate(repo, trusted_head(), policy, previous)
+    permission_scope = candidate.manifest["permission_fingerprint"]
+    store.require_scope(policy["instance"], permission_scope)
     previous_vectors = {
         layer: {row.row_id: json.dumps(row.embedding) for row in pinned.rows(layer)}
         for layer in LAYERS
     } if previous is not None else None
+
+    def permitted_embed(texts: list[str], *, model: str) -> list[list[float]]:
+        store.require_scope(policy["instance"], permission_scope)
+        return embed(texts, model=model)
+
+    def report(missing: dict[str, int]) -> None:
+        if on_candidate is not None:
+            on_candidate({
+                "target_manifest": release_digest(candidate.manifest),
+                "target_commit": candidate.manifest["commit"],
+                "layers": {
+                    layer: {**counts, "missing": missing[layer]}
+                    for layer, counts in candidate.summary["rows"].items()
+                },
+            })
+
     vectors = prepare_release_vectors(
-        candidate, embed=embed, previous_manifest=previous, previous_vectors=previous_vectors,
+        candidate, embed=permitted_embed, previous_manifest=previous, previous_vectors=previous_vectors,
+        on_missing=report if on_candidate is not None else None,
     )
     return store.publish(
         candidate, vectors, expected=pinned.state, trusted_head=trusted_head, is_ancestor=is_ancestor,

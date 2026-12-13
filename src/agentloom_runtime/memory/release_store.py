@@ -23,6 +23,10 @@ _VISIBLE = (
 class ReleaseConflict(CandidateError):
     """The source ref or publish state changed while a candidate was being built."""
 
+    def __init__(self, message: str, *, retryable: bool = True):
+        super().__init__(message)
+        self.retryable = retryable
+
 
 @dataclass(frozen=True)
 class ReleaseState:
@@ -135,6 +139,15 @@ class ReleaseStore:
     def pin(self, instance: str) -> ReleaseRead:
         return ReleaseRead(self, self.state(instance))
 
+    def require_scope(self, instance: str, permission_scope: str) -> None:
+        """Refuse revoked material before sending candidate text to a provider."""
+        with self._connect() as conn:
+            if conn.execute(
+                "SELECT 1 FROM owner_release_revocations WHERE instance_id = ? AND permission_scope = ?",
+                [instance, permission_scope],
+            ).fetchone():
+                raise CandidateError("Candidate permission scope was revoked")
+
     def _visible_manifest(self, state: ReleaseState) -> dict[str, Any] | None:
         if state.active_release is None:
             return None
@@ -214,7 +227,7 @@ class ReleaseStore:
             "SELECT source_fingerprint FROM owner_release_state WHERE instance_id = ?", [instance],
         ).fetchone()
         if actual_source["source_fingerprint"] != source:
-            raise ReleaseConflict("Candidate source differs from the registered Owner source")
+            raise ReleaseConflict("Candidate source differs from the registered Owner source", retryable=False)
         suffix = " FOR UPDATE" if dialect.of(conn) == dialect.MYSQL else ""
         if conn.execute(
             "SELECT 1 FROM owner_release_revocations WHERE instance_id = ? AND permission_scope = ?" + suffix,
@@ -247,7 +260,7 @@ class ReleaseStore:
         rows = _candidate_rows(candidate, vectors)
         prior_commit = expected.last_checked_commit
         if prior_commit and prior_commit != commit and not is_ancestor(prior_commit, commit):
-            raise ReleaseConflict("Source history diverged from the last checked commit")
+            raise ReleaseConflict("Source history diverged from the last checked commit", retryable=False)
         if trusted_head() != commit:
             raise ReleaseConflict("Candidate commit is no longer the trusted branch head")
 
