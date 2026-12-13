@@ -2839,6 +2839,15 @@ def render_resume_pack(
             lines += ["", "working tree at checkpoint:", *(
                 f"  {line}" for line in str(cp["vcs_status_summary"]).splitlines()
             )]
+        handoff = (cp.get("payload") or {}).get("handoff")
+        if handoff:
+            state = handoff.get("publication_state", "unknown")
+            lines.append(f"file handoff: {state} (at checkpoint)")
+            if current_host and cp.get("host_hint") != current_host:
+                if state == "unpublished":
+                    lines.append("Other host recorded unpublished work. Obtain its files and branch before continuing.")
+                elif state == "unknown":
+                    lines.append("Other host publication status is unknown. Verify its branch and file handoff.")
         citations = cp.get("transcript_citations") or []
         if citations:
             lines += ["", "transcript citations:"]

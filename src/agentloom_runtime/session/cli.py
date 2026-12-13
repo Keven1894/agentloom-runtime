@@ -253,7 +253,7 @@ def _spool_checkpoint(args: argparse.Namespace, exc: RemoteUnavailable) -> int:
                 "vcs_status_summary": vcs.status_summary if vcs else None,
                 "decisions": args.decision or None,
                 "transcript_citations": list(args.cite or []) or None,
-                "payload": _checkpoint_payload(args),
+                "payload": _handoff_payload(args, vcs),
                 "host": detect_host_context(Path(args.path) if args.path else None),
             },
         }
@@ -372,7 +372,7 @@ def cmd_checkpoint(args: argparse.Namespace) -> int:
         vcs_status_summary=vcs.status_summary if vcs else None,
         decisions=args.decision or None,
         transcript_citations=citations or None,
-        payload=_checkpoint_payload(args),
+        payload=_handoff_payload(args, vcs),
         host=host,
         event_id=getattr(args, "_event_id", None) or str(uuid.uuid4()),
         occurred_at=getattr(args, "_occurred_at", None) or datetime.now(timezone.utc).isoformat(),
@@ -692,6 +692,24 @@ def cmd_checkpoints(args: argparse.Namespace) -> int:
             lines.append(f"  - {item}")
     _emit(rows, "\n".join(lines) or "No checkpoints recorded yet.", args.json)
     return 0
+
+
+def _handoff_payload(args: argparse.Namespace, vcs: Any) -> dict:
+    payload = dict(_checkpoint_payload(args) or {})
+    published = getattr(args, "published_head", None)
+    if published:
+        import re
+        if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", published):
+            raise SystemExit("error: --published-head must be a full commit SHA")
+    dirty = getattr(vcs, "uncommitted_changes", None)
+    head = vcs.head if vcs else None
+    state = ("unpublished" if dirty or (published and head != published) else
+             "reported_published" if published and head == published and dirty is False else "unknown")
+    payload["handoff"] = {"head": head, "branch": vcs.branch if vcs else None,
+                          "upstream_head_cached": getattr(vcs, "upstream_head_cached", None),
+                          "reported_published_head": published,
+                          "uncommitted_changes": dirty, "publication_state": state}
+    return payload
 
 
 def _checkpoint_payload(args: argparse.Namespace) -> Optional[dict]:
@@ -1151,6 +1169,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--cite", action="append", help="external transcript reference (repeatable)")
     p.add_argument("--no-vcs", action="store_true", help="skip working-tree capture")
+    p.add_argument("--published-head", help="full SHA confirmed by a successful push; a checkpoint alone cannot transfer files")
     p.add_argument(
         "--auto",
         action="store_true",

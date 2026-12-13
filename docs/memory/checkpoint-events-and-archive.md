@@ -105,3 +105,13 @@ local Python API preserves the unguarded signature for single-host callers;
 multi-host callers must opt into the guarded event arguments. The outbox is
 shared infrastructure. The [business transaction API](business-transactions.md)
 provides the matching task and message integration.
+
+## File handoff between hosts
+
+A checkpoint records a redacted working-tree status, branch, HEAD and cached
+upstream HEAD. A cached ref is not proof that a push succeeded. Publication
+status remains `unknown` unless a successful push is explicitly recorded with
+`checkpoint --published-head <full-sha>`. Uncommitted work is `unpublished`.
+On another host, resume explicitly warns about unpublished or unknown file
+handoff. Fetch the branch and obtain the actual files before continuing.
+The checkpoint itself never transfers uncommitted content.
