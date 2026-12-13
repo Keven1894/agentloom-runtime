@@ -636,18 +636,27 @@ def checkpoint(
     transcript_citations: Optional[list[Any]] = None,
     payload: Optional[dict[str, Any]] = None,
     host: Optional[HostContext] = None,
+    source_token_id: Optional[str] = None,
 ) -> str:
-    """Record a resume point for a session. Returns the checkpoint id."""
+    """Record a resume point for a session. Returns the checkpoint id.
+
+    ``source_token_id`` is the id of the service token that made the call. Only the session
+    service passes it (from the authenticated principal, never from the request); a client that
+    talks to the database directly leaves it ``None``. The column is part of the statement only
+    when a value is given, so a database that has not been migrated yet still accepts every
+    other writer.
+    """
     checkpoint_id = str(uuid.uuid4())
+    stamp, mark = (", source_token_id", ", ?") if source_token_id else ("", "")
     conn = connect()
     try:
         conn.execute(
-            """
+            f"""
             INSERT INTO session_checkpoints
                 (checkpoint_id, session_id, schema_version, host_hint, ide_hint,
                  vcs_head, vcs_branch, vcs_status_summary, open_plan_path, next_action,
-                 decisions_json, transcript_citations_json, payload_json)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 decisions_json, transcript_citations_json, payload_json{stamp})
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?{mark})
             """,
             [
                 checkpoint_id,
@@ -663,6 +672,7 @@ def checkpoint(
                 _as_json(decisions),
                 _as_json(transcript_citations),
                 _as_json(payload),
+                *([source_token_id] if source_token_id else []),
             ],
         )
         now = sql.now(sql.of(conn))
@@ -680,6 +690,36 @@ def checkpoint(
         raise
     finally:
         conn.close()
+
+
+def _checkpoint_provenance(conn: Any, checkpoint_id: str, agent_id: str) -> dict[str, Any]:
+    """Which device wrote a checkpoint, named by the note of the token that wrote it.
+
+    ``{"source": "<note>", "revoked": bool}`` when the writer's token is known and belongs to
+    ``agent_id``; ``{"source": "unknown"}`` otherwise: a row written before the column existed,
+    by a client that talks to the database directly, by a purged token, or on a store without a
+    token table. A token that belongs to another agent is never resolved, so one person's device
+    names do not reach another person (a team partner resuming sees no owner devices).
+
+    Provenance is shown, never used as a filter, and grants nothing. It must never make a
+    resume fail: any lookup error (an unmigrated database, no token table) reads as unknown.
+    """
+    unknown: dict[str, Any] = {"source": "unknown"}
+    try:
+        row = conn.execute(
+            "SELECT t.agent_id AS agent_id, t.note AS note, t.revoked_at AS revoked_at "
+            "FROM session_checkpoints c JOIN session_service_tokens t ON t.token_id = c.source_token_id "
+            "WHERE c.checkpoint_id = ?",
+            [checkpoint_id],
+        ).fetchone()
+    except Exception:  # noqa: BLE001 - provenance is advisory
+        return unknown
+    if row is None or row["agent_id"] != agent_id:
+        return unknown
+    note = (row["note"] or "").strip()
+    if not note:
+        return unknown
+    return {"source": note, "revoked": row["revoked_at"] is not None}
 
 
 def _checkpoint_from_row(row: Any) -> dict[str, Any]:
@@ -1045,9 +1085,14 @@ def resume(
         if host and session.status == "open" and not peek:
             _touch_host(conn, session.session_id, host)
 
+        latest_checkpoint = _checkpoint_from_row(latest) if latest else None
+        if latest_checkpoint:
+            latest_checkpoint["provenance"] = _checkpoint_provenance(
+                conn, latest_checkpoint["checkpoint_id"], session.agent_id
+            )
         return ResumePack(
             session=session,
-            checkpoint=_checkpoint_from_row(latest) if latest else None,
+            checkpoint=latest_checkpoint,
             live_hosts=others,
             other_lanes=_other_open_lanes(
                 conn, agent_id, operator_id, workspace_key, session.lane
@@ -1390,8 +1435,12 @@ def store_transcript(
     agent_id: Optional[str] = None,
     operator_id: Optional[str] = None,
     occurred_at: Any = None,
+    source_token_id: Optional[str] = None,
 ) -> tuple[str, bool]:
     """Archive a normalized transcript. Returns ``(transcript_id, changed)``.
+
+    ``source_token_id`` is the id of the service token that uploaded it (see :func:`checkpoint`);
+    a re-upload with a changed body records the latest uploader, an unchanged body writes nothing.
 
     Conversations grow while they happen, so re-archiving is expected and
     updates the existing row for that ``(source_host, source_ref)``. An
@@ -1407,6 +1456,8 @@ def store_transcript(
     compressed = zlib.compress(body, 6)
     derived_title = normalize_transcript_title(doc.title)
     when = as_naive_datetime(occurred_at)
+    stamp_col, stamp_mark = (", source_token_id", ", ?") if source_token_id else ("", "")
+    stamp_set = ",\n                    source_token_id = ?" if source_token_id else ""
 
     conn = _archive_connect()
     try:
@@ -1427,14 +1478,14 @@ def store_transcript(
                     conn.commit()
                 return transcript_id, False
             conn.execute(
-                """
+                f"""
                 UPDATE session_transcripts
                 SET session_id = COALESCE(?, session_id),
                     workspace_key = ?, agent_id = ?, operator_id = ?,
                     title = ?, title_source = ?,
                     turn_count = ?, redaction_count = ?, body_bytes = ?,
                     content_sha256 = ?, body_zlib = ?,
-                    captured_at = COALESCE(?, captured_at)
+                    captured_at = COALESCE(?, captured_at){stamp_set}
                 WHERE transcript_id = ?
                 """,
                 [
@@ -1450,6 +1501,7 @@ def store_transcript(
                     digest,
                     compressed,
                     when,
+                    *([source_token_id] if source_token_id else []),
                     transcript_id,
                 ],
             )
@@ -1458,12 +1510,12 @@ def store_transcript(
         else:
             transcript_id = str(uuid.uuid4())
             conn.execute(
-                """
+                f"""
                 INSERT INTO session_transcripts
                     (transcript_id, session_id, source_host, source_ref, workspace_key,
                      agent_id, operator_id, title, title_source, turn_count, redaction_count,
-                     body_bytes, content_sha256, body_zlib, captured_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, CURRENT_TIMESTAMP(3)))
+                     body_bytes, content_sha256, body_zlib, captured_at{stamp_col})
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, CURRENT_TIMESTAMP(3)){stamp_mark})
                 """,
                 [
                     transcript_id,
@@ -1481,6 +1533,7 @@ def store_transcript(
                     digest,
                     compressed,
                     when,
+                    *([source_token_id] if source_token_id else []),
                 ],
             )
         conn.commit()
@@ -2634,6 +2687,19 @@ def render_other_lanes(lanes: list[dict[str, Any]]) -> list[str]:
     return lines
 
 
+def _provenance_device(provenance: Any) -> Optional[str]:
+    """The device a checkpoint's provenance names, as shown to a person: ``laptop-a``, or
+    ``laptop-a (token revoked)``; ``None`` when the origin is unknown."""
+    if not isinstance(provenance, dict):
+        return None
+    source = str(provenance.get("source") or "").strip()
+    if not source or source == "unknown":
+        return None
+    if source.lower().startswith("device:"):
+        source = source[len("device:"):].strip() or source
+    return f"{source} (token revoked)" if provenance.get("revoked") else source
+
+
 def render_resume_pack(
     pack: Optional[ResumePack], current_host: Optional[str] = None
 ) -> str:
@@ -2671,7 +2737,12 @@ def render_resume_pack(
     else:
         lines += ["", f"--- last checkpoint ({cp['created_at']}) ---"]
         origin = " / ".join(x for x in (cp.get("host_hint"), cp.get("ide_hint")) if x)
-        if origin:
+        device = _provenance_device(cp.get("provenance"))
+        if device:
+            # The device named by the writing token is reliable; the host and IDE hints are
+            # whatever the client reported and drift between networks.
+            lines.append(f"recorded on: {device}" + (f"  (reported as {origin})" if origin else ""))
+        elif origin:
             lines.append(f"recorded on: {origin}")
         if is_auto_checkpoint(cp):
             lines.append("written by:  automation (working tree and citation only)")

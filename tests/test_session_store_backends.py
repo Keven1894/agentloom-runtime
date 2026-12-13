@@ -182,3 +182,128 @@ def test_search_sessions_filters(backend):
 def test_the_archive_explains_that_it_needs_mysql(backend):
     with pytest.raises(store.ArchiveUnavailableError, match="needs MySQL"):
         store.list_transcripts(WS)
+
+
+# --- provenance: which device token wrote a checkpoint (issue #40) --------------------------------------
+
+
+def _add_token(backend, token_id, agent_id, note, revoked=False):
+    """A row in the token table the provenance lookup reads. The local SQLite store has no session
+    service and so no such table; the test makes the minimal one the lookup's SQL needs."""
+    conn = connect()
+    try:
+        if backend == "sqlite":
+            conn.execute("CREATE TABLE IF NOT EXISTS session_service_tokens "
+                         "(token_id TEXT PRIMARY KEY, agent_id TEXT, note TEXT, revoked_at TEXT)")
+            conn.execute("DELETE FROM session_service_tokens WHERE token_id = ?", [token_id])
+            conn.execute("INSERT INTO session_service_tokens (token_id, agent_id, note, revoked_at) VALUES (?, ?, ?, ?)",
+                         [token_id, agent_id, note, "2026-12-01 00:00:00" if revoked else None])
+        else:
+            conn.execute("DELETE FROM session_service_tokens WHERE token_id = ?", [token_id])
+            conn.execute("INSERT INTO session_service_tokens (token_id, agent_id, secret_sha256, scopes, note, revoked_at) "
+                         "VALUES (?, ?, ?, 'agent', ?, ?)",
+                         [token_id, agent_id, "0" * 64, note, datetime(2026, 12, 1) if revoked else None])
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _revoke_token(backend, token_id):
+    conn = connect()
+    try:
+        conn.execute("UPDATE session_service_tokens SET revoked_at = ? WHERE token_id = ?",
+                     ["2026-12-02 00:00:00" if backend == "sqlite" else datetime(2026, 12, 2), token_id])
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _provenance(**checkpoint_kw):
+    pack = store.resume(A, OP, WS, host=HOST_A)
+    return pack.checkpoint["provenance"], store.render_resume_pack(pack, current_host="host-a")
+
+
+def test_a_checkpoint_names_the_device_of_the_token_that_wrote_it(backend):
+    """Acceptance 1: B resumes and sees laptop-a, even after laptop-a's host name changes."""
+    session, _ = _open()
+    _add_token(backend, "tok-laptop-a", A, "device:laptop-a")
+    store.checkpoint(session.session_id, next_action="carry on", host=HostContext("renamed-on-hotel-wifi", "cursor", "/w"),
+                     source_token_id="tok-laptop-a")
+    provenance, text = _provenance()
+    assert provenance == {"source": "device:laptop-a", "revoked": False}
+    assert "recorded on: laptop-a  (reported as renamed-on-hotel-wifi / cursor)" in text
+
+
+def test_revoking_a_token_does_not_hide_its_checkpoints(backend):
+    """Acceptance 2."""
+    session, _ = _open()
+    _add_token(backend, "tok-laptop-a", A, "device:laptop-a")
+    store.checkpoint(session.session_id, next_action="carry on", host=HOST_A, source_token_id="tok-laptop-a")
+    _revoke_token(backend, "tok-laptop-a")
+    provenance, text = _provenance()
+    assert provenance == {"source": "device:laptop-a", "revoked": True}
+    assert "recorded on: laptop-a (token revoked)" in text and "carry on" in text
+
+
+def test_the_newest_checkpoint_decides_which_device_is_shown(backend):
+    session, _ = _open()
+    _add_token(backend, "tok-a", A, "device:laptop-a")
+    _add_token(backend, "tok-b", A, "device:laptop-b")
+    store.checkpoint(session.session_id, next_action="from a", host=HOST_A, source_token_id="tok-a")
+    time.sleep(0.02)
+    store.checkpoint(session.session_id, next_action="from b", host=HOST_B, source_token_id="tok-b")
+    assert _provenance()[0]["source"] == "device:laptop-b"
+
+
+def test_another_agents_device_names_are_never_shown(backend):
+    """Acceptance 3: a partner's resume never shows the owner's device names."""
+    session, _ = _open()
+    _add_token(backend, "tok-owner", "someone-else", "device:owners-private-laptop")
+    store.checkpoint(session.session_id, next_action="x", host=HOST_A, source_token_id="tok-owner")
+    provenance, text = _provenance()
+    assert provenance == {"source": "unknown"}
+    assert "owners-private-laptop" not in text and "recorded on: host-a / cursor" in text
+
+
+@pytest.mark.parametrize("token_id", [None, "tok-purged"])
+def test_an_unstamped_or_purged_origin_is_unknown_and_falls_back_to_the_hints(backend, token_id):
+    session, _ = _open()
+    store.checkpoint(session.session_id, next_action="x", host=HOST_A, source_token_id=token_id)
+    provenance, text = _provenance()
+    assert provenance == {"source": "unknown"} and "recorded on: host-a / cursor" in text
+
+
+def test_a_token_without_a_note_is_unknown_rather_than_nameless(backend):
+    session, _ = _open()
+    _add_token(backend, "tok-nonote", A, "")
+    store.checkpoint(session.session_id, next_action="x", host=HOST_A, source_token_id="tok-nonote")
+    assert _provenance()[0] == {"source": "unknown"}
+
+
+def test_lookups_stay_device_agnostic(backend):
+    """Provenance is shown, never a filter: a second device resumes the same session, host switch included."""
+    session, _ = _open()
+    _add_token(backend, "tok-a", A, "device:laptop-a")
+    store.checkpoint(session.session_id, next_action="x", host=HOST_A, source_token_id="tok-a")
+    pack = store.resume(A, OP, WS, host=HOST_B)
+    assert pack.session.session_id == session.session_id and pack.checkpoint["next_action"] == "x"
+
+
+def test_a_writer_that_names_no_token_still_works_on_a_database_without_the_column(backend):
+    """Direct-DB clients and older databases: the column is part of the INSERT only when a token is given."""
+    if backend != "sqlite":
+        pytest.skip("drops a column; run on the disposable SQLite store only")
+    conn = connect()
+    try:
+        conn.execute("ALTER TABLE session_checkpoints DROP COLUMN source_token_id")
+        conn.commit()
+    except Exception:  # noqa: BLE001 - SQLite older than 3.35 cannot drop a column
+        pytest.skip("this SQLite cannot drop a column")
+    finally:
+        conn.close()
+    session, _ = _open()
+    cp = store.checkpoint(session.session_id, next_action="still works", host=HOST_A)
+    pack = store.resume(A, OP, WS, host=HOST_A)
+    assert pack.checkpoint["checkpoint_id"] == cp and pack.checkpoint["provenance"] == {"source": "unknown"}
+    with pytest.raises(Exception):
+        store.checkpoint(session.session_id, next_action="x", host=HOST_A, source_token_id="tok")

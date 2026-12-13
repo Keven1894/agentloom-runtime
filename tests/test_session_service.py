@@ -112,8 +112,10 @@ class FakeStore:
         bob = {**self.sessions["s-bob"].to_dict(), "children": []}
         return [alice, bob]
 
-    def store_transcript(self, doc, workspace_key, session_id=None, agent_id=None, operator_id=None, occurred_at=None):
-        self._log("store_transcript", agent_id=agent_id, session_id=session_id, turns=len(doc.turns))
+    def store_transcript(self, doc, workspace_key, session_id=None, agent_id=None, operator_id=None, occurred_at=None,
+                         source_token_id=None):
+        self._log("store_transcript", agent_id=agent_id, session_id=session_id, turns=len(doc.turns),
+                  source_token_id=source_token_id)
         return "t-1", True
 
     def search_archive(self, query, **kw):
@@ -559,3 +561,60 @@ def test_expiry_is_judged_by_the_store_clock_not_the_process_clock():
     # Process clock (five hours ahead) says expired; the store's clock says valid -> valid.
     row.expires_at, row.clock = process_now - timedelta(hours=3), process_now - timedelta(hours=4)
     assert verify(store, token)[0].agent_id == "alice"
+
+
+# --------------------------------------------------------------------------
+# provenance: which device token wrote a checkpoint or transcript (issue #40)
+# --------------------------------------------------------------------------
+
+
+def _token_id(plaintext):
+    return parse_token(plaintext)[0]
+
+
+def _last(world, name):
+    return next(kw for call, kw in reversed(world.store.calls) if call == name)
+
+
+def test_the_service_stamps_the_writing_token_on_a_checkpoint(world):
+    status, _ = world.service.handle(world.alice, "checkpoint", {"session_id": "s-alice", "next_action": "go"})
+    assert status == 200
+    assert _last(world, "checkpoint")["source_token_id"] == _token_id(world.alice)
+
+
+def test_a_source_token_id_sent_by_the_client_is_ignored(world):
+    forged = {"session_id": "s-alice", "next_action": "go", "source_token_id": "tok-of-somebody-else"}
+    assert world.service.handle(world.alice, "checkpoint", forged)[0] == 200
+    assert _last(world, "checkpoint")["source_token_id"] == _token_id(world.alice)
+    # an operation that does not stamp must not fail on the extra argument either
+    assert world.service.handle(world.alice, "resume", {"operator_id": "op", "workspace_key": "w",
+                                                         "source_token_id": "forged"})[0] == 200
+    assert "source_token_id" not in _last(world, "resume")
+
+
+def test_the_admin_token_is_stamped_like_any_other(world):
+    assert world.service.handle(world.admin, "checkpoint", {"session_id": "s-bob", "next_action": "x"})[0] == 200
+    assert _last(world, "checkpoint")["source_token_id"] == _token_id(world.admin)
+
+
+def test_each_device_token_of_one_person_is_told_apart(world):
+    """Two tokens, one agent: the checkpoint names the token that wrote it, whatever host it reports."""
+    laptop_b, _ = world.tokens.issue("alice", note="device:laptop-b")
+    world.service.handle(world.alice, "checkpoint", {"session_id": "s-alice", "next_action": "a"})
+    world.service.handle(laptop_b, "checkpoint", {"session_id": "s-alice", "next_action": "b"})
+    stamped = [kw["source_token_id"] for call, kw in world.store.calls if call == "checkpoint"]
+    assert stamped == [_token_id(world.alice), _token_id(laptop_b)] and stamped[0] != stamped[1]
+
+
+def test_a_transcript_upload_is_stamped_and_a_forged_value_dropped(world):
+    doc = TranscriptDocument(source_host="editor", source_ref="ref-1")
+    args = codec.encode_args({"doc": doc, "workspace_key": "w", "session_id": "s-alice",
+                              "source_token_id": "forged"})
+    assert world.service.handle(world.alice, "store_transcript", args)[0] == 200
+    assert _last(world, "store_transcript")["source_token_id"] == _token_id(world.alice)
+
+
+def test_a_denied_call_writes_nothing_and_stamps_nothing(world):
+    before = len(world.store.calls)
+    assert world.service.handle(world.alice, "checkpoint", {"session_id": "s-bob", "next_action": "x"})[0] == 403
+    assert len(world.store.calls) == before
