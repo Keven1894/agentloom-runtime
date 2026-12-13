@@ -9,6 +9,7 @@ from dataclasses import asdict, dataclass
 from typing import Any
 
 from agentloom_runtime.db import dialect
+from agentloom_runtime.kg.store_owner import check_owner
 from agentloom_runtime.memory.embedding_sync import valid_vector
 from agentloom_runtime.memory.release_preview import LAYERS, ReleaseCandidate
 from agentloom_runtime.memory.release_validation import CandidateError, release_digest
@@ -26,6 +27,16 @@ class ReleaseConflict(CandidateError):
     def __init__(self, message: str, *, retryable: bool = True):
         super().__init__(message)
         self.retryable = retryable
+
+
+class LegacyCoverageError(CandidateError):
+    """The first release would hide part of the existing Owner catalog."""
+
+    def __init__(self, knowledge: int, plans: int):
+        super().__init__(f"First Owner release would omit {knowledge} legacy knowledge entries "
+                         f"and {plans} legacy plan documents")
+        self.knowledge = knowledge
+        self.plans = plans
 
 
 @dataclass(frozen=True)
@@ -76,6 +87,33 @@ def _read_rows(rows: Any) -> list[ReleaseRow]:
         )
         for row in rows
     ]
+
+
+def _require_legacy_coverage(conn: Any, candidate: ReleaseCandidate) -> None:
+    """Check legacy entities, allowing chunk boundaries to change in the first release."""
+    if not check_owner(conn, candidate.manifest["source"]["instance"]).ok:
+        raise CandidateError("The legacy knowledge catalog belongs to another instance")
+    catalogs = (
+        ("knowledge", "knowledge_embeddings", "node_id"),
+        ("plans", "plan_embeddings", "path"),
+    )
+    missing: dict[str, int] = {}
+    for layer, table, key in catalogs:
+        missing[layer] = 0
+        if not dialect.table_exists(conn, table):
+            continue
+        incoming = candidate.chunks[layer]
+        covered = {(key, getattr(chunk, key)) for chunk in incoming}
+        covered.update(("id", chunk.id) for chunk in incoming)
+        approved = candidate.approved_deletions[layer]
+        legacy = {
+            (key, row[key]) if row[key] else ("id", row["id"])
+            for row in conn.execute(f"SELECT id, {key} FROM {table}").fetchall()
+            if row["id"] not in approved
+        }
+        missing[layer] = len(legacy - covered)
+    if missing["knowledge"] or missing["plans"]:
+        raise LegacyCoverageError(missing["knowledge"], missing["plans"])
 
 
 def _candidate_rows(
@@ -138,6 +176,12 @@ class ReleaseStore:
 
     def pin(self, instance: str) -> ReleaseRead:
         return ReleaseRead(self, self.state(instance))
+
+    def require_first_release_coverage(self, candidate: ReleaseCandidate) -> None:
+        """Refuse an incomplete first release before any embedding calls."""
+        with self._connect() as conn:
+            if _state(conn, candidate.manifest["source"]["instance"]).active_release is None:
+                _require_legacy_coverage(conn, candidate)
 
     def require_scope(self, instance: str, permission_scope: str) -> None:
         """Refuse revoked material before sending candidate text to a provider."""
@@ -277,6 +321,8 @@ class ReleaseStore:
                 [instance, source],
             )
             current = self._check_publish_state(conn, **check)
+            if current.active_release is None:
+                _require_legacy_coverage(conn, candidate)
             self._stage(conn, instance, release, manifest, rows)
             raw_rows = conn.execute(
                 "SELECT layer, row_id, payload_json, embedding_json FROM owner_release_rows "
@@ -299,6 +345,8 @@ class ReleaseStore:
             raise ReleaseConflict("Candidate commit is no longer the trusted branch head")
         with self._write() as conn:
             current = self._check_publish_state(conn, **check)
+            if current.active_release is None:
+                _require_legacy_coverage(conn, candidate)
             quarantined = conn.execute(
                 "SELECT rejected_reason FROM owner_releases WHERE instance_id = ? AND release_id = ?",
                 [instance, release],

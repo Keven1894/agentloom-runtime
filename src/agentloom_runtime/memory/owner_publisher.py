@@ -41,6 +41,7 @@ def publish_owner_head(
     candidate = build_release_candidate(repo, trusted_head(), policy, previous)
     permission_scope = candidate.manifest["permission_fingerprint"]
     store.require_scope(policy["instance"], permission_scope)
+    store.require_first_release_coverage(candidate)
     previous_vectors = {
         layer: {row.row_id: json.dumps(row.embedding) for row in pinned.rows(layer)}
         for layer in LAYERS

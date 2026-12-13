@@ -34,6 +34,7 @@ class ReleaseCandidate:
     chunks: dict[str, list[Chunk | PlanChunk]]
     plans: list[PlanChunk]
     graphs: dict[str, Any]
+    approved_deletions: dict[str, frozenset[str]]
 
 
 def _git(repo: Path, *args: str) -> bytes:
@@ -114,19 +115,20 @@ def build_release_candidate(
         raise CandidateError("Previous manifest belongs to a different release source")
 
     graphs = policy["graphs"]
-    approved_deletions = policy.get("approved_deletions", {})
+    removals = policy.get("approved_deletions", {})
+    approved_deletions = {layer: frozenset(removals.get(layer, ())) for layer in LAYERS}
     with tempfile.TemporaryDirectory(prefix="agentloom-release-preview-") as temp:
         sources = CandidateSources(Path(temp), approved_paths)
         _stage_commit(repo, commit, sources, source_hashes)
         knowledge = collect_candidate_chunks(
             sources, graphs,
             previous_ids={row["id"] for row in previous_rows["knowledge"]},
-            approved_deletions=approved_deletions.get("knowledge", ()),
+            approved_deletions=approved_deletions["knowledge"],
         )
         documents, plans = collect_plan_candidate(
             sources, policy["plans"], plan_dir=policy.get("plan_dir", "docs/plan"),
             previous_ids={row["id"] for row in previous_rows["plans"]},
-            approved_deletions=approved_deletions.get("plans", ()),
+            approved_deletions=approved_deletions["plans"],
         )
         graph_paths = sorted(set(graphs.values()) | set(policy.get("relationship_paths", ())))
         graph_documents = {
@@ -169,6 +171,7 @@ def build_release_candidate(
     }
     return ReleaseCandidate(
         manifest, summary, {"knowledge": list(knowledge), "plans": list(plans)}, documents, graph_documents,
+        approved_deletions,
     )
 
 

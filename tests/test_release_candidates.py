@@ -29,7 +29,7 @@ from agentloom_runtime.memory.release_preview import (
     preview_release,
 )
 from agentloom_runtime.memory.release_validation import CandidateError, CandidateSources
-from agentloom_runtime.memory.release_store import ReleaseConflict, ReleaseStore
+from agentloom_runtime.memory.release_store import LegacyCoverageError, ReleaseConflict, ReleaseStore
 from agentloom_runtime.retrieval import Caller, RetrievalSettings, StoreCatalog, map_stores
 from agentloom_runtime.service.auth import Principal
 from agentloom_runtime.service.team_tools import team_tools
@@ -519,6 +519,78 @@ def test_content_approved_pilot_refuses_changes_under_an_approved_path(preview_r
     change_plan(preview_repo, "Requires renewed content approval")
     with pytest.raises(CandidateError, match="Source needs renewed content approval"):
         preview_release(root, git("rev-parse", "HEAD"), pinned)
+
+
+def _legacy_catalog(open_db, *, knowledge=(), plans=()):
+    with open_db() as conn:
+        conn.execute("CREATE TABLE knowledge_embeddings (id VARCHAR(191) PRIMARY KEY, node_id VARCHAR(191))")
+        conn.execute("CREATE TABLE plan_embeddings (id VARCHAR(191) PRIMARY KEY, path VARCHAR(512))")
+        if knowledge:
+            conn.executemany("INSERT INTO knowledge_embeddings (id, node_id) VALUES (?, ?)", knowledge)
+        if plans:
+            conn.executemany("INSERT INTO plan_embeddings (id, path) VALUES (?, ?)", plans)
+        conn.commit()
+
+
+def test_first_owner_release_blocks_narrow_catalog_before_embedding(preview_repo, release_store):
+    root, policy, git = preview_repo
+    store, open_db = release_store
+    _legacy_catalog(
+        open_db,
+        knowledge=[("entry-old-chunk", "entry"), ("other-chunk-a", "other"), ("other-chunk-b", "other")],
+        plans=[("plan-old-chunk", PLAN), ("other-plan", "docs/plan/todo/other.md")],
+    )
+    head = lambda: git("rev-parse", "HEAD")
+    with pytest.raises(LegacyCoverageError) as blocked:
+        publish_owner_head(store, root, policy, trusted_head=head, embed=lambda *_args, **_kwargs: pytest.fail(
+            "An incomplete first release must not send text for embedding",
+        ))
+    assert (blocked.value.knowledge, blocked.value.plans) == (1, 1)
+    assert store.state("fixture").active_release is None
+    with pytest.raises(LegacyCoverageError):
+        publish(store, stage(preview_repo))
+
+
+def test_first_owner_release_accepts_rechunking_and_approved_legacy_retirements(preview_repo, release_store):
+    root, policy, git = preview_repo
+    store, open_db = release_store
+    _legacy_catalog(
+        open_db,
+        knowledge=[("entry-old-chunk", "entry"), ("retirement-a", "retired"), ("retirement-b", "retired")],
+        plans=[("plan-old-chunk", PLAN), ("retirement-plan", "docs/plan/todo/retired.md")],
+    )
+    head = lambda: git("rev-parse", "HEAD")
+    approved = dict(policy, approved_deletions={"knowledge": ["retirement-a"], "plans": ["retirement-plan"]})
+    with pytest.raises(LegacyCoverageError) as blocked:
+        store.require_first_release_coverage(build_release_candidate(root, head(), approved))
+    assert (blocked.value.knowledge, blocked.value.plans) == (1, 0)
+    approved["approved_deletions"]["knowledge"].append("retirement-b")
+    active = publish_owner_head(
+        store, root, approved, trusted_head=head, embed=lambda texts, **_: [[1.0, 2.0] for _ in texts],
+    )
+    assert active.active_release is not None
+    assert store.pin("fixture").rows("plans")
+
+
+def test_first_owner_release_rechecks_legacy_catalog_before_activation(preview_repo, release_store):
+    store, open_db = release_store
+    _legacy_catalog(open_db, knowledge=[("entry-old-chunk", "entry")], plans=[("plan-old-chunk", PLAN)])
+    candidate, vectors = stage(preview_repo)
+    checks = 0
+
+    def head():
+        nonlocal checks
+        checks += 1
+        if checks == 2:
+            with open_db() as conn:
+                conn.execute("INSERT INTO plan_embeddings (id, path) VALUES (?, ?)",
+                             ["late-plan", "docs/plan/todo/late.md"])
+                conn.commit()
+        return candidate.manifest["commit"]
+
+    with pytest.raises(LegacyCoverageError, match="1 legacy plan documents"):
+        store.publish(candidate, vectors, expected=store.state("fixture"), trusted_head=head, is_ancestor=lambda *_: True)
+    assert checks == 2 and store.state("fixture").active_release is None
 
 
 def test_federated_knowledge_and_plan_reads_share_the_request_release(preview_repo, release_store, monkeypatch):
