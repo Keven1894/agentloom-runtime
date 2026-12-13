@@ -3,6 +3,10 @@
 ## Unreleased
 
 ### Changed
+- Business task updates compare the observed version, and task/message writes
+  retain actor-bound idempotent receipts with the index event in one transaction.
+  The additive `business` schema and lexical worker avoid stale indexed answers
+  and external embedding calls.
 - Checkpoints default to summary only. Explicit archival selects an exact host,
   conversation and IDE workspace. Protocol-2 checkpoint events replay
   idempotently, preserve original times and retain stale predecessors as history.

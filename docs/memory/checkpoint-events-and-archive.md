@@ -103,5 +103,5 @@ understand historical checkpoint metadata and must not resume writes over it.
 Programmatic HTTP writers supply and retain the event fields themselves. The
 local Python API preserves the unguarded signature for single-host callers;
 multi-host callers must opt into the guarded event arguments. The outbox is
-shared infrastructure. Task and message business writers require their own
-transactional integration before claiming the same guarantees.
+shared infrastructure. The [business transaction API](business-transactions.md)
+provides the matching task and message integration.

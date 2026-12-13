@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import threading
 import time
 from typing import Any
@@ -210,6 +211,21 @@ def search_message_chunks_by_vector(
         return []
 
     filters = filters or {}
+    managed: set[str] = set()
+    if os.environ.get("AGENTLOOM_BUSINESS_READS") == "1":
+        # Check on every read, including a warm vector cache. Managed messages
+        # use the current lexical business reader until vectors are approved.
+        conn = connect()
+        try:
+            ids = list({row["message_id"] for row in meta})
+            for start in range(0, len(ids), 500):
+                batch = ids[start:start + 500]
+                marks = ",".join("?" for _ in batch)
+                rows = conn.execute("SELECT source_id FROM business_versions WHERE source_kind = 'message' "
+                                    f"AND version > 0 AND source_id IN ({marks})", batch).fetchall()
+                managed.update(row["source_id"] for row in rows)
+        finally:
+            conn.close()
     q = np.array(query_vec, dtype=np.float32)
     q /= np.linalg.norm(q) + 1e-9
     scores = matrix @ q
@@ -222,6 +238,8 @@ def search_message_chunks_by_vector(
         if score < min_score:
             break
         row = meta[int(idx)]
+        if row["message_id"] in managed:
+            continue
         if not _matches_filters(row, filters):
             continue
         dedupe_key = (row["message_id"], row["chunk_type"], row["reply_id"])
