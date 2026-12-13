@@ -380,6 +380,9 @@ def sync_plans(conn: Any, layout: PlanLayout, *, model: str, commit: bool = Fals
                no_embed: bool = False, limit: Optional[int] = None, mysql: Optional[bool] = None,
                embed: Any = None, registry: bool = False, log: Any = print) -> RebuildResult:
     """Bring ``plan_embeddings`` in line with the plans folder. Dry by default."""
+    if commit:
+        from agentloom_runtime.kg.store_owner import refuse_legacy_owner_write
+        refuse_legacy_owner_write(conn)
     chunks = collect_plan_chunks(layout)
     documents = collect_plan_documents(layout) if registry else []
     if limit:

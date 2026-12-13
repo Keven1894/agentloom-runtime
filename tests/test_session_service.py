@@ -258,6 +258,14 @@ def test_checkpoint_receipts_cannot_read_another_agents_session(world):
         "session_id": "s-bob", "checkpoint_id": "anything"})[0] == 403
 
 
+def test_owner_first_rollout_keeps_partner_protocol_and_isolation(world):
+    service = SessionService(world.tokens, world.audit, store=world.store, guarded_agents=frozenset({"alice"}))
+    assert service.handle(world.alice, "checkpoint", {"session_id": "s-alice"})[0] == 400
+    assert service.handle(world.bob, "checkpoint", {"session_id": "s-bob", "next_action": "legacy partner"})[0] == 200
+    assert service.handle(world.bob, "checkpoint", {"session_id": "s-alice", "next_action": "intrusion"})[0] == 403
+    assert service.handle(world.alice, "checkpoint", {"session_id": "s-alice", **_event_args()})[0] == 200
+
+
 def test_forking_from_another_agents_session_is_refused(world):
     status, body = world.service.handle(
         world.alice, "open_session",

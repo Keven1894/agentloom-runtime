@@ -204,6 +204,9 @@ def apply_diff(conn: Any, spec: TableSpec, diff: Diff, embeddings: dict[str, Opt
     updates = ", ".join(f"{c} = VALUES({c})" for c in cols[1:]) + ", updated_at = VALUES(updated_at)"
     where, params = _scope_sql(scope)
     try:
+        if spec.table in {"knowledge_embeddings", "plan_embeddings"}:
+            from agentloom_runtime.kg.store_owner import refuse_legacy_owner_write
+            refuse_legacy_owner_write(conn, lock=True)
         if diff.to_delete:
             marks_del = ",".join("?" * len(diff.to_delete))
             conn.execute(f"DELETE FROM {spec.table} WHERE id IN ({marks_del}) AND embedding_model = ?{where}",

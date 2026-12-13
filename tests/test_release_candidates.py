@@ -313,6 +313,7 @@ def test_pinned_reads_keep_one_release_and_unchanged_commit_advances_only_the_ch
     assert not any("new version marker" in row.payload["content"] for row in pin.rows("plans"))
     assert any("new version marker" in row.payload["content"] for row in store.pin("fixture").rows("plans"))
     assert pin.state.active_release == first.active_release
+
     assert store.pin("other-instance").rows("plans") == []
 
     preview_repo[2]("commit", "--allow-empty", "-m", "No release data changes")
@@ -323,6 +324,23 @@ def test_pinned_reads_keep_one_release_and_unchanged_commit_advances_only_the_ch
     assert publish(store, unchanged, expected=second) == third
     with open_db() as conn:
         assert conn.execute("SELECT COUNT(*) FROM owner_releases").fetchone()[0] == 2
+
+
+def test_activated_owner_blocks_legacy_knowledge_and_plan_writers(preview_repo, release_store):
+    from agentloom_runtime.kg.store_owner import OwnerReleaseManaged, refuse_legacy_owner_write
+    from agentloom_runtime.kg.sync.rebuild import apply_diff as old_apply, DiffReport
+    from agentloom_runtime.memory.plan_sync import sync_plans
+    store, open_db = release_store
+    with open_db() as conn:
+        refuse_legacy_owner_write(conn)
+    first = publish(store, stage(preview_repo))
+    with open_db() as conn:
+        with pytest.raises(OwnerReleaseManaged):
+            old_apply(conn, DiffReport(), {}, {})
+    with open_db() as conn:
+        with pytest.raises(OwnerReleaseManaged):
+            sync_plans(conn, None, model="fixture-model", commit=True)
+    assert store.state("fixture").active_release == first.active_release
 
 
 def test_failed_database_write_and_incomplete_readback_keep_previous_release(preview_repo, release_store):

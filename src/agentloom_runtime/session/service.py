@@ -104,6 +104,7 @@ class SessionService:
         audit: AuditSink,
         store: Optional[ModuleType] = None,
         embed_query: Optional[Callable[..., Optional[list[float]]]] = None,
+        guarded_agents: Optional[frozenset[str]] = None,
     ):
         if store is None:
             from agentloom_runtime.session import store as default_store
@@ -113,6 +114,9 @@ class SessionService:
         self.audit = audit
         self.store = store
         self._embed_query = embed_query
+        # None is strict for every agent. A staged deployment may select its
+        # upgraded Owner while other instances retain their existing protocol.
+        self.guarded_agents = guarded_agents
 
     def embed(self, query: str, model: Optional[str]) -> Optional[list[float]]:
         """Query embedding on the service, so clients need no embedding key.
@@ -144,7 +148,8 @@ class SessionService:
                 raise Denied(HTTPStatus.BAD_REQUEST, "unknown_operation", op)
             call_args = codec.decode_args(args or {})
             fn = self._authorize(principal, op, call_args)
-            if op == "checkpoint" and (
+            guarded = self.guarded_agents is None or principal.agent_id in self.guarded_agents
+            if op == "checkpoint" and guarded and (
                 not call_args.get("event_id") or not call_args.get("occurred_at")
                 or call_args.get("check_previous") is not True or "expected_checkpoint_id" not in call_args
             ):
@@ -321,6 +326,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser = argparse.ArgumentParser(prog="agentloom-session-service", description=__doc__.split("\n\n")[0])
     parser.add_argument("--host", default="127.0.0.1", help="bind address (default 127.0.0.1)")
     parser.add_argument("--port", type=int, default=8791)
+    parser.add_argument("--guarded-agent", action="append", help="require checkpoint protocol 2 for this agent (repeatable; default: all agents)")
     args = parser.parse_args(argv)
     load_env()
     from agentloom_runtime.db import get_database_settings
@@ -330,7 +336,8 @@ def main(argv: Optional[list[str]] = None) -> int:
               "SQLite store is single-user. Set AGENTLOOM_DB_* (or DATABASE_URL=mysql://...).",
               file=sys.stderr)
         return 2
-    server = serve(SessionService(DbTokenStore(), DbAuditSink()), args.host, args.port)
+    guarded_agents = frozenset(args.guarded_agent) if args.guarded_agent else None
+    server = serve(SessionService(DbTokenStore(), DbAuditSink(), guarded_agents=guarded_agents), args.host, args.port)
     print(f"agentloom-session-service listening on http://{args.host}:{args.port}", file=sys.stderr)
     try:
         server.serve_forever()

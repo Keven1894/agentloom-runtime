@@ -70,7 +70,7 @@ from typing import Any, Callable, Iterable, Protocol
 from agentloom_runtime.db import connect, get_database_settings, is_mysql
 from agentloom_runtime.db import dialect as sql_dialect
 from agentloom_runtime.kg.paths import get_instance_id, get_kg_dir, get_repo_root, get_sync_report_path, kg_files
-from agentloom_runtime.kg.store_owner import check_owner, claim
+from agentloom_runtime.kg.store_owner import check_owner, claim, refuse_legacy_owner_write
 from agentloom_runtime.kg.sync.graph_sync import run_graph_sync
 from agentloom_runtime.memory.chunking import chunk_id, chunk_markdown
 from agentloom_runtime.memory.release_validation import CandidateError, CandidateSources, validate_candidate_ids
@@ -740,6 +740,7 @@ def apply_diff(
 
     try:
         # Delete stale rows.
+        refuse_legacy_owner_write(conn, lock=True)
         if diff.to_delete:
             placeholders = ",".join("?" * len(diff.to_delete))
             conn.execute(f"DELETE FROM knowledge_embeddings WHERE id IN ({placeholders})", diff.to_delete)
@@ -841,6 +842,7 @@ def main() -> int:
         conn.close()
         return 4
     if not dry_run:
+        refuse_legacy_owner_write(conn)
         ensure_table(conn)
         if instance:
             claim(conn, instance)

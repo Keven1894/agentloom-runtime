@@ -25,6 +25,21 @@ class StoreOwnedByAnotherInstance(RuntimeError):
     """The store's marker names another instance (or this instance has no id to compare)."""
 
 
+class OwnerReleaseManaged(RuntimeError):
+    """The versioned publisher owns the store; a legacy writer cannot resume."""
+
+
+def refuse_legacy_owner_write(conn: Any, *, lock: bool = False) -> None:
+    if not sql_dialect.table_exists(conn, "owner_release_state"):
+        return
+    if lock and sql_dialect.of(conn) == sql_dialect.SQLITE and not conn._conn.in_transaction:
+        conn.execute("BEGIN IMMEDIATE")
+    suffix = " FOR UPDATE" if lock and sql_dialect.of(conn) == sql_dialect.MYSQL else ""
+    rows = conn.execute("SELECT active_release FROM owner_release_state" + suffix).fetchall()
+    if any(row["active_release"] is not None for row in rows):
+        raise OwnerReleaseManaged("Owner memory is managed by the versioned publisher; legacy writes are disabled")
+
+
 @dataclass(frozen=True)
 class OwnerCheck:
     marker: Optional[str]      # the instance recorded in the store, if any
