@@ -1,11 +1,17 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
 
 import pytest
 
+from agentloom_runtime.db import DatabaseSettings, connect
+from agentloom_runtime.db.migrate import apply_migrations
 from agentloom_runtime.kg.sync.rebuild import collect_candidate_chunks
+from agentloom_runtime.memory.owner_publisher import publish_owner_head
 from agentloom_runtime.memory.plan_sync import collect_plan_candidate
 from agentloom_runtime.memory.release_preview import (
     build_release_candidate,
@@ -14,6 +20,7 @@ from agentloom_runtime.memory.release_preview import (
     preview_release,
 )
 from agentloom_runtime.memory.release_validation import CandidateError, CandidateSources
+from agentloom_runtime.memory.release_store import ReleaseConflict, ReleaseStore
 
 GRAPH = "graphs/domain-knowledge.json"
 REFERENCE = "docs/entry.md"
@@ -208,3 +215,239 @@ def test_stage_vectors_rejects_invalid_model_output(preview_repo, vector):
         prepare_release_vectors(candidate, embed=lambda texts, **_: [vector for _ in texts])
     with pytest.raises(CandidateError, match="embedding count"):
         prepare_release_vectors(candidate, embed=lambda *_args, **_kwargs: [])
+
+
+@pytest.fixture
+def release_store(tmp_path):
+    settings = DatabaseSettings(driver="sqlite", path=str(tmp_path / "releases.db"))
+
+    def open_db():
+        return connect(settings=settings)
+
+    with open_db() as conn:
+        apply_migrations("owner", conn=conn)
+    return ReleaseStore(open_db), open_db
+
+
+def stage(preview_repo, previous=None, *, scope=None):
+    root, policy, git = preview_repo
+    if scope is not None:
+        policy = {**policy, "permission_scope": scope}
+    candidate = build_release_candidate(root, git("rev-parse", "HEAD"), policy, previous)
+    vectors = prepare_release_vectors(candidate, embed=lambda texts, **_: [[1.0, 2.0] for _ in texts])
+    return candidate, vectors
+
+
+def publish(store, staged, *, expected=None, head=None, ancestor=None):
+    candidate, vectors = staged
+    return store.publish(
+        candidate, vectors,
+        expected=store.state("fixture") if expected is None else expected,
+        trusted_head=head or (lambda: candidate.manifest["commit"]),
+        is_ancestor=ancestor or (lambda *_: True),
+    )
+
+
+def change_plan(preview_repo, marker):
+    root, _, git = preview_repo
+    write(root, PLAN, LONG_BODY + f"\n{marker}\n")
+    git("add", PLAN)
+    git("commit", "-m", marker)
+
+
+def test_pinned_reads_keep_one_release_and_unchanged_commit_advances_only_the_check(preview_repo, release_store):
+    store, open_db = release_store
+    initial = stage(preview_repo)
+    first = publish(store, initial)
+    pin = store.pin("fixture")
+    assert pin.rows("knowledge") and pin.rows("graph") and pin.rows("registry")
+
+    change_plan(preview_repo, "new version marker")
+    staged = stage(preview_repo, initial[0].manifest)
+    second = publish(store, staged, expected=first)
+    assert second.active_release != first.active_release
+    assert second.previous_release == first.active_release
+    assert not any("new version marker" in row.payload["content"] for row in pin.rows("plans"))
+    assert any("new version marker" in row.payload["content"] for row in store.pin("fixture").rows("plans"))
+    assert pin.state.active_release == first.active_release
+    assert store.pin("other-instance").rows("plans") == []
+
+    preview_repo[2]("commit", "--allow-empty", "-m", "No release data changes")
+    unchanged = stage(preview_repo, staged[0].manifest)
+    third = publish(store, unchanged)
+    assert third.active_release == second.active_release
+    assert third.last_checked_commit != second.last_checked_commit
+    assert publish(store, unchanged, expected=second) == third
+    with open_db() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM owner_releases").fetchone()[0] == 2
+
+
+def test_failed_database_write_and_incomplete_readback_keep_previous_release(preview_repo, release_store):
+    store, open_db = release_store
+    first = publish(store, stage(preview_repo))
+    change_plan(preview_repo, "next version")
+    staged = stage(preview_repo)
+    with open_db() as conn:
+        conn.execute(
+            "CREATE TRIGGER fail_plan BEFORE INSERT ON owner_release_rows "
+            "WHEN NEW.layer = 'plans' BEGIN SELECT RAISE(ABORT, 'injected plan write failure'); END"
+        )
+    with pytest.raises(sqlite3.IntegrityError, match="injected plan write failure"):
+        publish(store, staged, expected=first)
+    assert store.state("fixture") == first
+
+    with open_db() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM owner_releases").fetchone()[0] == 1
+        conn.execute("DROP TRIGGER fail_plan")
+        conn.execute(
+            "CREATE TRIGGER ignore_plan BEFORE INSERT ON owner_release_rows "
+            "WHEN NEW.layer = 'plans' BEGIN SELECT RAISE(IGNORE); END"
+        )
+    with pytest.raises(CandidateError, match="readback failed"):
+        publish(store, staged, expected=first)
+    assert store.state("fixture") == first
+    assert store.pin("fixture").rows("plans")
+    with open_db() as conn:
+        conn.execute("DROP TRIGGER ignore_plan")
+    with pytest.raises(CandidateError, match="quarantined"):
+        publish(store, staged, expected=first)
+
+
+def test_revocation_applies_to_pinned_sessions_and_survives_rollback(preview_repo, release_store):
+    store, _ = release_store
+    initial = stage(preview_repo)
+    first = publish(store, initial)
+    old_reader = store.pin("fixture")
+    assert old_reader.rows("knowledge")
+    store.revoke_scope("fixture", initial[0].manifest["permission_fingerprint"])
+    assert old_reader.rows("knowledge") == []
+
+    second = publish(store, stage(preview_repo, scope="new authorized scope"), expected=first)
+    bad_reader = store.pin("fixture")
+    assert bad_reader.rows("plans")
+    restored = store.rollback(second)
+    assert restored.active_release == first.active_release
+    for layer in ("knowledge", "plans", "graph", "registry"):
+        assert store.pin("fixture").rows(layer) == []
+        assert bad_reader.rows(layer) == []
+    with pytest.raises(CandidateError, match="revoked"):
+        publish(store, initial)
+    with pytest.raises(ReleaseConflict, match="no longer current"):
+        store.rollback(second)
+
+
+def test_earlier_and_diverged_jobs_cannot_replace_the_active_release(preview_repo, release_store):
+    store, _ = release_store
+    initial = stage(preview_repo)
+    first = publish(store, initial)
+    change_plan(preview_repo, "newer commit")
+    newer = stage(preview_repo)
+    with pytest.raises(ReleaseConflict, match="diverged"):
+        publish(store, newer, ancestor=lambda *_: False)
+    assert store.state("fixture") == first
+    latest = publish(store, newer)
+    with pytest.raises(ReleaseConflict, match="trusted branch head"):
+        publish(store, initial, expected=first, head=lambda: latest.last_checked_commit)
+    assert store.state("fixture") == latest
+
+
+def test_only_one_concurrent_publisher_can_advance_an_expected_state(preview_repo, release_store):
+    store, _ = release_store
+    base = publish(store, stage(preview_repo))
+    change_plan(preview_repo, "concurrent commit")
+    candidates = [stage(preview_repo, scope=scope) for scope in ("scope A", "scope B")]
+    both_checked = Barrier(2)
+
+    def try_publish(staged):
+        def head():
+            both_checked.wait(timeout=5)
+            return staged[0].manifest["commit"]
+
+        try:
+            return publish(store, staged, expected=base, head=head)
+        except ReleaseConflict:
+            return None
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        winners = [result for result in pool.map(try_publish, candidates) if result is not None]
+    assert len(winners) == 1
+    assert store.state("fixture") == winners[0]
+
+
+def test_owner_runner_rechecks_the_ref_and_reuses_prior_vectors(preview_repo, release_store):
+    root, policy, git = preview_repo
+    store, _ = release_store
+    batches = []
+
+    def head():
+        return git("rev-parse", "refs/heads/main")
+
+    def embed(texts, model):
+        batches.append(list(texts))
+        return [[1.0, 2.0] for _ in texts]
+
+    first = publish_owner_head(store, root, policy, trusted_head=head, embed=embed)
+    assert len(batches) == 1
+    assert publish_owner_head(store, root, policy, trusted_head=head, embed=embed) == first
+    assert len(batches) == 1
+
+    change_plan(preview_repo, "build interrupted")
+    with pytest.raises(CandidateError, match="embedding count"):
+        publish_owner_head(store, root, policy, trusted_head=head, embed=lambda *_args, **_kwargs: [])
+    assert store.state("fixture") == first
+
+    def change_head_after_embedding(texts, model):
+        result = embed(texts, model)
+        change_plan(preview_repo, "head moved")
+        return result
+
+    with pytest.raises(ReleaseConflict, match="trusted branch head"):
+        publish_owner_head(store, root, policy, trusted_head=head, embed=change_head_after_embedding)
+    assert store.state("fixture") == first
+    resumed = publish_owner_head(store, root, policy, trusted_head=head, embed=embed)
+    assert resumed.last_checked_commit == head()
+    assert resumed.active_release != first.active_release
+    assert len(batches[-1]) < len(batches[0])
+
+
+def test_active_readback_failure_rolls_back_without_reusing_the_bad_release(preview_repo, release_store):
+    store, open_db = release_store
+    first = publish(store, stage(preview_repo))
+    change_plan(preview_repo, "new active release")
+    staged = stage(preview_repo)
+    second = publish(store, staged)
+    with open_db() as conn:
+        conn.execute(
+            "UPDATE owner_release_rows SET embedding_json = NULL WHERE release_id = ? AND layer = 'plans'",
+            [second.active_release],
+        )
+        conn.commit()
+    with pytest.raises(CandidateError, match="readback failed"):
+        publish(store, staged, expected=second)
+    assert store.state("fixture").active_release == first.active_release
+    with pytest.raises(CandidateError, match="quarantined"):
+        publish(store, staged)
+
+
+def test_head_is_rechecked_after_staging_without_exposing_staged_rows(preview_repo, release_store):
+    store, open_db = release_store
+    first = publish(store, stage(preview_repo))
+    change_plan(preview_repo, "staged but never active")
+    staged = stage(preview_repo)
+    checks = 0
+
+    def head():
+        nonlocal checks
+        checks += 1
+        if checks == 1:
+            return staged[0].manifest["commit"]
+        with open_db() as conn:
+            assert conn.execute("SELECT COUNT(*) FROM owner_releases").fetchone()[0] == 2
+        assert store.pin("fixture").state == first
+        change_plan(preview_repo, "replacement branch head")
+        return preview_repo[2]("rev-parse", "HEAD")
+
+    with pytest.raises(ReleaseConflict, match="trusted branch head"):
+        publish(store, staged, expected=first, head=head)
+    assert checks == 2
+    assert store.state("fixture") == first

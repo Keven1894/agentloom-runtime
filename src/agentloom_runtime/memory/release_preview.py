@@ -7,7 +7,6 @@ preview binds files to a commit. Deployment must verify the remote protected ref
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import re
 import subprocess
@@ -20,7 +19,7 @@ from typing import Any
 from agentloom_runtime.kg.sync.rebuild import Chunk, collect_candidate_chunks
 from agentloom_runtime.memory.embedding_sync import embed_chunks, valid_vector
 from agentloom_runtime.memory.plan_sync import PlanChunk, collect_plan_candidate
-from agentloom_runtime.memory.release_validation import CandidateError, CandidateSources
+from agentloom_runtime.memory.release_validation import CandidateError, CandidateSources, release_digest
 
 LAYERS = ("knowledge", "plans")
 CHUNK_VERSION = "section-markdown-v1"
@@ -34,11 +33,6 @@ class ReleaseCandidate:
     chunks: dict[str, list[Chunk | PlanChunk]]
     plans: list[PlanChunk]
     graphs: dict[str, Any]
-
-
-def _digest(value: Any) -> str:
-    encoded = json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-    return hashlib.sha256(encoded).hexdigest()
 
 
 def _git(repo: Path, *args: str) -> bytes:
@@ -94,8 +88,8 @@ def build_release_candidate(
 ) -> ReleaseCandidate:
     """Build and validate release rows before opening a database or calling a model."""
     source_identity = {name: policy[name] for name in ("instance", "repository", "branch")}
-    scope = _digest({"source": source_identity, "permission_scope": policy["permission_scope"]})
-    approved_sources = _digest(sorted(set(policy["approved_paths"])))
+    scope = release_digest({"source": source_identity, "permission_scope": policy["permission_scope"]})
+    approved_sources = release_digest(sorted(set(policy["approved_paths"])))
     model = policy["embedding_model"]
     dimensions = policy["embedding_dimensions"]
     if type(dimensions) is not int or dimensions <= 0:
@@ -123,7 +117,7 @@ def build_release_candidate(
         graph_documents = {
             name: json.loads(sources.require(name).read_text(encoding="utf-8")) for name in graph_paths
         }
-        graph = _digest(graph_documents)
+        graph = release_digest(graph_documents)
 
     rows = {
         "knowledge": [
@@ -132,7 +126,7 @@ def build_release_candidate(
         ],
         "plans": [{"id": row.id, "path": row.path, "sha256": row.content_hash} for row in plans],
     }
-    registry = _digest([
+    registry = release_digest([
         [document.id, document.path, document.content_hash, document.chunk_total] for document in documents
     ])
     manifest = {
