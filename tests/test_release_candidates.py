@@ -340,6 +340,17 @@ def test_activated_owner_blocks_legacy_knowledge_and_plan_writers(preview_repo, 
     with open_db() as conn:
         with pytest.raises(OwnerReleaseManaged):
             sync_plans(conn, None, model="fixture-model", commit=True)
+    from agentloom_runtime.memory.embedding_sync import rebuild as legacy_rebuild, ensure_table
+    from agentloom_runtime.memory.plan_sync import PLAN_SPEC
+    with open_db() as conn:
+        ensure_table(conn, PLAN_SPEC, mysql=conn.dialect == "mysql")
+        conn.execute("INSERT INTO plan_embeddings (id,path,content,content_hash,embedding_model) VALUES (?,?,?,?,?)",
+                     ["legacy-protected", PLAN, "preserve this legacy row", "a" * 64, "fixture-model"])
+        conn.commit()
+    with open_db() as conn:
+        with pytest.raises(OwnerReleaseManaged):
+            legacy_rebuild(conn, PLAN_SPEC, [], model="fixture-model", commit=True, reset=True)
+        assert conn.execute("SELECT COUNT(*) AS n FROM plan_embeddings WHERE id='legacy-protected'").fetchone()["n"] == 1
     assert store.state("fixture").active_release == first.active_release
 
 

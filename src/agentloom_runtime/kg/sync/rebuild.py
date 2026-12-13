@@ -851,6 +851,7 @@ def main() -> int:
 
     if args.reset and not dry_run:
         print("\n2) --reset: truncating knowledge_embeddings")
+        refuse_legacy_owner_write(conn, lock=True)
         conn.execute("DELETE FROM knowledge_embeddings")
         conn.commit()
         existing: dict[str, tuple[str, str | None]] = {}

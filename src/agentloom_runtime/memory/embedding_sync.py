@@ -249,8 +249,13 @@ def rebuild(conn: Any, spec: TableSpec, chunks: Sequence[Any], *, model: str, co
     """Bring ``spec.table`` (or the ``scope`` slice of it) in line with ``chunks``. A dry run (the default) writes nothing."""
     where, params = _scope_sql(scope)
     if commit:
+        if spec.table in {"knowledge_embeddings", "plan_embeddings"}:
+            from agentloom_runtime.kg.store_owner import refuse_legacy_owner_write
+            refuse_legacy_owner_write(conn)
         ensure_table(conn, spec, mysql=mysql)
     if reset and commit:
+        if spec.table in {"knowledge_embeddings", "plan_embeddings"}:
+            refuse_legacy_owner_write(conn, lock=True)
         conn.execute(f"DELETE FROM {spec.table} WHERE embedding_model = ?{where}", (model, *params))
         conn.commit()
         existing: dict[str, tuple[str, Optional[str]]] = {}
