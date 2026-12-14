@@ -59,7 +59,7 @@ __all__ = [
 
 LEDGER_TABLE = "agentloom_schema_history"
 
-GROUPS = ("core", "session", "service", "team", "events")
+GROUPS = ("core", "session", "service", "team", "events", "business")
 
 
 @dataclass(frozen=True)
@@ -100,6 +100,7 @@ MIGRATIONS: tuple[Migration, ...] = (
     Migration("025_team_kg.sql", "team", "partner instances' knowledge, sync state, sharing"),
     Migration("026_session_source_token.sql", "session", "which device token wrote a checkpoint or transcript"),
     Migration("027_memory_index_events.sql", "events", "durable index work with version and lease fencing"),
+    Migration("028_business_mutations.sql", "business", "optional business versions and mutation receipts"),
 )
 
 # The local SQLite store: the current session-core schema in one file (SQLite
@@ -110,6 +111,7 @@ SQLITE_MIGRATIONS: tuple[Migration, ...] = (
     Migration("0003_team_kg.sql", "team", "partner instances' knowledge, sync state, sharing"),
     Migration("0004_session_source_token.sql", "session", "which device token wrote a checkpoint"),
     Migration("0005_memory_index_events.sql", "events", "durable index work with version and lease fencing"),
+    Migration("0006_business_mutations.sql", "business", "optional business versions and mutation receipts"),
 )
 
 
