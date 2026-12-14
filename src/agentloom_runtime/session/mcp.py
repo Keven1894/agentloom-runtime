@@ -19,6 +19,7 @@ from agentloom_runtime.session import mode as session_modes
 from agentloom_runtime.session.identity import (
     detect_host_context,
     detect_workspace_key,
+    explicit_lane,
     resolve_lane,
     resolve_operator_id,
 )
@@ -395,7 +396,7 @@ def tool_session_get_checkpoint(arguments: dict[str, Any]) -> str:
         return f"Error: {exc}"
 
     host = detect_host_context()
-    lane = _resolve_lane(arguments)
+    lane = explicit_lane(arguments.get("lane")) if store.mode == "remote" else _resolve_lane(arguments)
     # Incognito reads without marking this machine active in the session.
     pack = store.resume(agent_id, operator_id, workspace_key, lane=lane, host=host,
                         peek=not session_modes.can_write())

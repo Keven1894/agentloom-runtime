@@ -1,0 +1,223 @@
+"""Tests for optional server-resolved device default lanes (D3)."""
+
+from __future__ import annotations
+
+import json
+import os
+import threading
+from types import SimpleNamespace
+
+import pytest
+
+from agentloom_runtime.db import migrate
+from agentloom_runtime.session import cli, mcp as mcp_mod
+from agentloom_runtime.session.codec import RemoteError, RemoteUnavailable
+from agentloom_runtime.session.identity import HostContext, device_lane_name, explicit_lane
+from agentloom_runtime.session.remote import RemoteStore, Spool, checkpoint_event
+from agentloom_runtime.session.service import SessionService, serve
+from agentloom_runtime.session.tokens import MemoryAuditSink, MemoryTokenStore, SCOPE_ADMIN, parse_device_id
+
+
+def test_parse_device_id_and_device_lane_name():
+    assert parse_device_id("device:macbook-pro") == "macbook-pro"
+    assert parse_device_id("device:Win_Workstation.01 (desk)") == "win_workstation.01"
+    assert parse_device_id("unlabeled token") is None
+    assert parse_device_id("device:../bad") is None
+    assert device_lane_name("Workstation-A") == "dev/workstation-a"
+    with pytest.raises(ValueError):
+        device_lane_name("bad/slash")
+
+
+def test_explicit_lane_distinguishes_omitted_from_explicit_default(monkeypatch):
+    monkeypatch.delenv("AGENTLOOM_SESSION_LANE", raising=False)
+    assert explicit_lane(None) is None
+    assert explicit_lane("") is None
+    assert explicit_lane("default") == "default"
+    assert explicit_lane("task-alpha") == "task-alpha"
+    monkeypatch.setenv("AGENTLOOM_SESSION_LANE", "pinned-lane")
+    assert explicit_lane(None) == "pinned-lane"
+
+
+@pytest.fixture
+def env_service(tmp_path, monkeypatch):
+    for key in ("DATABASE_URL", "AGENTLOOM_DATABASE_URL", "AGENTLOOM_SESSION_URL", "AGENTLOOM_SESSION_TOKEN",
+                "AGENTLOOM_SESSION_LANE", "AGENTLOOM_WORKSPACE"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("AGENTLOOM_ENV_FILE", os.devnull)
+    monkeypatch.setenv("AGENTLOOM_DB_DRIVER", "sqlite")
+    monkeypatch.setenv("AGENTLOOM_DB_PATH", str(tmp_path / "d3.db"))
+    monkeypatch.setenv("AGENTLOOM_SESSION_SPOOL", str(tmp_path / "spool"))
+    migrate.apply_migrations("session")
+
+    tokens = MemoryTokenStore()
+    device_map: dict[str, str] = {}
+
+    def resolve_device(principal):
+        return device_map.get(principal.token_id) or principal.device_id
+
+    service = SessionService(
+        tokens,
+        MemoryAuditSink(),
+        guarded_agents=frozenset({"owner"}),
+        device_lane_agents=frozenset({"owner"}),
+        device_resolver=resolve_device,
+    )
+    server = serve(service, "127.0.0.1", 0)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    url = f"http://127.0.0.1:{server.server_address[1]}"
+    try:
+        yield SimpleNamespace(url=url, tokens=tokens, service=service, device_map=device_map, tmp=tmp_path)
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+
+def test_opt_in_device_lanes_explicit_override_unknown_stop_and_legacy_default(env_service):
+    url, tokens = env_service.url, env_service.tokens
+    tok_dev_a, _ = tokens.issue("owner", note="device:workstation-a")
+    tok_dev_b, _ = tokens.issue("owner", note="device:workstation-b")
+    tok_unknown, _ = tokens.issue("owner", note="unmapped token")
+    tok_legacy_agent, _ = tokens.issue("legacy-agent", note="no device needed")
+    tok_admin, _ = tokens.issue("admin", scopes=frozenset({SCOPE_ADMIN}))
+
+    rem_a = RemoteStore(url, tok_dev_a)
+    rem_b = RemoteStore(url, tok_dev_b)
+    rem_unk = RemoteStore(url, tok_unknown)
+    rem_leg = RemoteStore(url, tok_legacy_agent)
+    rem_adm = RemoteStore(url, tok_admin)
+
+    # 1. Opt-out legacy agent keeps shared default when lane is omitted
+    leg_caps = rem_leg.require_checkpoint_events("legacy-agent")
+    assert leg_caps["default_lane_policy"] == "shared" and leg_caps["default_lane"] == "default"
+    leg_sess, _ = rem_leg.open_session("legacy-agent", "op", "example.invalid/repo", lane=None)
+    assert leg_sess.lane == "default"
+
+    # 2. Opt-in agent resolves omitted lane to dev/<stable-device-id> per device
+    caps_a = rem_a.require_checkpoint_events("owner")
+    assert caps_a["default_lane_policy"] == "device" and caps_a["default_lane"] == "dev/workstation-a"
+    sess_a, _ = rem_a.open_session("owner", "op", "example.invalid/repo", lane=None)
+    sess_b, _ = rem_b.open_session("owner", "op", "example.invalid/repo", lane=None)
+    assert sess_a.lane == "dev/workstation-a"
+    assert sess_b.lane == "dev/workstation-b"
+    assert sess_a.session_id != sess_b.session_id
+
+    # 3. Explicit task lane AND explicit "default" always win over device default lane
+    task_sess, _ = rem_a.open_session("owner", "op", "example.invalid/repo", lane="sprint-7")
+    assert task_sess.lane == "sprint-7"
+    explicit_def, _ = rem_a.open_session("owner", "op", "example.invalid/repo", lane="default")
+    assert explicit_def.lane == "default"
+
+    # 4. Unknown device stops (fail closed) when lane is omitted — never silently uses "default"
+    caps_unk = rem_unk.require_checkpoint_events("owner")
+    assert caps_unk["default_lane_policy"] == "device" and caps_unk["default_lane"] is None
+    with pytest.raises(RemoteError, match="device_identity_required"):
+        rem_unk.open_session("owner", "op", "example.invalid/repo", lane=None)
+    with pytest.raises(RemoteError, match="device_identity_required"):
+        rem_unk.resume("owner", "op", "example.invalid/repo", lane=None)
+    # Explicit lane still works for the unmapped token
+    unk_explicit, _ = rem_unk.open_session("owner", "op", "example.invalid/repo", lane="explicit-task")
+    assert unk_explicit.lane == "explicit-task"
+
+    # 5. Cross-agent / admin capability query does not leak owner's private device lane
+    adm_caps = rem_adm.call("checkpoint_capabilities", agent_id="owner")
+    assert adm_caps["default_lane_policy"] == "device"
+    assert "default_lane" not in adm_caps
+
+
+def test_host_rename_and_token_rotation_stay_on_same_device_lane(env_service, monkeypatch, capsys):
+    url, tokens, dev_map = env_service.url, env_service.tokens, env_service.device_map
+    tok_v1, row_v1 = tokens.issue("owner", note="first token")
+    dev_map[row_v1.token_id] = "laptop-42"
+
+    monkeypatch.setenv("AGENTLOOM_SESSION_URL", url)
+    monkeypatch.setenv("AGENTLOOM_SESSION_TOKEN", tok_v1)
+    monkeypatch.setenv("AGENTLOOM_AGENT_ID", "owner")
+    monkeypatch.setenv("AGENTLOOM_OPERATOR_ID", "op")
+    monkeypatch.setenv("AGENTLOOM_WORKSPACE", "example.invalid/repo")
+    monkeypatch.setattr(
+        cli,
+        "detect_host_context",
+        lambda *_: HostContext(host_hint="old-hostname.local", ide_hint="cursor", workspace_path_hint="/tmp/a"),
+    )
+
+    assert cli.main(["checkpoint", "--next", "before rotation", "--no-vcs", "--json"]) == 0
+    out1 = json.loads(capsys.readouterr().out)
+    assert out1["status"] == "saved"
+    assert out1["session_id"]
+
+    # Rotate credential AND rename host: new token maps to the same stable device_id
+    tokens.revoke(row_v1.token_id)
+    tok_v2, row_v2 = tokens.issue("owner", note="rotated token")
+    dev_map[row_v2.token_id] = "laptop-42"
+    monkeypatch.setenv("AGENTLOOM_SESSION_TOKEN", tok_v2)
+    monkeypatch.setattr(
+        cli,
+        "detect_host_context",
+        lambda *_: HostContext(host_hint="renamed-on-wifi.local", ide_hint="vscode", workspace_path_hint="/tmp/b"),
+    )
+
+    assert cli.main(["resume", "--json"]) == 0
+    resumed = json.loads(capsys.readouterr().out)
+    assert resumed["session"]["session_id"] == out1["session_id"]
+    assert resumed["session"]["lane"] == "dev/laptop-42"
+    assert resumed["checkpoint"]["next_action"] == "before rotation"
+
+    # MCP with omitted lane also resolves to dev/laptop-42
+    monkeypatch.setattr(
+        mcp_mod,
+        "detect_host_context",
+        lambda *_: HostContext(host_hint="renamed-on-wifi.local", ide_hint="vscode", workspace_path_hint="/tmp/b"),
+    )
+    mcp_text = mcp_mod.tool_session_get_checkpoint({})
+    assert "before rotation" in mcp_text
+
+
+def test_offline_replay_pins_device_lane_across_token_rotation_and_other_device(env_service, monkeypatch, capsys):
+    url, tokens = env_service.url, env_service.tokens
+    tok_a1, row_a1 = tokens.issue("owner", note="device:mac-1")
+    tok_a2, _ = tokens.issue("owner", note="device:mac-1")
+    tok_b, _ = tokens.issue("owner", note="device:win-2")
+    spool_dir = env_service.tmp / "spool-mac-1"
+
+    monkeypatch.setenv("AGENTLOOM_SESSION_URL", url)
+    monkeypatch.setenv("AGENTLOOM_SESSION_TOKEN", tok_a1)
+    monkeypatch.setenv("AGENTLOOM_SESSION_SPOOL", str(spool_dir))
+    monkeypatch.setenv("AGENTLOOM_AGENT_ID", "owner")
+    monkeypatch.setenv("AGENTLOOM_OPERATOR_ID", "op")
+    monkeypatch.setenv("AGENTLOOM_WORKSPACE", "example.invalid/repo")
+
+    # Online baseline + resume on omitted lane -> resolves to dev/mac-1
+    assert cli.main(["checkpoint", "--next", "online C0", "--no-vcs", "--json"]) == 0
+    c0_out = json.loads(capsys.readouterr().out)
+    assert cli.main(["resume", "--json"]) == 0
+    r0 = json.loads(capsys.readouterr().out)
+    assert r0["session"]["lane"] == "dev/mac-1"
+
+    # Go offline and checkpoint with omitted lane -> spooled entry MUST pin dev/mac-1
+    with monkeypatch.context() as patch:
+        def offline(*_a, **_k):
+            raise RemoteUnavailable("synthetic offline")
+
+        patch.setattr(RemoteStore, "require_checkpoint_events", offline)
+        assert cli.main(["checkpoint", "--next", "offline C1 on mac-1", "--no-vcs", "--json"]) == 0
+        sp_out = json.loads(capsys.readouterr().out)
+        assert sp_out["status"] == "queued"
+
+    spool = Spool(spool_dir)
+    entry_path, = spool.entries()
+    entry = json.loads(entry_path.read_text(encoding="utf-8"))
+    assert entry["target"]["lane"] == "dev/mac-1"
+    assert entry["identity"]["lane"] == "dev/mac-1"
+    assert entry["checkpoint"]["expected_checkpoint_id"] == c0_out["checkpoint_id"]
+
+    # Rotate mac-1 token and flush (even using a different token for the same agent): replay stays on dev/mac-1
+    tokens.revoke(row_a1.token_id)
+    flushed = spool.flush(RemoteStore(url, tok_a2))
+    assert flushed[0]["status"] == "saved"
+    res_mac = RemoteStore(url, tok_a2).resume("owner", "op", "example.invalid/repo", lane=None, peek=True)
+    assert res_mac.session.lane == "dev/mac-1"
+    assert res_mac.checkpoint["next_action"] == "offline C1 on mac-1"
+    # win-2 device lane remains completely separate (no session created there)
+    assert RemoteStore(url, tok_b).resume("owner", "op", "example.invalid/repo", lane=None, peek=True) is None
