@@ -863,6 +863,24 @@ def list_checkpoints(session_id: str, limit: int = 10, *, include_history: bool 
         conn.close()
 
 
+def get_checkpoint(session_id: str, checkpoint_id: str) -> Optional[dict[str, Any]]:
+    """Read the receipt for an exact event, including one retained in history."""
+    with connect() as conn:
+        row = conn.execute(
+            f"SELECT {_CHECKPOINT_COLUMNS} FROM session_checkpoints WHERE session_id = ? AND checkpoint_id = ?",
+            [session_id, checkpoint_id],
+        ).fetchone()
+        return _checkpoint_from_row(row) if row else None
+
+
+def checkpoint_storage_ready() -> bool:
+    """Verify that the service can record source and event metadata."""
+    with connect() as conn:
+        conn.execute("SELECT source_token_id, payload_json FROM session_checkpoints LIMIT 0")
+        conn.execute("SELECT status FROM agent_sessions LIMIT 0")
+    return True
+
+
 # Every table that files a row under a workspace, mapped to the column that
 # must be pinned when a row is re-filed. Listed once, because a remap that
 # moves the sessions but leaves the archive behind produces a workspace whose
@@ -2851,6 +2869,12 @@ def render_resume_pack(
         if cp.get("vcs_branch") or cp.get("vcs_head"):
             head = (cp.get("vcs_head") or "")[:12]
             lines.append(f"vcs:         {cp.get('vcs_branch') or '?'} @ {head or '?'}")
+            handoff = (cp.get("payload") or {}).get("file_handoff") or {}
+            state = handoff.get("state", "unknown")
+            lines.append(f"file handoff: {state}" + (f" (reported {handoff['reported_at']})"
+                                                       if handoff.get("reported_at") else ""))
+            if current_host and cp.get("host_hint") and cp["host_hint"] != current_host and state != "published":
+                lines.append("Check the other device for work that has not been pushed.")
         if cp.get("open_plan_path"):
             lines.append(f"open plan:   {cp['open_plan_path']}")
         if cp.get("next_action"):

@@ -373,16 +373,15 @@ def test_an_unreachable_service_is_an_outage_not_an_auth_error():
         remote.resume("a", "op", "w")
 
 
-def test_spooled_checkpoints_replay_into_the_resolved_session(live, tmp_path):
+def test_old_spooled_checkpoints_are_preserved_for_review(live, tmp_path):
     spool = Spool(tmp_path)
     spool.add({
         "identity": {"agent_id": "alice", "operator_id": "op", "workspace_key": "w", "lane": "default"},
         "checkpoint": {"next_action": "written offline", "decisions": ["d"], "host": HOST},
     })
     results = spool.flush(RemoteStore(live.url, live.alice))
-    assert results[0]["session_id"] == "s-alice" and spool.entries() == []
-    name, kw = live.store.calls[-1]
-    assert name == "checkpoint" and kw["next_action"] == "written offline" and kw["host"] == HOST
+    assert results[0]["status"] == "needs_review" and len(spool.entries()) == 1
+    assert not live.store.calls
 
 
 # --------------------------------------------------------------------------
@@ -491,7 +490,7 @@ def test_remote_positional_calls_match_the_local_store_signatures():
     from agentloom_runtime.session import store
     from agentloom_runtime.session.remote import positional_names
 
-    for op in codec.OPERATIONS:
+    for op in set(codec.OPERATIONS) - codec.SERVICE_ONLY:
         expected = tuple(
             p.name for p in inspect.signature(getattr(store, op)).parameters.values()
             if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)

@@ -103,6 +103,10 @@ TOOLS: list[dict[str, Any]] = [
                     "type": "string",
                     "description": "Explicit session UUID to inspect.",
                 },
+                "include_history": {
+                    "type": "boolean",
+                    "description": "With a session UUID, show conflicting checkpoints retained for review.",
+                },
                 "agent_id": {
                     "type": "string",
                     "description": "Agent identifier (defaults to AGENTLOOM_AGENT_ID).",
@@ -343,14 +347,19 @@ def tool_session_get_context(arguments: dict[str, Any]) -> str:
 
 def tool_session_get_checkpoint(arguments: dict[str, Any]) -> str:
     session_id = arguments.get("session_id")
+    history = arguments.get("include_history") is True
+    if history and not session_id:
+        return "Error: include_history requires a session_id."
     if session_id:
-        cps = store.list_checkpoints(session_id, limit=3)
+        cps = store.list_checkpoints(session_id, limit=3, **({"include_history": True} if history else {}))
         if not cps:
             return f"No checkpoints found for session: {session_id}"
         lines = [f"# Checkpoints for Session `{session_id}`\n"]
         for cp in cps:
+            event = (cp.get("payload") or {}).get("checkpoint_event", {})
+            label = " · historical conflict" if event.get("historical") else ""
             lines.append(
-                f"### Checkpoint `{cp['checkpoint_id']}` ({cp['created_at']})\n"
+                f"### Checkpoint `{cp['checkpoint_id']}` ({cp['created_at']}){label}\n"
                 f"- **Next Action:** {cp.get('next_action') or 'None specified'}\n"
                 f"- **Open Plan:** `{cp.get('open_plan_path') or 'None'}`\n"
                 f"- **VCS Branch / Head:** `{cp.get('vcs_branch')}` / `{cp.get('vcs_head')}`\n"
