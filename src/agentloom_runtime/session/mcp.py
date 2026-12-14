@@ -15,6 +15,7 @@ from typing import Any, Optional
 
 from agentloom_runtime.config import load_env
 from agentloom_runtime.session.backend import store
+from agentloom_runtime.session import mode as session_modes
 from agentloom_runtime.session.identity import (
     detect_host_context,
     detect_workspace_key,
@@ -216,6 +217,9 @@ def _resolve_workspace(override: Optional[str]) -> str:
     # is.
     if override:
         return store.resolve_workspace_key(override)
+    pinned = session_modes.pinned_workspace()
+    if pinned:
+        return store.resolve_workspace_key(pinned)
     try:
         return store.resolve_workspace_key(detect_workspace_key())
     except Exception:
@@ -256,7 +260,8 @@ def tool_session_search(arguments: dict[str, Any]) -> str:
     workspace_key = _resolve_workspace(arguments.get("workspace_key")) or None
     since = arguments.get("since")
     limit = int(arguments.get("limit", 8))
-    lexical_only = bool(arguments.get("lexical_only", False))
+    # Incognito: the query is not sent to an embedding provider.
+    lexical_only = bool(arguments.get("lexical_only", False)) or not session_modes.can_write()
 
     from agentloom_runtime.memory.embedding_provider import embed_query, get_embedding_model
 
@@ -365,7 +370,9 @@ def tool_session_get_checkpoint(arguments: dict[str, Any]) -> str:
 
     host = detect_host_context()
     lane = _resolve_lane(arguments)
-    pack = store.resume(agent_id, operator_id, workspace_key, lane=lane, host=host)
+    # Incognito reads without marking this machine active in the session.
+    pack = store.resume(agent_id, operator_id, workspace_key, lane=lane, host=host,
+                        peek=not session_modes.can_write())
     if pack is None:
         return (
             f"No active or parked session found for ({agent_id}, {operator_id}, "
@@ -475,11 +482,12 @@ def handle_request(req: dict[str, Any]) -> Optional[dict[str, Any]]:
         return {"jsonrpc": "2.0", "id": req_id, "result": {}}
 
     if method == "tools/list":
+        # Dormant: the server stays up (so the IDE shows no error) but offers nothing.
         return {
             "jsonrpc": "2.0",
             "id": req_id,
             "result": {
-                "tools": tools_with_overrides(),
+                "tools": tools_with_overrides() if session_modes.can_read() else [],
             },
         }
 
@@ -487,6 +495,16 @@ def handle_request(req: dict[str, Any]) -> Optional[dict[str, Any]]:
         params = req.get("params", {})
         tool_name = params.get("name")
         arguments = params.get("arguments", {})
+
+        if not session_modes.can_read():
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "content": [{"type": "text", "text": "Error: " + session_modes.refusal(str(tool_name))}],
+                    "isError": True,
+                },
+            }
 
         handler = TOOL_HANDLERS.get(tool_name)
         if not handler:

@@ -22,6 +22,7 @@ from agentloom_runtime.session.store import ArchiveUnavailableError
 from agentloom_runtime.session.backend import RemoteUnsupported, store
 from agentloom_runtime.session.codec import RemoteAuthError, RemoteUnavailable
 from agentloom_runtime.session.remote import Spool
+from agentloom_runtime.session import mode as session_modes
 from agentloom_runtime.session.identity import (
     detect_host_context,
     detect_workspace_key,
@@ -45,7 +46,8 @@ def _identity(args: argparse.Namespace) -> tuple[str, str, str]:
             "(e.g. AGENTLOOM_AGENT_ID=my-agent)."
         )
     operator_id = resolve_operator_id(args.operator)
-    workspace_key = args.workspace or detect_workspace_key(Path(args.path) if args.path else None)
+    workspace_key = (args.workspace or session_modes.pinned_workspace()
+                     or detect_workspace_key(Path(args.path) if args.path else None))
     # Applied once, here, so a checkout still pointing at a moved remote
     # resolves to the shared workspace for every command rather than opening
     # its own session under a key nobody else derives.
@@ -142,18 +144,22 @@ def cmd_open(args: argparse.Namespace) -> int:
 def cmd_resume(args: argparse.Namespace) -> int:
     agent_id, operator_id, workspace_key = _identity(args)
     host = detect_host_context(Path(args.path) if args.path else None)
+    # A peek records nothing: not this machine's activity, not the local spool head.
+    # Incognito sessions always peek.
+    peek = bool(getattr(args, "peek", False)) or not session_modes.can_write()
     pack = store.resume(
         agent_id,
         operator_id,
         workspace_key,
         lane=_lane(args),
         host=host,
-        peek=getattr(args, "peek", False),
+        peek=peek,
     )
 
     payload = pack.to_dict() if pack else None
     if payload is not None:
         payload["host_switch"] = store.detect_host_switch(pack, host.host_hint)
+    if payload is not None and not peek:
         Spool().remember(dict(agent_id=agent_id, operator_id=operator_id,
                               workspace_key=workspace_key, lane=_lane(args)),
                          pack.session.session_id, (pack.checkpoint or {}).get("checkpoint_id"))
@@ -594,6 +600,8 @@ def cmd_search(args: argparse.Namespace) -> int:
     from agentloom_runtime.memory.embedding_provider import embed_query, get_embedding_model
 
     model = get_embedding_model()
+    if not session_modes.can_write():
+        args.lexical = True  # incognito: the query is not sent to an embedding provider
     if store.mode == "remote":
         # The service embeds the query, so this machine needs no embedding key.
         hits = store.search_archive(
@@ -1392,6 +1400,10 @@ def main(argv: Optional[list[str]] = None) -> int:
     # AGENTLOOM_AGENT_ID set in a repository's .env would be invisible and
     # every command would need an explicit --agent.
     load_env(Path(args.path) if getattr(args, "path", None) else None)
+    refused = _mode_refusal(args.func)
+    if refused:
+        print(f"agentloom-session: {refused}", file=sys.stderr)
+        return 3
     try:
         return int(args.func(args))
     except RemoteUnavailable as exc:
@@ -1413,6 +1425,25 @@ def main(argv: Optional[list[str]] = None) -> int:
               f"       Create it once with:  agentloom-session init\n"
               f"       then run this command again.", file=sys.stderr)
         return 2
+
+
+# Commands that only read session memory. Everything else records something (a session,
+# checkpoint, archive, index, alias, schema) and runs only in the active mode. The MCP
+# server enforces the mode per tool itself, so it starts in every mode.
+READ_ONLY_COMMANDS = frozenset({
+    "cmd_whoami", "cmd_tree", "cmd_lineage", "cmd_resume", "cmd_transcripts", "cmd_replay",
+    "cmd_present", "cmd_search", "cmd_list", "cmd_checkpoints", "cmd_decisions", "cmd_doctor",
+    "cmd_ui",
+})
+
+
+def _mode_refusal(func: Any) -> Optional[str]:
+    name = getattr(func, "__name__", "")
+    if name == "cmd_mcp" or session_modes.can_write():
+        return None
+    if name in READ_ONLY_COMMANDS and session_modes.can_read():
+        return None
+    return session_modes.refusal(name.removeprefix("cmd_").replace("_", "-") or "command")
 
 
 def _missing_table(exc: BaseException) -> Optional[str]:

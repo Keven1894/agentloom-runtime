@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+### Added
+- `AGENTLOOM_SESSION_MODE` (`active` | `incognito` | `dormant`, unknown values fail
+  closed to `dormant`) on the session CLI and MCP server. `incognito` reads only:
+  write commands exit 3 without reaching the store, `resume` and
+  `session_get_checkpoint` peek, and search is lexical. `dormant` sends nothing;
+  the MCP server stays up but lists no tools.
+- `AGENTLOOM_WORKSPACE` pins the session workspace key on both surfaces, so a
+  session started inside a project repository resumes the instance's sessions
+  instead of keying itself to the project. `--workspace` / `workspace_key` win.
+
+### Fixed
+- `resume --peek` no longer writes the local spool head: a peek records nothing.
+
 ### Changed
 - Business task updates compare the observed version, and task/message writes
   retain actor-bound idempotent receipts with the index event in one transaction.
