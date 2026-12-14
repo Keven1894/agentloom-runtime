@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from agentloom_runtime.config import load_env
+from agentloom_runtime.db.migrate import GROUPS as MIGRATION_GROUPS
 from agentloom_runtime.session.backend import RemoteUnsupported, store
 from agentloom_runtime.session.codec import CheckpointCompatibilityError, RemoteAuthError, RemoteError, RemoteUnavailable
 from agentloom_runtime.session.remote import Spool, checkpoint_event, checkpoint_receipt
@@ -1303,7 +1304,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("init", help="create or update the database schema")
     p.add_argument(
         "--group",
-        choices=["session", "core", "service", "team", "all"],
+        choices=(*MIGRATION_GROUPS, "all"),
         default="session",
         help="which schema to install (default: session — Layer 0 memory only)",
     )
@@ -1324,7 +1325,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_common(p)
     p.add_argument(
         "--group",
-        choices=["session", "core", "service", "team", "all"],
+        choices=(*MIGRATION_GROUPS, "all"),
         default="session",
         help="which schema to verify (default: session)",
     )

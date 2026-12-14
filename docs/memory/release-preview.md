@@ -58,3 +58,25 @@ The content fingerprint excludes the commit ID so that an unrelated commit
 can leave the release unchanged. For publication, a later trusted publisher
 must independently verify the remote ref and its approval process before
 taking action on this manifest.
+
+## Experiment with release activation
+
+For a new or disposable SQLite or MySQL store, install the release tables with
+`agentloom-session init --group owner`. Run `agentloom-session init --group owner --status`
+to inspect the migration ledger. An older or partially initialized release
+schema requires a separate adoption review before applying this group.
+
+The Python storage API accepts the in-memory candidate from
+`build_release_candidate`. Use `ReleaseStore.state` to capture the expected
+release and generation. A trusted integration supplies the resolver for the
+policy's protected Git branch and an ancestry check. `ReleaseStore.publish`
+stores and reads back the candidate before switching the pointer. A stale
+checkout, revoked scope, conflicting publisher or incomplete readback leaves
+the prior pointer in place. The storage API uses no provider. Pass verified,
+model-matched vectors explicitly to store embeddings with the release.
+
+Capture `ReleaseStore.pin` once per request and use it for every layer. Pinned
+reads check current revocations on each access. Rollback quarantines the
+failed release and can restore an eligible predecessor. Use this API in an
+isolated reference store while the normal knowledge, skill and plan readers
+and legacy writer guards are being integrated.

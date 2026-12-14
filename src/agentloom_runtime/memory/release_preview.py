@@ -9,11 +9,12 @@ import os
 import re
 import subprocess
 import tempfile
+from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-from agentloom_runtime.kg.sync.rebuild import collect_candidate_chunks
-from agentloom_runtime.memory.plan_sync import collect_plan_candidate
+from agentloom_runtime.kg.sync.rebuild import Chunk, collect_candidate_chunks
+from agentloom_runtime.memory.plan_sync import PlanChunk, collect_plan_candidate
 from agentloom_runtime.memory.release_validation import CandidateError, CandidateSources, release_digest
 
 MANIFEST_VERSION = 1
@@ -31,6 +32,16 @@ NODE_ARRAYS = {
     "domain-behaviors": ("behaviors",),
     "domain-docs": ("documents",),
 }
+
+
+@dataclass(frozen=True)
+class ReleaseCandidate:
+    manifest: dict[str, Any]
+    summary: dict[str, Any]
+    chunks: dict[str, list[Chunk | PlanChunk]]
+    documents: list[PlanChunk]
+    graphs: dict[str, Any]
+    approved_deletions: dict[str, list[str]]
 
 
 def _git(repo: Path, command: str, *args: str) -> bytes:
@@ -111,8 +122,8 @@ def _read_items(document: dict[str, Any], key: str) -> list[dict[str, Any]]:
     return rows
 
 
-def _verify_relationships(sources: CandidateSources, graphs: dict[str, str],
-                          relationships: list[str]) -> str:
+def _validated_graphs(sources: CandidateSources, graphs: dict[str, str],
+                      relationships: list[str]) -> dict[str, Any]:
     document_paths = set(graphs.values()) | set(relationships)
     documents = {name: _read_object(sources.require(name)) for name in sorted(document_paths)}
     ids: set[str] = set()
@@ -135,7 +146,7 @@ def _verify_relationships(sources: CandidateSources, graphs: dict[str, str],
             end = edge.get("to") or edge.get("dst_id") or edge.get("target")
             if any(not isinstance(item, str) or item not in ids for item in (start, end)):
                 raise CandidateError(f"Unresolved relationship endpoint in {name}")
-    return release_digest(documents)
+    return documents
 
 
 def _previous_rows(previous: dict[str, Any], layer: str) -> dict[str, dict[str, str]]:
@@ -170,9 +181,9 @@ def _compare(rows: list[dict[str, str]], previous: dict[str, dict[str, str]], *,
             "needs_approval_if_reuse_fails": sum(current[key]["path"] not in embedding_paths for key in reusable)}
 
 
-def preview_release(repo: Path, commit: str, policy: dict[str, Any],
-                    previous: dict[str, Any] | None = None) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Preview approved source rows without opening a database or calling a model."""
+def build_release_candidate(repo: Path, commit: str, policy: dict[str, Any],
+                            previous: dict[str, Any] | None = None) -> ReleaseCandidate:
+    """Rebuild approved rows from the same fixed source as the preview."""
     if not isinstance(policy, dict):
         raise CandidateError("Release policy must be an object")
     source = {key: policy.get(key) for key in ("instance", "repository", "branch")}
@@ -220,7 +231,7 @@ def preview_release(repo: Path, commit: str, policy: dict[str, Any],
     with tempfile.TemporaryDirectory(prefix="agentloom-release-preview-") as temp:
         sources = CandidateSources(Path(temp), frozenset(approved))
         _stage_commit(repo, commit, sources, hashes)
-        graph_fingerprint = _verify_relationships(sources, graphs, relationships)
+        graph_documents = _validated_graphs(sources, graphs, relationships)
         try:
             knowledge = collect_candidate_chunks(sources, graphs, previous_ids=before["knowledge"],
                                                  approved_deletions=deletions["knowledge"])
@@ -246,7 +257,7 @@ def preview_release(repo: Path, commit: str, policy: dict[str, Any],
         "schema_version": MANIFEST_VERSION, "source": source, "commit": commit,
         "model": model, "dimensions": dimensions, "chunk_version": CHUNK_VERSION,
         "permission_fingerprint": scope, "approved_source_fingerprint": release_digest(hashes),
-        "graph_fingerprint": graph_fingerprint,
+        "graph_fingerprint": release_digest(graph_documents),
         "registry_fingerprint": release_digest([[doc.id, doc.path, doc.content_hash, doc.chunk_total]
                                                 for doc in documents]),
         "embedding_policy_fingerprint": release_digest(sorted(embedding_paths)),
@@ -254,14 +265,23 @@ def preview_release(repo: Path, commit: str, policy: dict[str, Any],
     }
     reuse = (previous is not None and previous.get("schema_version") == MANIFEST_VERSION
              and all(previous.get(field) == manifest[field] for field in VECTOR_IDENTITY))
-    return manifest, {
+    summary = {
         "commit": commit,
         "content_fingerprint": release_digest({key: value for key, value in manifest.items() if key != "commit"}),
-        "graph_changed": previous is None or previous.get("graph_fingerprint") != graph_fingerprint,
+        "graph_changed": previous is None or previous.get("graph_fingerprint") != manifest["graph_fingerprint"],
         "permissions_changed": previous is None or previous.get("permission_fingerprint") != scope,
         "rows": {layer: _compare(rows[layer], before[layer], reuse_allowed=reuse, embedding_paths=embedding_paths)
                  for layer in LAYERS},
     }
+    return ReleaseCandidate(manifest, summary, {"knowledge": list(knowledge), "plans": list(plan_chunks)},
+                            list(documents), graph_documents, deletions)
+
+
+def preview_release(repo: Path, commit: str, policy: dict[str, Any],
+                    previous: dict[str, Any] | None = None) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Preview approved source metadata without storing or exporting the source rows."""
+    candidate = build_release_candidate(repo, commit, policy, previous)
+    return candidate.manifest, candidate.summary
 
 
 def main(argv: list[str] | None = None) -> int:
