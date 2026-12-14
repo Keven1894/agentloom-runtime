@@ -13,8 +13,68 @@
   token must belong to the same agent: another agent's device names are never resolved. Provenance is shown, never a
   filter. No foreign key, so a revoked or purged token does not hide the history it wrote. Apply 026 before deploying a
   stamping service.
+- **Guarded checkpoints: two devices that resume the same checkpoint no longer overwrite each other**
+  ([#44](https://github.com/Keven1894/agentloom-runtime/pull/44)). A guarded write carries a stable event UUID (which
+  becomes the checkpoint id), a timezone-aware `occurred_at` and the checkpoint the client observed
+  (`expected_checkpoint_id`; an explicit null is a verified empty session, an omitted value is unknown). The store serialises
+  competing events on the session row: only the first event whose predecessor is the current head advances progress and the
+  session's activity; a late event stays visible as a historical conflict and changes neither; retrying an exact body
+  returns the original checkpoint id and keeps the first writer's provenance. The event metadata lives in `payload_json`, so
+  there is **no new migration beyond 026**; `checkpoint_storage_ready()` checks that `source_token_id` exists. Direct
+  clients can use the same rules on SQLite and MySQL.
+  - *Service.* Protocol version 2 adds the authenticated, service-only `checkpoint_capabilities` operation (service support,
+    storage readiness, enabled policy, the agent's strict policy) and `get_checkpoint`. A compatible service still accepts
+    older clients by default. `agentloom-session-service --guarded-agent AGENT` (repeatable; `'*'` for every agent) requires
+    the guarded protocol for that agent's sessions, admin writes included. Direct database clients bypass this HTTP policy:
+    upgrade or retire them before enabling strict mode.
+  - *Client.* A normal `resume` remembers the observed head per service, agent, operator, workspace and lane (a peek does not).
+    A guarded write is journaled in the local spool before it is sent; `agentloom-session spool flush` replays it against the
+    pinned service, session and predecessor. An entry without a verified binding, or after a change of service URL or session,
+    stays for review; an authentication failure keeps the event. A client that requires a guarded write stops when support
+    cannot be established instead of silently retrying through the old path; `checkpoint --legacy-checkpoint` is the deliberate
+    way to write unguarded to an older service.
+  - *Reading.* `agentloom-session checkpoints --include-history` and MCP `session_get_checkpoint` with `include_history: true`
+    show the checkpoints kept as conflicts. `checkpoint --published-head COMMIT` records a push the caller has confirmed.
+  - Deploy order: upgrade the service and apply migration 026 first, check clients and queued entries, then enable strict
+    mode. Details: `docs/memory/session-service.md`, "Guarded checkpoints".
+- **Inspect migrations without writing, and reject an ambiguous cutoff**
+  ([#43](https://github.com/Keven1894/agentloom-runtime/pull/43)). `db.migrate.inspect_migrations(connection, group=None)`
+  reports pending, applied, changed and missing migrations and unrecognized ledger filenames without creating the ledger or
+  running SQL, so it works on a read-only connection and on an untouched database (`status()` still creates its
+  bookkeeping table). It reports ledger evidence only; it does not certify the live schema or adopt unknown records.
+  `select_through(migrations, through)` is the one resolver behind `apply_migrations(..., through=...)`: an exact filename or
+  a unique prefix works as before, an ambiguous prefix (two files with one number) is refused, with the matching names,
+  before any ledger or DDL. No existing script or checksum changed. Details: `docs/memory/migration-preflight.md`.
+- **A transactional queue for derived index writes**
+  ([#45](https://github.com/Keven1894/agentloom-runtime/pull/45)). Optional and off by default: migration 027 (MySQL) and
+  0005 (SQLite) are in the new `events` group, which `agentloom-session init` does not apply unless asked
+  (`--group events`); it needs no session, task or message table. `memory.index_events` offers `enqueue` (a source
+  fingerprint, inside the producer's own transaction), `process` (a bounded manual or scheduled run in which a worker
+  prepares changes outside the queue transaction, then commits the derived rows and the receipt together after checking the
+  revision, fingerprint and unexpired lease), `withdraw` (records the withdrawal, invalidates claims and removes derived rows
+  in one transaction) and `status` (counts by state and error class, the oldest waiting age, the next retry). A stale worker
+  can no longer publish after the source changed or its lease expired. The queue stores identifiers and fingerprints, never
+  source text. Details: `docs/memory/index-events.md`.
+- **Preview a release from an approved Git commit**
+  ([#46](https://github.com/Keven1894/agentloom-runtime/pull/46)).
+  `python -m agentloom_runtime.memory.release_preview --repo DIR --commit FULL_COMMIT_ID --policy FILE` reads the approved
+  blobs of a full local commit, verifies their SHA-256 against a reviewer-controlled policy, and builds a content-free release
+  manifest and diff from the existing knowledge and plan chunkers: new, changed and removed rows, possible vector reuse and
+  permission gaps. It refuses missing sources, invalid relationships, duplicate ids, incomplete required coverage, unapproved
+  deletions and revoked permission scopes (`--previous` compares with an earlier manifest). It has no publication, database or
+  embedding step, never reads vectors, and an empty `embedding_approved_paths` grants no external processing. Details:
+  `docs/memory/release-preview.md`.
 
 ### Changed
+- **The checkpoint protocol of the session service is version 2** (#44; `SERVICE_VERSION`). A client that checks capabilities
+  needs a service that answers `checkpoint_capabilities`; the service still accepts version-1 clients unless strict mode is
+  enabled for their agent.
+- **Git handoff state is no longer guessed.** When `git status` cannot be read, a checkpoint's working-tree summary is
+  `unknown` (it used to read as clean) and `VcsState.uncommitted_changes` is `None`; a clean tree alone leaves publication
+  unknown, and a dirty tree reports unpublished changes (#44).
+- The knowledge-graph extractors (`extract_domain_behaviors`, `extract_domain_skills`, `extract_domain_docs`,
+  `extract_builder_*`, `extract_domain_knowledge`) take an optional `build_content` argument so a release preview can read
+  committed bytes; the default is the previous behaviour and no existing test changed (#46).
 - README ecosystem table: AgentLoom v3.9.1, the reference instance, and the UCGIS workshop repo marked as a
   frozen teaching instance.
 
