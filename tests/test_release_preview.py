@@ -26,14 +26,14 @@ TEXT = "# Example\n\n## First section\n" + "A synthetic paragraph. " * 370 + "\n
 def catalog(tmp_path):
     def git(*args):
         return subprocess.check_output(
-            ["git", "-C", str(tmp_path), "-c", "user.name=Fixture", "-c", "user.email=fixture",
+            ["git", "-C", str(tmp_path), "-c", "core.autocrlf=false", "-c", "user.name=Fixture", "-c", "user.email=fixture",
              "-c", "commit.gpgSign=false", "-c", "core.hooksPath=/dev/null", *args], text=True,
         ).strip()
 
     def write(path, content):
         target = tmp_path / path
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(content, encoding="utf-8")
+        target.write_bytes(content.encode("utf-8"))  # write_text would turn \n into \r\n on Windows
 
     def commit(*paths):
         git("add", "--", *paths)
@@ -171,7 +171,10 @@ def test_catalog_refuses_invalid_sources_even_with_a_matching_policy(catalog, co
         return
     if condition == "symlink":
         (root / PLAN).unlink()
-        (root / PLAN).symlink_to("../../example.md")
+        try:
+            (root / PLAN).symlink_to("../../example.md")
+        except (OSError, NotImplementedError) as error:  # Windows needs Developer Mode or elevation
+            pytest.skip(f"this system cannot create a symbolic link: {error}")
         policy["approved_source_hashes"][PLAN] = hashlib.sha256(b"../../example.md").hexdigest()
         next_commit = commit(PLAN)
         with pytest.raises(CandidateError, match="not a regular file"):
