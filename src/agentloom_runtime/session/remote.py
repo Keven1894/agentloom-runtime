@@ -188,15 +188,18 @@ class Spool:
     @staticmethod
     def _write(path: Path, payload: dict[str, Any]) -> None:
         path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
-                                         prefix=".pending-", delete=False) as output:
-            temp = Path(output.name)
-            try:
+        temp: Optional[Path] = None
+        try:
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
+                                             prefix=".pending-", delete=False) as output:
+                temp = Path(output.name)
                 json.dump(payload, output, ensure_ascii=False, indent=2)
                 output.flush()
                 os.fsync(output.fileno())
-                os.replace(temp, path)
-            finally:
+            # Replace only after the file is closed: Windows refuses to rename an open file (WinError 32).
+            os.replace(temp, path)
+        finally:
+            if temp is not None:
                 temp.unlink(missing_ok=True)
 
     def _head_path(self, destination: str, identity: dict[str, Any]) -> Path:

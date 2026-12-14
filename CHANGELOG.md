@@ -26,6 +26,13 @@
 - README ecosystem table: AgentLoom v3.9.1, the reference instance, and the UCGIS workshop repo marked as a
   frozen teaching instance.
 
+### Fixed
+- **A client on Windows could not `resume` against a session service** (found in the unreleased guarded-checkpoint work,
+  #44). `Spool._write` renamed its temp file while the file was still open, which Windows refuses (`WinError 32`) and POSIX
+  allows. The spool writes on every remote `resume` (the observed head) as well as for an offline checkpoint, so every guarded
+  flow failed on Windows. The rename now happens after the file is closed. The release-preview tests no longer depend on the
+  machine's `core.autocrlf` or on symlink rights (they hashed CRLF bytes that Git then stored as LF).
+
 ## 0.8.1 — 2026-12-12
 
 ### Fixed
