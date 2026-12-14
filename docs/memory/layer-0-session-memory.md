@@ -154,10 +154,12 @@ agentloom-session open --fork-from <id> --reason host_switch   # branch session 
 agentloom-session tree         # render ASCII DAG session hierarchy
 agentloom-session lineage      # inspect session ancestry and child branches
 
-agentloom-session archive --all      # capture this host's conversations
+agentloom-session archive --host claude-code --ref <conversation-id> --source-path /path/to/checkout
+agentloom-session index-pending      # consume committed lexical index jobs
+agentloom-session archive-status --id <transcript-id>
 agentloom-session transcripts        # list what is archived for this workspace
 agentloom-session replay --last 20   # read the most recent conversation back
-agentloom-session index --all        # build the archive locator (prose chunks + embeddings)
+agentloom-session index --all        # optional manual indexing with embeddings
 agentloom-session search "password policy"   # pointers into the archive
 # then: agentloom-session replay --ref <id> --around <seq>
 agentloom-session present --ref <id>         # trilingual overlay via local chat model
@@ -165,6 +167,34 @@ agentloom-session present --ref <id>         # trilingual overlay via local chat
 agentloom-session mcp          # run stdio JSON-RPC MCP server
 agentloom-session ui           # deprecated: use AgentLoom's `agentloom ui`
 ```
+
+## Explicit transcript archives
+
+On the MySQL archive server, apply `agentloom-session init --group events`
+and deploy a session service that supports explicit archive receipts. SQLite
+continues to support checkpoints. Install the updated CLI wherever you record
+conversations. Remove scheduled bare `archive`, `archive --all` and `archive --limit`
+invocations as part of the upgrade. Older clients can use `checkpoint --no-archive`
+until their CLI is updated.
+
+Pass the host, conversation ID and actual IDE workspace with `--source-path`.
+The destination still comes from the normal `--path` and `--workspace` options.
+Claude Code archives require working-directory metadata inside the selected JSONL.
+For Cursor, use `--cursor-context <file>` with a local JSON object containing
+`conversation_id`, `workspace_roots` and `transcript_path` from one Cursor hook
+event. Save only those fields. Use context for a single workspace root and a
+completed conversation with a transcript path. The CLI verifies the selected
+file against that context and rejects missing, mismatched or ambiguous sources.
+See the [Cursor hook event example](https://forum.cursor.com/t/queued-agent-messages-not-triggering-expected-hooks/155183).
+
+An `archive` receipt reports whether the redacted body was stored or already
+present. `search_state` is initially `pending`. A bounded `index-pending` run
+can process it using the archive server's configured search model without
+sending text to an embedding provider. Use `archive-status --id <transcript-id>`
+or MCP `session_get_archive_status` to check for `lexical_ready`. A transcript
+with only tool activity or very short prose can finish as `no_indexable_prose`.
+Re-run the same explicit archive to recreate a missing job or refresh a stale
+index. Keep the worker and search clients on the same configured model.
 
 ## Host adapter contract
 

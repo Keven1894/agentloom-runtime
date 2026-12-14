@@ -94,8 +94,17 @@ TOOLS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "session_get_archive_status",
+        "description": "Check lexical indexing for a transcript ID from an explicit archive receipt.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"transcript_id": {"type": "string"}},
+            "required": ["transcript_id"],
+        },
+    },
+    {
         "name": "session_get_checkpoint",
-        "description": "Where this repository's session left off: the last checkpoint, the open plan, and the next action.",
+        "description": "Read the saved summary and next action. Conversation archives have a separate status.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -298,7 +307,7 @@ def tool_session_search(arguments: dict[str, Any]) -> str:
             f"- **Snippet:**\n> {h.snippet.replace(chr(10), ' ')}\n\n"
             f"*To read surrounding conversation turns, invoke tool `session_get_context` with:*\n"
             f"```json\n"
-            f'{{"source_ref": "{h.source_ref}", "around_seq": {h.seq_start}}}\n'
+            f'{json.dumps({"transcript_id": h.transcript_id, "around_seq": h.seq_start})}\n'
             f"```\n"
         )
     return "\n".join(lines)
@@ -343,6 +352,14 @@ def tool_session_get_context(arguments: dict[str, Any]) -> str:
         f"---\n\n"
     )
     return header + rendered
+
+
+def tool_session_get_archive_status(arguments: dict[str, Any]) -> str:
+    transcript_id = arguments.get("transcript_id")
+    if not isinstance(transcript_id, str) or not transcript_id.strip():
+        return "Error: transcript_id is required."
+    state = store.get_transcript_search_state(transcript_id)
+    return json.dumps({"transcript_id": transcript_id, "search_state": state})
 
 
 def tool_session_get_checkpoint(arguments: dict[str, Any]) -> str:
@@ -450,6 +467,7 @@ def tool_session_get_lineage(arguments: dict[str, Any]) -> str:
 TOOL_HANDLERS = {
     "session_search": tool_session_search,
     "session_get_context": tool_session_get_context,
+    "session_get_archive_status": tool_session_get_archive_status,
     "session_get_checkpoint": tool_session_get_checkpoint,
     "session_get_lineage": tool_session_get_lineage,
 }

@@ -154,10 +154,15 @@ Layer 0 can also archive the conversations your host recorded, making them
 searchable across machines:
 
 ```bash
-agentloom-session archive     # import this checkout's transcripts
-agentloom-session search "why did we drop the JSON column"
+agentloom-session archive --host claude-code --ref <conversation-id> --source-path /path/to/checkout
+agentloom-session index-pending
+agentloom-session search --lexical "why did we drop the JSON column"
 agentloom ui                  # browse them (AgentLoom's workbench)
 ```
+
+Apply the `events` migration and configure the archive worker on MySQL first.
+See [Explicit transcript archives](layer-0-session-memory.md#explicit-transcript-archives)
+for the upgrade steps and Cursor metadata.
 
 ## Supporting your host
 

@@ -26,7 +26,8 @@ from agentloom_runtime.session.identity import (
     resolve_lane,
     resolve_operator_id,
 )
-from agentloom_runtime.session.readers import discover_transcripts, get_reader
+from agentloom_runtime.session.readers import READERS, get_reader
+from agentloom_runtime.session.readers.base import SelectedTranscriptReader
 from agentloom_runtime.session.transcript import render_markdown, render_text
 from agentloom_runtime.session.vcs import VcsState, collect_vcs_state
 
@@ -167,47 +168,6 @@ def cmd_resume(args: argparse.Namespace) -> int:
         args.json,
     )
     return 0
-
-
-def _archive_sources(
-    sources: list,
-    workspace_key: str,
-    session_id: Optional[str],
-    agent_id: Optional[str],
-    operator_id: Optional[str],
-) -> list[dict[str, Any]]:
-    """Parse and store transcripts, skipping any a reader cannot handle."""
-    archived = []
-    for source in sources:
-        reader = get_reader(source.host)
-        if reader is None:
-            continue
-        try:
-            doc = reader.read(source)
-        except Exception as exc:  # noqa: BLE001 - one bad file must not stop the rest
-            archived.append({"ref": source.ref, "host": source.host, "error": str(exc)})
-            continue
-        if not doc.turns:
-            continue
-        transcript_id, changed = store.store_transcript(
-            doc,
-            workspace_key=workspace_key,
-            session_id=session_id,
-            agent_id=agent_id,
-            operator_id=operator_id,
-            occurred_at=source.modified_at,
-        )
-        archived.append(
-            {
-                "ref": source.ref,
-                "host": source.host,
-                "transcript_id": transcript_id,
-                "turns": doc.turn_count,
-                "redactions": doc.redaction_count,
-                "action": "stored" if changed else "unchanged",
-            }
-        )
-    return archived
 
 
 def cmd_checkpoint_or_spool(args: argparse.Namespace) -> int:
@@ -392,24 +352,64 @@ def cmd_checkpoint(args: argparse.Namespace) -> int:
 
 
 def cmd_archive(args: argparse.Namespace) -> int:
-    agent_id, operator_id, workspace_key = _identity(args)
-    workspace_path = Path(args.path) if args.path else Path.cwd()
+    reader = get_reader(args.host)
+    if not isinstance(reader, SelectedTranscriptReader):
+        print("error: this IDE does not provide a verified transcript reader.", file=sys.stderr)
+        return 1
+    try:
+        workspace = Path(args.source_path).expanduser().resolve(strict=True)
+        if not workspace.is_dir():
+            raise ValueError("The source workspace must be a directory.")
+        context = None
+        if args.cursor_context:
+            with Path(args.cursor_context).expanduser().open("rb") as handle:
+                metadata = handle.read(16_385)
+            if len(metadata) > 16_384:
+                raise ValueError("Provide only the Cursor hook's conversation ID, workspace roots and transcript path.")
+            try:
+                context = json.loads(metadata)
+            except (ValueError, UnicodeError) as exc:
+                raise ValueError("Cursor context must be a JSON object.") from exc
+            if not isinstance(context, dict):
+                raise ValueError("Cursor context must be a JSON object.")
+        source, doc = reader.read_selected(workspace, args.ref, context)
+        if not doc.turns:
+            raise ValueError("The selected conversation contains no readable turns.")
+        agent_id, operator_id, workspace_key = _identity(args)
+        receipt = store.archive_transcript(
+            doc=doc, workspace_key=workspace_key, agent_id=agent_id,
+            operator_id=operator_id, occurred_at=source.modified_at,
+        )
+    except (OSError, ValueError, store.ArchiveUnavailableError, store.TranscriptConflictError) as exc:
+        message = "The source workspace, context or transcript could not be opened." if isinstance(exc, OSError) else str(exc)
+        print(f"error: {message}", file=sys.stderr)
+        return 1
+    except RemoteUnavailable:
+        print("error: no archive receipt from the session service. Retry the same selection.", file=sys.stderr)
+        return 1
+    except RemoteError as exc:
+        if exc.code == "unknown_operation":
+            print("error: the session service needs an upgrade to accept explicit archives.", file=sys.stderr)
+            return 1
+        raise
 
-    sources = discover_transcripts(workspace_path, host=args.host)
-    if not args.all:
-        sources = sources[: args.limit]
-    if not sources:
-        _emit([], "no host transcripts found for this workspace", args.json)
-        return 0
-
-    archived = _archive_sources(sources, workspace_key, None, agent_id, operator_id)
-    text = "\n".join(
-        f"  {a.get('action', 'error'):<9} {a['host']}:{a['ref']}  "
-        f"{a.get('turns', '?')} turns, {a.get('redactions', 0)} redacted"
-        for a in archived
-    ) or "nothing archived"
-    _emit(archived, f"{len(archived)} transcript(s) from {workspace_key}\n{text}", args.json)
+    payload = dict(receipt, host=source.host, ref=source.ref, turns=doc.turn_count, redactions=doc.redaction_count)
+    _emit(payload, f"archive {receipt['transcript_id']} {receipt['archive_state']}, "
+                   f"search {receipt['search_state']}", args.json)
     return 0
+
+
+def cmd_archive_status(args: argparse.Namespace) -> int:
+    state = store.get_transcript_search_state(args.id)
+    _emit({"transcript_id": args.id, "search_state": state}, f"archive {args.id} search {state}", args.json)
+    return 0
+
+
+def cmd_index_pending(args: argparse.Namespace) -> int:
+    results = store.index_pending_transcripts(limit=args.limit)
+    indexed = sum(item["state"] == "indexed" for item in results)
+    _emit(results, f"indexed {indexed} of {len(results)} claimed archive jobs", args.json)
+    return 1 if any(item["error_code"] for item in results) else 0
 
 
 def cmd_transcripts(args: argparse.Namespace) -> int:
@@ -1143,12 +1143,24 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.set_defaults(func=cmd_checkpoint_or_spool)
 
-    p = sub.add_parser("archive", help="capture this host's conversation transcripts")
+    p = sub.add_parser("archive", help="archive one explicitly selected conversation")
     _add_common(p)
-    p.add_argument("--host", help="only read one host's transcripts")
-    p.add_argument("--all", action="store_true", help="archive every transcript found")
-    p.add_argument("--limit", type=int, default=1, help="how many newest to archive")
+    p.add_argument("--host", required=True,
+                   choices=[r.host for r in READERS if isinstance(r, SelectedTranscriptReader)])
+    p.add_argument("--ref", required=True, help="the host's conversation ID")
+    p.add_argument("--source-path", required=True, help="the IDE workspace where the conversation was recorded")
+    p.add_argument("--cursor-context", help="local JSON file with Cursor hook metadata for the selected conversation")
     p.set_defaults(func=cmd_archive)
+
+    p = sub.add_parser("archive-status", help="check whether an archived conversation has a lexical index")
+    _add_common(p)
+    p.add_argument("--id", required=True, help="transcript ID from the archive receipt")
+    p.set_defaults(func=cmd_archive_status)
+
+    p = sub.add_parser("index-pending", help="process queued archive indexing without embeddings (admin)")
+    _add_common(p)
+    p.add_argument("--limit", type=int, default=20, help="maximum archive jobs to claim")
+    p.set_defaults(func=cmd_index_pending)
 
     p = sub.add_parser("transcripts", help="list archived transcripts for this workspace")
     _add_common(p)
@@ -1340,6 +1352,9 @@ def main(argv: Optional[list[str]] = None) -> int:
     try:
         return int(args.func(args))
     except RemoteUnavailable as exc:
+        if args.func in (cmd_archive_status, cmd_index_pending):
+            print(f"error: {exc}", file=sys.stderr)
+            return 1
         # Session memory is advisory to the agent's work: say so and carry on.
         print(f"warning: {exc}. Continuing without session memory.", file=sys.stderr)
         return 0
@@ -1351,6 +1366,9 @@ def main(argv: Optional[list[str]] = None) -> int:
         print(f"error: {exc}", file=sys.stderr)
         return 1
     except (CheckpointCompatibilityError, RemoteError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    except store.ArchiveUnavailableError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
     except Exception as exc:  # noqa: BLE001 - only a missing schema is translated; anything else re-raises

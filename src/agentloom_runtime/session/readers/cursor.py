@@ -17,11 +17,12 @@ fewer turns rather than an exception — and it never writes.
 from __future__ import annotations
 
 import json
+import os
 import re
 from pathlib import Path
 from typing import Any
 
-from agentloom_runtime.session.readers.base import TranscriptSource, summarize_tool_input
+from agentloom_runtime.session.readers.base import TranscriptSource, exact_source, summarize_tool_input, validate_ref
 from agentloom_runtime.session.transcript import (
     TranscriptBlock,
     TranscriptDocument,
@@ -109,6 +110,8 @@ class CursorTranscriptReader:
                     entry = json.loads(line)
                 except ValueError:
                     continue
+                if not isinstance(entry, dict):
+                    continue
 
                 role = _ROLE_MAP.get(entry.get("role", ""))
                 if role is None:
@@ -122,6 +125,36 @@ class CursorTranscriptReader:
                 doc.turns.append(TranscriptTurn(seq=seq, role=role, blocks=blocks))
                 doc.redaction_count += redactions
         return doc
+
+    def read_selected(
+        self, workspace: Path, ref: str, context: dict[str, Any] | None,
+    ) -> tuple[TranscriptSource, TranscriptDocument]:
+        validate_ref(ref)
+        if not context or context.get("conversation_id") != ref:
+            raise ValueError("Supply Cursor hook metadata for the selected conversation with --cursor-context.")
+        roots = context.get("workspace_roots")
+        if not isinstance(roots, list) or len(roots) != 1 or not isinstance(roots[0], str):
+            raise ValueError("Cursor metadata must identify exactly one source workspace.")
+        root = roots[0]
+        if os.name == "nt" and re.match(r"^/[A-Za-z]:/", root):
+            root = root[1:]
+        source_workspace = Path(root)
+        if not source_workspace.is_absolute() or source_workspace.resolve() != workspace:
+            raise ValueError("Cursor metadata belongs to a different source workspace.")
+
+        file = context.get("transcript_path")
+        if not isinstance(file, str) or not Path(file).is_absolute():
+            raise ValueError("Cursor metadata must include an absolute transcript path.")
+        path = Path(file)
+        root = self._root.resolve()
+        if not path.is_relative_to(root):
+            raise ValueError("The selected transcript is outside the Cursor projects directory.")
+        relative = path.relative_to(root)
+        if (len(relative.parts) != 4 or relative.parts[0].casefold() != workspace_slug(workspace)
+                or relative.parts[1:] != ("agent-transcripts", ref, f"{ref}.jsonl")):
+            raise ValueError("The selected transcript does not match its Cursor workspace and conversation ID.")
+        source = exact_source(HOST, ref, path)
+        return source, self.read(source)
 
     def _parse_blocks(self, message: Any, role: str) -> tuple[list[TranscriptBlock], int]:
         if not isinstance(message, dict):

@@ -73,6 +73,8 @@ POLICY: dict[str, str] = {
     "list_workspace_aliases": "workspace",
     "get_workspace_session_tree": "workspace",
     "store_transcript": "upload",
+    "archive_transcript": "upload",
+    "get_transcript_search_state": "archive_record",
     "count_transcripts": "archive",
     "list_transcripts": "archive",
     "get_transcript_record": "archive_record",
@@ -80,6 +82,7 @@ POLICY: dict[str, str] = {
     "search_archive": "archive",
     "add_workspace_alias": "admin",
     "index_workspace": "admin",
+    "index_pending_transcripts": "admin",
     "compact_embeddings": "admin",
     "backfill_content_cjk": "admin",
 }
@@ -88,7 +91,7 @@ assert set(POLICY) == set(codec.OPERATIONS), "every remote operation needs a pol
 
 #: Operations whose rows carry the id of the token that wrote them (``source_token_id``). The service
 #: fills it from the authenticated principal; a value a client sends is dropped for every operation.
-STAMPED_OPERATIONS = frozenset({"checkpoint", "store_transcript"})
+STAMPED_OPERATIONS = frozenset({"checkpoint", "store_transcript", "archive_transcript"})
 
 
 class Denied(Exception):

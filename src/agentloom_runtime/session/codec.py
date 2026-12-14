@@ -124,12 +124,15 @@ OPERATIONS: dict[str, str] = {
     "get_workspace_session_tree": "plain",
     # transcripts and archive
     "store_transcript": "pair",
+    "archive_transcript": "plain",
+    "get_transcript_search_state": "plain",
     "count_transcripts": "plain",
     "list_transcripts": "transcript_record_list",
     "get_transcript_record": "transcript_record_opt",
     "load_transcript": "transcript_doc_opt",
     "search_archive": "archive_hits",
     # maintenance
+    "index_pending_transcripts": "plain",
     "index_workspace": "plain",
     "compact_embeddings": "plain",
     "backfill_content_cjk": "plain",

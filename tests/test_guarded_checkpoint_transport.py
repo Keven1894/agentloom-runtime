@@ -112,8 +112,11 @@ def test_checkpoint_saves_citations_without_opening_or_uploading_transcripts(dep
     def unexpected(*_args, **_kwargs):
         pytest.fail("checkpoint tried to archive a transcript")
 
-    monkeypatch.setattr(cli, "discover_transcripts", unexpected)
+    for reader in cli.READERS:
+        monkeypatch.setattr(reader, "discover", unexpected)
+        monkeypatch.setattr(reader, "read_selected", unexpected)
     monkeypatch.setattr(store, "store_transcript", unexpected)
+    monkeypatch.setattr(store, "archive_transcript", unexpected)
     citation = "cursor:example-ref"
     assert cli.main(_cli_args("checkpoint", "--cite", citation, "--no-vcs", "--json", *flags)) == 0
     result = json.loads(capsys.readouterr().out)
