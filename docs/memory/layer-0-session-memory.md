@@ -176,6 +176,12 @@ should take minutes.
 3. Do the work using the agent's normal memory layers.
 4. Run `agentloom-session checkpoint --next "…"` before stopping.
 
+Checkpoint saves resume state without scanning host transcript storage. Use
+`--cite` to record an existing reference and run `archive` separately when a
+conversation needs to be searchable. For clients that previously archived during
+checkpoints, use `--no-archive` until those clients are upgraded. Service upgrades
+alone do not change what an older CLI reads or uploads.
+
 The only per-host difference is *where that instruction is written*, because
 each host auto-loads a different file. Write the instruction once and generate
 the rest with `agentloom-hostrules`:

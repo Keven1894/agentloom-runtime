@@ -250,8 +250,10 @@ agentloom-session open --fork-from <session_id> --reason host_switch
 agentloom-session tree                                      # view ASCII DAG tree
 ```
 
-Checkpoints are deliberately terse — they load on every resume. When you need
-the actual conversation behind one, the archive holds it:
+Checkpoints load on every resume and save summary state only. This also applies
+to `checkpoint --auto`. Use `checkpoint --cite <ref>` to record a reference
+without reading or importing the conversation. Archive conversations separately
+when you need to search or replay them:
 
 ```bash
 agentloom-session archive --all      # capture this host's conversations (read-only)

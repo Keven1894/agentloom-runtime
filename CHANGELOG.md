@@ -15,6 +15,11 @@
   stamping service.
 
 ### Changed
+- `agentloom-session checkpoint` and `checkpoint --auto` save summary state only.
+  `--no-archive` remains accepted for existing scripts. `--cite` records a reference
+  without importing a transcript, and `transcripts` in checkpoint JSON is now always
+  empty. The archive remains available as a separate command. Upgrade any client
+  that previously archived transcripts during checkpoints, or run it with `--no-archive`.
 - README ecosystem table: AgentLoom v3.9.1, the reference instance, and the UCGIS workshop repo marked as a
   frozen teaching instance.
 

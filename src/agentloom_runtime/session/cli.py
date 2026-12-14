@@ -17,7 +17,6 @@ from pathlib import Path
 from typing import Any, Optional
 
 from agentloom_runtime.config import load_env
-from agentloom_runtime.session.store import ArchiveUnavailableError
 from agentloom_runtime.session.backend import RemoteUnsupported, store
 from agentloom_runtime.session.codec import CheckpointCompatibilityError, RemoteAuthError, RemoteError, RemoteUnavailable
 from agentloom_runtime.session.remote import Spool, checkpoint_event, checkpoint_receipt
@@ -319,9 +318,7 @@ def cmd_checkpoint(args: argparse.Namespace) -> int:
         )
         session_id = session.session_id
 
-    # Asked before anything expensive: the point of --if-stale is that most
-    # invocations do nothing, so discovering that must cost one SELECT rather
-    # than a transcript read.
+    # Skip working-tree capture and checkpoint construction on a fresh lane.
     if args.if_stale is not None:
         age = store.hours_since_last_checkpoint(session_id)
         if age is not None and age < args.if_stale:
@@ -352,23 +349,6 @@ def cmd_checkpoint(args: argparse.Namespace) -> int:
             next_action = previous[0].get("next_action")
             open_plan_path = previous[0].get("open_plan_path")
 
-    # Archive the conversation this checkpoint belongs to and cite it, so the
-    # checkpoint's "what" can always be expanded into the underlying "why".
-    citations = list(args.cite or [])
-    archived: list[dict[str, Any]] = []
-    if not args.no_archive:
-        sources = discover_transcripts(workspace_path)[:1]
-        try:
-            archived = _archive_sources(sources, workspace_key, session_id, agent_id, operator_id)
-        except ArchiveUnavailableError:
-            # The local SQLite store keeps the checkpoint; only the transcript
-            # citation is skipped.
-            print("note: transcript not archived (the local store has no archive; "
-                  "it needs MySQL or a session service)", file=sys.stderr)
-        citations += [
-            f"{a['host']}:{a['ref']}" for a in archived if a.get("transcript_id")
-        ]
-
     vcs = collect_vcs_state(workspace_path) if not args.no_vcs else None
     body = dict(
         next_action=next_action,
@@ -377,7 +357,7 @@ def cmd_checkpoint(args: argparse.Namespace) -> int:
         vcs_branch=vcs.branch if vcs else None,
         vcs_status_summary=vcs.status_summary if vcs else None,
         decisions=args.decision or None,
-        transcript_citations=citations or None,
+        transcript_citations=list(args.cite or []) or None,
         payload=_checkpoint_payload(args, vcs),
         host=host,
     )
@@ -403,15 +383,9 @@ def cmd_checkpoint(args: argparse.Namespace) -> int:
         if receipt["historical"]:
             status = "history_conflict"
     detail = {"saved": "saved", "history_conflict": "retained in history because progress changed"}[status]
-    lines = [f"checkpoint {checkpoint_id} {detail} for session {session_id}"]
-    lines += [
-        f"  transcript {a['ref']} ({a.get('turns', '?')} turns, "
-        f"{a.get('redactions', 0)} redacted): {a.get('action', a.get('error'))}"
-        for a in archived
-    ]
     _emit(
-        {"checkpoint_id": checkpoint_id, "session_id": session_id, "transcripts": archived, "status": status},
-        "\n".join(lines),
+        {"checkpoint_id": checkpoint_id, "session_id": session_id, "transcripts": [], "status": status},
+        f"checkpoint {checkpoint_id} {detail} for session {session_id}",
         args.json,
     )
     return 0
@@ -1145,7 +1119,7 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="CHECKPOINT_ID",
         help="an earlier checkpoint whose decisions this one replaces (repeatable)",
     )
-    p.add_argument("--cite", action="append", help="external transcript reference (repeatable)")
+    p.add_argument("--cite", action="append", help="record a transcript reference without importing it (repeatable)")
     p.add_argument("--no-vcs", action="store_true", help="skip working-tree capture")
     p.add_argument("--published-head", help="full current commit ID confirmed by a successful push")
     p.add_argument("--legacy-checkpoint", action="store_true",
@@ -1153,7 +1127,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--auto",
         action="store_true",
-        help="refresh working tree and citation only, carrying the last "
+        help="refresh working-tree state, carrying the last "
         "checkpoint's next action forward instead of authoring one",
     )
     p.add_argument(
@@ -1165,7 +1139,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--no-archive",
         action="store_true",
-        help="do not archive and cite this host's current transcript",
+        help="accepted for compatibility; all checkpoints save summary state only",
     )
     p.set_defaults(func=cmd_checkpoint_or_spool)
 
