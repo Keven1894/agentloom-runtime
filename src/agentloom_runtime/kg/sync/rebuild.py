@@ -61,20 +61,24 @@ import logging
 import os
 import sys
 import time
-from dataclasses import dataclass, field, asdict
+from collections.abc import Collection, Mapping
+from dataclasses import dataclass, field, asdict, replace
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable, Iterable
+from typing import Any, Callable, Iterable, Protocol
 
 from agentloom_runtime.db import connect, get_database_settings, is_mysql
 from agentloom_runtime.db import dialect as sql_dialect
 from agentloom_runtime.kg.paths import get_instance_id, get_kg_dir, get_repo_root, get_sync_report_path, kg_files
 from agentloom_runtime.kg.store_owner import check_owner, claim
 from agentloom_runtime.kg.sync.graph_sync import run_graph_sync
+from agentloom_runtime.memory.chunking import chunk_id, chunk_markdown
+from agentloom_runtime.memory.release_validation import CandidateError, CandidateSources, validate_candidate_ids
 
-REPO_ROOT = get_repo_root()
-KG_DIR = get_kg_dir()
-REPORT = get_sync_report_path()
+# Legacy sync callers may override these locations. Preview never resolves them.
+REPO_ROOT: Path | None = None
+KG_DIR: Path | None = None
+REPORT: Path | None = None
 
 # ─── Config ───────────────────────────────────────────────────────────────────
 
@@ -185,7 +189,7 @@ def _resolve_md(path_val: str | None) -> Path | None:
     if not path_val.endswith(".md"):
         return None
     # normalize windows/unix separators
-    candidate = REPO_ROOT / path_val.replace("\\", "/")
+    candidate = (REPO_ROOT or get_repo_root()) / path_val.replace("\\", "/")
     if candidate.is_file():
         return candidate
     return None
@@ -238,29 +242,28 @@ def _node_is_archived(node: dict) -> bool:
     return status in {"archived", "deprecated", "deleted"}
 
 
-def _build_content(
-    *,
-    title: str,
-    json_body: str,
-    md_path: Path | None,
-) -> tuple[str, str, str | None]:
+def _build_content(title: str, json_body: str, source_path: str | None) -> tuple[str, str, str | None]:
     """
     Returns (content, content_source, md_relpath).
     Prefers markdown content when available; always prepends a one-line title.
     """
-    md_rel: str | None = None
+    md_path = _resolve_md(source_path)
     if md_path is not None:
         md_body = _read_md(md_path)
         if len(md_body) >= MIN_CONTENT_CHARS:
-            md_rel = str(md_path.relative_to(REPO_ROOT)).replace("\\", "/")
+            md_rel = str(md_path.relative_to(REPO_ROOT or get_repo_root())).replace("\\", "/")
             return (f"{title}\n\n{md_body}", "markdown", md_rel)
     # Fallback to JSON-derived body.
     return (f"{title}\n\n{json_body}".strip(), "json", None)
 
 
+class GraphExtractor(Protocol):
+    def __call__(self, path: Path, build_content: ContentBuilder = _build_content) -> list[Chunk]: ...
+
+
 # ─── Extractors (one per JSON graph) ──────────────────────────────────────────
 
-def extract_domain_behaviors(path: Path) -> list[Chunk]:
+def extract_domain_behaviors(path: Path, build_content: ContentBuilder = _build_content) -> list[Chunk]:
     data = json.loads(path.read_text(encoding="utf-8"))
     out: list[Chunk] = []
     for b in data.get("behaviors", []):
@@ -290,10 +293,7 @@ def extract_domain_behaviors(path: Path) -> list[Chunk]:
         if applies:    body_parts.append(f"Applies to: {applies}")
         json_body = "\n\n".join(body_parts)
 
-        md = _resolve_md(_pick_path(b))
-        content, source, md_rel = _build_content(
-            title=f"Behavior: {name}", json_body=json_body, md_path=md
-        )
+        content, source, md_rel = build_content(f"Behavior: {name}", json_body, _pick_path(b))
         if len(content) < MIN_CONTENT_CHARS:
             continue
 
@@ -310,7 +310,7 @@ def extract_domain_behaviors(path: Path) -> list[Chunk]:
     return out
 
 
-def extract_domain_skills(path: Path) -> list[Chunk]:
+def extract_domain_skills(path: Path, build_content: ContentBuilder = _build_content) -> list[Chunk]:
     data = json.loads(path.read_text(encoding="utf-8"))
     out: list[Chunk] = []
     for s in data.get("skills", []):
@@ -338,10 +338,7 @@ def extract_domain_skills(path: Path) -> list[Chunk]:
         if inbound_txt:
             json_body = f"{body}\n\nInbound handling:\n{inbound_txt}".strip()
 
-        md = _resolve_md(_pick_path(s))
-        content, source, md_rel = _build_content(
-            title=f"Skill: {name}", json_body=json_body, md_path=md
-        )
+        content, source, md_rel = build_content(f"Skill: {name}", json_body, _pick_path(s))
         if len(content) < MIN_CONTENT_CHARS:
             continue
 
@@ -358,7 +355,7 @@ def extract_domain_skills(path: Path) -> list[Chunk]:
     return out
 
 
-def extract_domain_docs(path: Path) -> list[Chunk]:
+def extract_domain_docs(path: Path, build_content: ContentBuilder = _build_content) -> list[Chunk]:
     data = json.loads(path.read_text(encoding="utf-8"))
     out: list[Chunk] = []
     for d in data.get("documents", []):
@@ -368,10 +365,7 @@ def extract_domain_docs(path: Path) -> list[Chunk]:
         name = d.get("name") or did
         json_body = _text_from_contains(d.get("contains", []))
 
-        md = _resolve_md(_pick_path(d))
-        content, source, md_rel = _build_content(
-            title=f"Documentation: {name}", json_body=json_body, md_path=md
-        )
+        content, source, md_rel = build_content(f"Documentation: {name}", json_body, _pick_path(d))
         if len(content) < MIN_CONTENT_CHARS:
             continue
 
@@ -388,16 +382,16 @@ def extract_domain_docs(path: Path) -> list[Chunk]:
     return out
 
 
-def extract_builder_knowledge(path: Path) -> list[Chunk]:
-    return _extract_knowledge(path, id_prefix="kg:builder:")
+def extract_builder_knowledge(path: Path, build_content: ContentBuilder = _build_content) -> list[Chunk]:
+    return _extract_knowledge(path, id_prefix="kg:builder:", build_content=build_content)
 
 
-def extract_domain_knowledge(path: Path) -> list[Chunk]:
+def extract_domain_knowledge(path: Path, build_content: ContentBuilder = _build_content) -> list[Chunk]:
     """AgentLoom's domain knowledge graph: the same ``nodes`` shape as builder knowledge."""
-    return _extract_knowledge(path, id_prefix="kg:domain:")
+    return _extract_knowledge(path, id_prefix="kg:domain:", build_content=build_content)
 
 
-def _extract_knowledge(path: Path, *, id_prefix: str) -> list[Chunk]:
+def _extract_knowledge(path: Path, *, id_prefix: str, build_content: ContentBuilder) -> list[Chunk]:
     data = json.loads(path.read_text(encoding="utf-8"))
     out: list[Chunk] = []
     for n in data.get("nodes", []):
@@ -411,9 +405,8 @@ def _extract_knowledge(path: Path, *, id_prefix: str) -> list[Chunk]:
         details = node_data.get("details")     or node_data.get("content") or ""
         json_body = "\n\n".join(filter(None, [desc, details]))
 
-        md = _resolve_md(_pick_path(node_data) or _pick_path(n))
-        content, source, md_rel = _build_content(
-            title=f"{ntype.title()}: {name}", json_body=json_body, md_path=md
+        content, source, md_rel = build_content(
+            f"{ntype.title()}: {name}", json_body, _pick_path(node_data) or _pick_path(n)
         )
         if len(content) < MIN_CONTENT_CHARS:
             continue
@@ -431,7 +424,7 @@ def _extract_knowledge(path: Path, *, id_prefix: str) -> list[Chunk]:
     return out
 
 
-def extract_builder_skills(path: Path) -> list[Chunk]:
+def extract_builder_skills(path: Path, build_content: ContentBuilder = _build_content) -> list[Chunk]:
     data = json.loads(path.read_text(encoding="utf-8"))
     out: list[Chunk] = []
     skills = data.get("skills") or data.get("nodes") or []
@@ -444,10 +437,7 @@ def extract_builder_skills(path: Path) -> list[Chunk]:
         contains = _text_from_contains(s.get("contains", []))
         json_body = "\n\n".join(filter(None, [desc, contains]))
 
-        md = _resolve_md(_pick_path(s))
-        content, source, md_rel = _build_content(
-            title=f"Skill: {name}", json_body=json_body, md_path=md
-        )
+        content, source, md_rel = build_content(f"Skill: {name}", json_body, _pick_path(s))
         if len(content) < MIN_CONTENT_CHARS:
             continue
 
@@ -464,7 +454,7 @@ def extract_builder_skills(path: Path) -> list[Chunk]:
     return out
 
 
-def extract_builder_behaviors(path: Path) -> list[Chunk]:
+def extract_builder_behaviors(path: Path, build_content: ContentBuilder = _build_content) -> list[Chunk]:
     data = json.loads(path.read_text(encoding="utf-8"))
     out: list[Chunk] = []
     behaviors = data.get("behaviors") or data.get("nodes") or []
@@ -483,10 +473,7 @@ def extract_builder_behaviors(path: Path) -> list[Chunk]:
             f"Rationale: {rationale}" if rationale else "",
         ]))
 
-        md = _resolve_md(_pick_path(b))
-        content, source, md_rel = _build_content(
-            title=f"Behavior: {name}", json_body=json_body, md_path=md
-        )
+        content, source, md_rel = build_content(f"Behavior: {name}", json_body, _pick_path(b))
         if len(content) < MIN_CONTENT_CHARS:
             continue
 
@@ -505,7 +492,7 @@ def extract_builder_behaviors(path: Path) -> list[Chunk]:
 
 #: Logical graph -> extractor. File names come from the instance manifest
 #: (``kg.paths.kg_files()``); an instance without a manifest keeps the old names.
-EXTRACTOR_FUNCTIONS: dict[str, Callable[[Path], list[Chunk]]] = {
+EXTRACTOR_FUNCTIONS: dict[str, GraphExtractor] = {
     "domain-behaviors":  extract_domain_behaviors,
     "domain-skills":     extract_domain_skills,
     "domain-docs":       extract_domain_docs,
@@ -516,21 +503,25 @@ EXTRACTOR_FUNCTIONS: dict[str, Callable[[Path], list[Chunk]]] = {
 }
 
 
-def resolve_extractors() -> dict[str, tuple[str, Callable[[Path], list[Chunk]]]]:
+def resolve_extractors() -> dict[str, tuple[str, GraphExtractor]]:
     """``{logical name: (file name, extractor)}`` for the graphs this instance has."""
     files = kg_files()
     return {name: (files[name], fn) for name, fn in EXTRACTOR_FUNCTIONS.items() if files.get(name)}
 
 
-EXTRACTORS = resolve_extractors()
+EXTRACTORS: dict[str, tuple[str, GraphExtractor]] | None = None
+
+
+def configured_extractors() -> dict[str, tuple[str, GraphExtractor]]:
+    return EXTRACTORS if EXTRACTORS is not None else resolve_extractors()
 
 
 def collect_chunks(only: str | None = None, verbose: bool = False) -> list[Chunk]:
     all_chunks: list[Chunk] = []
-    for key, (fname, fn) in EXTRACTORS.items():
+    for key, (fname, fn) in configured_extractors().items():
         if only and key != only:
             continue
-        p = KG_DIR / fname
+        p = (KG_DIR or get_kg_dir()) / fname
         if not p.exists():
             print(f"  SKIP (not found): {fname}")
             continue
@@ -553,6 +544,44 @@ def collect_chunks(only: str | None = None, verbose: bool = False) -> list[Chunk
             print(f"  WARN duplicate chunk id: {c.id} from {c.source_file}")
         seen[c.id] = c
     return list(seen.values())
+
+
+def collect_candidate_chunks(
+    sources: CandidateSources,
+    graphs: Mapping[str, str],
+    *,
+    previous_ids: Collection[str] = (),
+    approved_deletions: Collection[str] = (),
+) -> list[Chunk]:
+    """Build knowledge rows from an approved source tree without opening a database."""
+    root = sources.root.resolve()
+
+    def build_content(title: str, json_body: str, source_path: str | None) -> tuple[str, str, str | None]:
+        if not source_path:
+            return f"{title}\n\n{json_body}".strip(), "json", None
+        path = sources.require(source_path)
+        body = _strip_frontmatter(path.read_text(encoding="utf-8")).strip()
+        if not body:
+            raise CandidateError(f"Blank Markdown source: {source_path}")
+        return f"{title}\n\n{body}", "markdown", path.relative_to(root).as_posix()
+
+    chunks: list[Chunk] = []
+    for name, source_path in sorted(graphs.items()):
+        extractor = EXTRACTOR_FUNCTIONS.get(name)
+        if extractor is None:
+            raise CandidateError(f"Unknown knowledge graph: {name}")
+        for chunk in extractor(sources.require(source_path), build_content):
+            title, _, body = chunk.content.partition("\n\n")
+            parts = chunk_markdown(title, body) or [chunk.content]
+            chunks.extend(replace(chunk, id=chunk_id(chunk.id, index), source_file=source_path, content=part)
+                          for index, part in enumerate(parts))
+    validate_candidate_ids(
+        (chunk.id for chunk in chunks),
+        previous_ids=previous_ids,
+        approved_deletions=approved_deletions,
+        layer="knowledge",
+    )
+    return chunks
 
 
 # ─── DB ───────────────────────────────────────────────────────────────────────
@@ -758,12 +787,13 @@ def write_report(diff: DiffReport, chunks_by_id: dict[str, Chunk], committed: bo
         "to_delete":  diff.to_delete,
         "unchanged_count": len(diff.unchanged),
     }
-    REPORT.parent.mkdir(parents=True, exist_ok=True)
-    REPORT.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    report = REPORT or get_sync_report_path()
+    report.parent.mkdir(parents=True, exist_ok=True)
+    report.write_text(json.dumps(payload, indent=2), encoding="utf-8")
     try:
-        print(f"  report: {REPORT.relative_to(REPO_ROOT)}")
+        print(f"  report: {report.relative_to(REPO_ROOT or get_repo_root())}")
     except ValueError:
-        print(f"  report: {REPORT}")
+        print(f"  report: {report}")
 
 
 # ─── CLI ──────────────────────────────────────────────────────────────────────
@@ -780,7 +810,7 @@ def main() -> int:
                     help="Truncate knowledge_embeddings before rebuilding.")
     ap.add_argument("--no-embed", action="store_true",
                     help="Insert content without calling OpenAI (embedding=NULL).")
-    ap.add_argument("--only", choices=sorted(EXTRACTORS.keys()),
+    ap.add_argument("--only", choices=sorted(configured_extractors()),
                     help="Restrict to one extractor.")
     ap.add_argument("--verbose", action="store_true")
     args = ap.parse_args()
@@ -790,8 +820,8 @@ def main() -> int:
                         format="%(levelname)s %(message)s")
 
     print("=== KG Sync: file tree -> knowledge_embeddings ===")
-    print(f"Repo:  {REPO_ROOT}")
-    print(f"KG:    {KG_DIR}")
+    print(f"Repo:  {REPO_ROOT or get_repo_root()}")
+    print(f"KG:    {KG_DIR or get_kg_dir()}")
     print(f"DB:    {describe_db_target()}")
     print(f"Mode:  {'DRY-RUN' if dry_run else 'COMMIT'}"
           + ("  +reset" if args.reset else "")

@@ -22,7 +22,7 @@ logger = logging.getLogger("agentloom-runtime.kg.graph_sync")
 from agentloom_runtime.db import dialect as sql_dialect
 from agentloom_runtime.kg.paths import get_kg_dir, kg_files
 
-KG_DIR = get_kg_dir()
+KG_DIR: Path | None = None
 
 PATH_KEYS = ("path", "source_file", "file_path", "file", "content_path")
 STRUCTURED_ATTR_KEYS = (
@@ -215,7 +215,7 @@ def collect_graph_from_json() -> tuple[list[GraphNode], list[GraphEdge]]:
         fname = files.get(logical)
         if not fname:
             continue
-        path = KG_DIR / fname
+        path = (KG_DIR or get_kg_dir()) / fname
         if not path.is_file():
             continue
         data = json.loads(path.read_text(encoding="utf-8"))

@@ -32,16 +32,15 @@ from datetime import datetime
 from pathlib import Path
 
 from agentloom_runtime.kg.sync.rebuild import (
-    KG_DIR,
-    REPO_ROOT,
-    EXTRACTORS,
     PATH_KEYS,
     _load_env,
     collect_chunks,
+    configured_extractors,
     describe_db_target,
     load_existing,
 )
 from agentloom_runtime.db import connect
+from agentloom_runtime.kg.paths import get_kg_dir, get_repo_root
 
 
 @contextlib.contextmanager
@@ -62,8 +61,9 @@ def _maybe_silence_stdout(silent: bool):
 def _scan_path_problems() -> list[dict]:
     """Return every JSON node whose path field doesn't resolve to a real file."""
     problems: list[dict] = []
-    for key, (fname, _) in EXTRACTORS.items():
-        p = KG_DIR / fname
+    repo_root, kg_dir = get_repo_root(), get_kg_dir()
+    for key, (fname, _) in configured_extractors().items():
+        p = kg_dir / fname
         if not p.exists():
             continue
         data = json.loads(p.read_text(encoding="utf-8"))
@@ -82,7 +82,7 @@ def _scan_path_problems() -> list[dict]:
                         continue
                     if n.get("archived") is True:
                         continue
-                    candidate = REPO_ROOT / path_val.replace("\\", "/")
+                    candidate = repo_root / path_val.replace("\\", "/")
                     if not candidate.is_file():
                         problems.append({
                             "source_file": fname,
