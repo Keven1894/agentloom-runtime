@@ -842,17 +842,20 @@ def cmd_ui(args: argparse.Namespace) -> int:
 
 
 def cmd_init(args: argparse.Namespace) -> int:
-    from agentloom_runtime.db import migrate
+    from agentloom_runtime.db import connect, dialect, migrate
 
     group = None if args.group == "all" else args.group
 
-    if args.status:
-        states = migrate.status(group)
-        print(f"migrations: {migrate.migrations_dir()}")
-        print(migrate.describe(states))
-        return 0
-
     try:
+        if args.status:
+            with connect() as conn:
+                inspection = migrate.inspect_migrations(conn, group, through=args.through)
+                directory = migrate.migrations_dir(dialect.of(conn))
+            print(f"migrations: {directory}")
+            print(migrate.describe(inspection.states))
+            if inspection.foreign_filenames:
+                print("Unrecognized migration records: " + ", ".join(inspection.foreign_filenames))
+            return 0
         actions = migrate.apply_migrations(
             group, baseline=args.baseline, through=args.through
         )

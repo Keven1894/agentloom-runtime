@@ -96,12 +96,16 @@ def test_prior_release_ledger_is_preserved_and_requires_explicit_adoption(tmp_pa
     assert path.read_bytes() == before
 
 
-def test_session_cli_applies_optional_event_and_release_groups(monkeypatch, tmp_path):
+def test_session_cli_applies_optional_event_and_release_groups(monkeypatch, tmp_path, capsys):
     monkeypatch.setenv('AGENTLOOM_ENV_FILE', os.devnull)
     monkeypatch.delenv('DATABASE_URL', raising=False)
     monkeypatch.delenv('AGENTLOOM_DATABASE_URL', raising=False)
     monkeypatch.setenv('AGENTLOOM_DB_DRIVER', 'sqlite')
     monkeypatch.setenv('AGENTLOOM_DB_PATH', str(tmp_path / 'cli.db'))
+    assert cli.main(['init', '--group', 'owner', '--status']) == 0
+    assert str(migrate.migrations_dir('sqlite')) in capsys.readouterr().out
+    with connect() as conn:
+        assert not migrate.inspect_migrations(conn, 'owner').ledger_exists
     for group in ('events', 'owner'):
         assert cli.main(['init', '--group', group]) == 0
         assert cli.build_parser().parse_args(['doctor', '--group', group]).group == group
