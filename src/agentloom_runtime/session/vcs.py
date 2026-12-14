@@ -35,6 +35,7 @@ class VcsState:
     head: Optional[str] = None
     branch: Optional[str] = None
     status_summary: Optional[str] = None
+    uncommitted_changes: Optional[bool] = None
 
 
 def _git(args: list[str], cwd: Path) -> Optional[str]:
@@ -51,7 +52,7 @@ def _git(args: list[str], cwd: Path) -> Optional[str]:
         return None
     if result.returncode != 0:
         return None
-    return result.stdout.rstrip("\n") or None
+    return result.stdout.rstrip("\n")
 
 
 def _summarize_status(porcelain: str) -> str:
@@ -83,5 +84,6 @@ def collect_vcs_state(path: Optional[Path] = None) -> VcsState:
     head = _git(["rev-parse", "HEAD"], root)
     branch = _git(["rev-parse", "--abbrev-ref", "HEAD"], root)
     porcelain = _git(["status", "--porcelain"], root)
-    summary = _summarize_status(porcelain) if porcelain else "clean"
-    return VcsState(head=head, branch=branch, status_summary=summary)
+    summary = "unknown" if porcelain is None else (_summarize_status(porcelain) if porcelain else "clean")
+    return VcsState(head=head, branch=branch, status_summary=summary,
+                    uncommitted_changes=None if porcelain is None else bool(porcelain))

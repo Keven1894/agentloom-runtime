@@ -10,15 +10,17 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
 
 from agentloom_runtime.config import load_env
 from agentloom_runtime.session.store import ArchiveUnavailableError
 from agentloom_runtime.session.backend import RemoteUnsupported, store
-from agentloom_runtime.session.codec import RemoteAuthError, RemoteUnavailable
-from agentloom_runtime.session.remote import Spool
+from agentloom_runtime.session.codec import CheckpointCompatibilityError, RemoteAuthError, RemoteError, RemoteUnavailable
+from agentloom_runtime.session.remote import Spool, checkpoint_event, checkpoint_receipt
 from agentloom_runtime.session.identity import (
     detect_host_context,
     detect_workspace_key,
@@ -27,12 +29,12 @@ from agentloom_runtime.session.identity import (
 )
 from agentloom_runtime.session.readers import discover_transcripts, get_reader
 from agentloom_runtime.session.transcript import render_markdown, render_text
-from agentloom_runtime.session.vcs import collect_vcs_state
+from agentloom_runtime.session.vcs import VcsState, collect_vcs_state
 
 DEFAULT_AGENT_ENV = "AGENTLOOM_AGENT_ID"
 
 
-def _identity(args: argparse.Namespace) -> tuple[str, str, str]:
+def _identity(args: argparse.Namespace, *, resolve_workspace: bool = True) -> tuple[str, str, str]:
     import os
 
     agent_id = args.agent or os.environ.get(DEFAULT_AGENT_ENV)
@@ -46,7 +48,12 @@ def _identity(args: argparse.Namespace) -> tuple[str, str, str]:
     # Applied once, here, so a checkout still pointing at a moved remote
     # resolves to the shared workspace for every command rather than opening
     # its own session under a key nobody else derives.
-    return agent_id, operator_id, store.resolve_workspace_key(workspace_key)
+    return agent_id, operator_id, store.resolve_workspace_key(workspace_key) if resolve_workspace else workspace_key
+
+
+def _checkpoint_identity(args: argparse.Namespace) -> dict[str, str]:
+    agent, operator, workspace = _identity(args, resolve_workspace=False)
+    return {"agent_id": agent, "operator_id": operator, "workspace_key": workspace, "lane": _lane(args)}
 
 
 def _lane(args: argparse.Namespace) -> str:
@@ -151,6 +158,9 @@ def cmd_resume(args: argparse.Namespace) -> int:
     payload = pack.to_dict() if pack else None
     if payload is not None:
         payload["host_switch"] = store.detect_host_switch(pack, host.host_hint)
+        if store.mode == "remote" and not getattr(args, "peek", False):
+            Spool().remember(store.remote().destination, _checkpoint_identity(args), pack.session,
+                             (pack.checkpoint or {}).get("checkpoint_id"))
 
     _emit(
         payload,
@@ -210,31 +220,35 @@ def cmd_checkpoint_or_spool(args: argparse.Namespace) -> int:
 
 
 def _spool_checkpoint(args: argparse.Namespace, exc: RemoteUnavailable) -> int:
-    """The session service is unreachable: keep the resume point locally.
-
-    Session memory is advisory, so this never fails the caller. The entry
-    carries the identity and lane rather than a session id, because only the
-    service can resolve the session; ``agentloom-session spool flush`` replays it.
-    """
-    import os
-
+    """Keep the exact in-flight event or an offline draft with its original observation."""
+    path = getattr(args, "_queued_checkpoint", None)
+    if path is not None:
+        _emit({"spooled": str(path)}, f"warning: checkpoint acknowledgement unavailable. "
+              f"The original event remains spooled at {path}.", args.json)
+        return 0
+    if getattr(args, "legacy_checkpoint", False):
+        print("error: an unguarded write cannot be replayed safely. Check the service before retrying.",
+              file=sys.stderr)
+        return 1
     if args.auto:
         print(f"warning: {exc}. --auto needs the previous checkpoint; nothing spooled.", file=sys.stderr)
         return 0
-    agent_id = args.agent or os.environ.get(DEFAULT_AGENT_ENV)
-    if not agent_id:
-        raise SystemExit("error: no agent id. Pass --agent or set AGENTLOOM_AGENT_ID.")
+    identity = _checkpoint_identity(args)
+    remote = store.remote()
+    spool = Spool()
+    target = spool.observed(remote.destination, identity)
+    if args.session and target.get("session_id") != args.session:
+        target = {}
     workspace_path = Path(args.path) if args.path else Path.cwd()
     vcs = collect_vcs_state(workspace_path) if not args.no_vcs else None
-    path = Spool().add(
+    event = checkpoint_event(target["checkpoint_id"]) if "checkpoint_id" in target else {}
+    path = spool.add(
         {
-            "identity": {
-                "agent_id": agent_id,
-                "operator_id": resolve_operator_id(args.operator),
-                "workspace_key": args.workspace or detect_workspace_key(Path(args.path) if args.path else None),
-                "lane": _lane(args),
-            },
+            "identity": identity,
+            "destination": remote.destination,
+            "target": target,
             "checkpoint": {
+                **event,
                 "next_action": args.next,
                 "open_plan_path": args.plan,
                 "vcs_head": vcs.head if vcs else None,
@@ -242,17 +256,15 @@ def _spool_checkpoint(args: argparse.Namespace, exc: RemoteUnavailable) -> int:
                 "vcs_status_summary": vcs.status_summary if vcs else None,
                 "decisions": args.decision or None,
                 "transcript_citations": list(args.cite or []) or None,
-                "payload": _checkpoint_payload(args),
+                "payload": _checkpoint_payload(args, vcs),
                 "host": detect_host_context(Path(args.path) if args.path else None),
             },
         }
     )
-    _emit(
-        {"spooled": str(path)},
-        f"warning: {exc}\ncheckpoint spooled locally at {path}; "
-        "run 'agentloom-session spool flush' when the service is reachable",
-        args.json,
-    )
+    action = ("Run 'agentloom-session spool flush' when the service is reachable." if event
+              else "Review this draft before reauthoring. Its predecessor was never observed.")
+    _emit({"spooled": str(path), "status": "queued" if event else "needs_review"},
+          f"warning: {exc}\ncheckpoint spooled locally at {path}. {action}", args.json)
     return 0
 
 
@@ -262,7 +274,9 @@ def cmd_spool(args: argparse.Namespace) -> int:
         if store.mode != "remote":
             raise SystemExit("error: spool flush needs AGENTLOOM_SESSION_URL (remote mode).")
         results = spool.flush(store.remote())
-        _emit(results, f"replayed {len(results)} spooled checkpoint(s)", args.json)
+        lines = [f"{item['status']}: {item.get('checkpoint_id', item.get('spooled', ''))}"
+                 + (f" ({item['reason']})" if item.get("reason") else "") for item in results]
+        _emit(results, "\n".join(lines) or "spool is empty", args.json)
         return 0
     entries = [str(p) for p in spool.entries()]
     _emit(entries, "\n".join(entries) if entries else "spool is empty", args.json)
@@ -270,6 +284,13 @@ def cmd_spool(args: argparse.Namespace) -> int:
 
 
 def cmd_checkpoint(args: argparse.Namespace) -> int:
+    identity = _checkpoint_identity(args)
+    remote = store.remote() if store.mode == "remote" else None
+    legacy = getattr(args, "legacy_checkpoint", False)
+    if legacy and not remote:
+        raise CheckpointCompatibilityError("--legacy-checkpoint is only for intentionally unguarded remote writes.")
+    if remote and not legacy:
+        remote.require_checkpoint_events(identity["agent_id"])
     agent_id, operator_id, workspace_key = _identity(args)
     host = detect_host_context(Path(args.path) if args.path else None)
     workspace_path = Path(args.path) if args.path else Path.cwd()
@@ -282,13 +303,18 @@ def cmd_checkpoint(args: argparse.Namespace) -> int:
 
     if args.session:
         session_id = args.session
+        session = store.get_session(session_id)
+        if session is None or session.agent_id != agent_id:
+            raise CheckpointCompatibilityError("The requested session does not match the configured agent.")
+        identity = dict(identity, operator_id=session.operator_id, lane=session.lane,
+                        workspace_key=session.workspace_key)
     else:
         session, _ = store.open_session(
             agent_id,
             operator_id,
             workspace_key,
             title=args.title,
-            host=host,
+            host=None,
             lane=_lane(args),
         )
         session_id = session.session_id
@@ -308,13 +334,20 @@ def cmd_checkpoint(args: argparse.Namespace) -> int:
 
     next_action = args.next
     open_plan_path = args.plan
+    previous = store.list_checkpoints(session_id, limit=1) if args.auto or not legacy else []
+    predecessor = previous[0]["checkpoint_id"] if previous else None
+    if remote and not legacy and not args.auto:
+        observed = Spool().observed(remote.destination, identity)
+        if observed.get("session_id") == session_id:
+            if (observed["workspace_key"], observed["lane"]) != (session.workspace_key, session.lane):
+                raise CheckpointCompatibilityError("The observed checkpoint belongs to a different workspace or lane.")
+            predecessor = observed["checkpoint_id"]
     if args.auto:
         # Carry the current resume point forward. Decisions are deliberately
         # not inherited: next action and plan are current-state fields where
         # the newest row wins, but a decision is an append-only event, and
         # copying it into every automatic checkpoint would repeat it once per
         # run in `agentloom-session decisions`.
-        previous = store.list_checkpoints(session_id, limit=1)
         if previous:
             next_action = previous[0].get("next_action")
             open_plan_path = previous[0].get("open_plan_path")
@@ -337,8 +370,7 @@ def cmd_checkpoint(args: argparse.Namespace) -> int:
         ]
 
     vcs = collect_vcs_state(workspace_path) if not args.no_vcs else None
-    checkpoint_id = store.checkpoint(
-        session_id,
+    body = dict(
         next_action=next_action,
         open_plan_path=open_plan_path,
         vcs_head=vcs.head if vcs else None,
@@ -346,17 +378,39 @@ def cmd_checkpoint(args: argparse.Namespace) -> int:
         vcs_status_summary=vcs.status_summary if vcs else None,
         decisions=args.decision or None,
         transcript_citations=citations or None,
-        payload=_checkpoint_payload(args),
+        payload=_checkpoint_payload(args, vcs),
         host=host,
     )
-    lines = [f"checkpoint {checkpoint_id} saved for session {session_id}"]
+    status = "saved"
+    if legacy:
+        checkpoint_id = store.checkpoint(session_id, **body)
+    elif remote:
+        spool = Spool()
+        path = spool.add({"identity": identity, "destination": remote.destination,
+                          "target": {"session_id": session_id, "workspace_key": session.workspace_key,
+                                     "lane": session.lane, "checkpoint_id": predecessor},
+                          "checkpoint": dict(body, **checkpoint_event(predecessor))})
+        args._queued_checkpoint = path
+        result = spool.deliver(path, remote)
+        status = result["status"]
+        if status == "needs_review":
+            raise CheckpointCompatibilityError(result["reason"])
+        checkpoint_id = result["checkpoint_id"]
+    else:
+        event = checkpoint_event(predecessor)
+        checkpoint_id = store.checkpoint(session_id, **body, **event)
+        receipt = checkpoint_receipt(store.get_checkpoint(session_id, checkpoint_id), checkpoint_id)
+        if receipt["historical"]:
+            status = "history_conflict"
+    detail = {"saved": "saved", "history_conflict": "retained in history because progress changed"}[status]
+    lines = [f"checkpoint {checkpoint_id} {detail} for session {session_id}"]
     lines += [
         f"  transcript {a['ref']} ({a.get('turns', '?')} turns, "
         f"{a.get('redactions', 0)} redacted): {a.get('action', a.get('error'))}"
         for a in archived
     ]
     _emit(
-        {"checkpoint_id": checkpoint_id, "session_id": session_id, "transcripts": archived},
+        {"checkpoint_id": checkpoint_id, "session_id": session_id, "transcripts": archived, "status": status},
         "\n".join(lines),
         args.json,
     )
@@ -607,13 +661,18 @@ def cmd_park(args: argparse.Namespace) -> int:
 
 def cmd_checkpoints(args: argparse.Namespace) -> int:
     session_id = _resolve_session_id(args)
-    rows = store.list_checkpoints(session_id, limit=args.limit)
+    history = {"include_history": True} if getattr(args, "include_history", False) else {}
+    rows = store.list_checkpoints(session_id, limit=args.limit, **history)
     lines = []
     for cp in rows:
         origin = " / ".join(
             x for x in (cp.get("host_hint"), cp.get("ide_hint")) if x
         )
-        lines.append(f"{cp['created_at']}  {origin or '?'}")
+        event = (cp.get("payload") or {}).get("checkpoint_event", {})
+        label = " (historical conflict)" if event.get("historical") else ""
+        lines.append(f"{cp['created_at']}  {origin or '?'}{label}")
+        if label:
+            lines.append(f"  observed current: {event.get('observed_checkpoint_id') or 'none'}")
         if cp.get("next_action"):
             lines.append(f"  next: {cp['next_action']}")
         if cp.get("open_plan_path"):
@@ -624,11 +683,20 @@ def cmd_checkpoints(args: argparse.Namespace) -> int:
     return 0
 
 
-def _checkpoint_payload(args: argparse.Namespace) -> Optional[dict]:
+def _checkpoint_payload(args: argparse.Namespace, vcs: Optional[VcsState] = None) -> Optional[dict]:
     payload = dict(store.AUTO_CHECKPOINT_PAYLOAD) if args.auto else {}
     supersedes = [item.strip() for item in (getattr(args, "supersedes", None) or []) if item.strip()]
     if supersedes:
         payload["supersedes"] = supersedes
+    published = getattr(args, "published_head", None)
+    if published and (not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", published)
+                      or not vcs or published != vcs.head):
+        raise CheckpointCompatibilityError("--published-head must be the full current HEAD confirmed by a push.")
+    if vcs and vcs.head:
+        state = ("unpublished" if vcs.uncommitted_changes else
+                 "published" if published and vcs.uncommitted_changes is False else "unknown")
+        payload["file_handoff"] = {"state": state, "published_head": published,
+                                   "reported_at": datetime.now(timezone.utc).isoformat()}
     return payload or None
 
 
@@ -1079,6 +1147,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--cite", action="append", help="external transcript reference (repeatable)")
     p.add_argument("--no-vcs", action="store_true", help="skip working-tree capture")
+    p.add_argument("--published-head", help="full current commit ID confirmed by a successful push")
+    p.add_argument("--legacy-checkpoint", action="store_true",
+                   help="explicitly allow an unguarded online write on a compatibility service")
     p.add_argument(
         "--auto",
         action="store_true",
@@ -1180,6 +1251,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_common(p)
     p.add_argument("--session", help="explicit session id")
     p.add_argument("--limit", type=int, default=10)
+    p.add_argument("--include-history", action="store_true", help="show checkpoints retained as conflicts")
     p.set_defaults(func=cmd_checkpoints)
 
     p = sub.add_parser("decisions", help="list decisions recorded in checkpoints")
@@ -1302,6 +1374,9 @@ def main(argv: Optional[list[str]] = None) -> int:
         print(f"error: session service refused the request: {exc}", file=sys.stderr)
         return 1
     except RemoteUnsupported as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    except (CheckpointCompatibilityError, RemoteError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
     except Exception as exc:  # noqa: BLE001 - only a missing schema is translated; anything else re-raises

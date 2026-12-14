@@ -107,6 +107,8 @@ OPERATIONS: dict[str, str] = {
     # one session
     "get_session": "session_opt",
     "checkpoint": "plain",
+    "checkpoint_capabilities": "plain",
+    "get_checkpoint": "plain",
     "list_checkpoints": "plain",
     "hours_since_last_checkpoint": "plain",
     "list_decisions": "plain",
@@ -132,6 +134,7 @@ OPERATIONS: dict[str, str] = {
     "compact_embeddings": "plain",
     "backfill_content_cjk": "plain",
 }
+SERVICE_ONLY = frozenset({"checkpoint_capabilities"})
 
 
 def encode_args(args: dict[str, Any]) -> dict[str, Any]:
@@ -196,6 +199,10 @@ class RemoteAuthError(RemoteError):
 class RemoteUnavailable(RuntimeError):
     """The service could not be reached. Session memory is advisory, so callers
     should warn and carry on (or spool a checkpoint), never block the work."""
+
+
+class CheckpointCompatibilityError(RuntimeError):
+    """A guarded write or replay cannot establish compatible behavior."""
 
 
 def encode_error(exc: BaseException) -> dict[str, Any]:

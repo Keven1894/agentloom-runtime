@@ -37,7 +37,7 @@ from agentloom_runtime.session.tokens import (
     verify,
 )
 
-SERVICE_VERSION = "1"
+SERVICE_VERSION = "2"
 MAX_BODY_BYTES = 32 * 1024 * 1024  # a redacted transcript can be large
 
 # --------------------------------------------------------------------------
@@ -59,6 +59,8 @@ POLICY: dict[str, str] = {
     "search_sessions": "identity",
     "get_session": "session",
     "checkpoint": "session",
+    "checkpoint_capabilities": "identity",
+    "get_checkpoint": "session",
     "list_checkpoints": "session",
     "hours_since_last_checkpoint": "session",
     "list_decisions": "session",
@@ -105,6 +107,8 @@ class SessionService:
         audit: AuditSink,
         store: Optional[ModuleType] = None,
         embed_query: Optional[Callable[..., Optional[list[float]]]] = None,
+        *,
+        guarded_agents: frozenset[str] = frozenset(),
     ):
         if store is None:
             from agentloom_runtime.session import store as default_store
@@ -114,6 +118,18 @@ class SessionService:
         self.audit = audit
         self.store = store
         self._embed_query = embed_query
+        self.guarded_agents = frozenset(agent.casefold() for agent in guarded_agents)
+
+    def _guarded(self, agent: str) -> bool:
+        return "*" in self.guarded_agents or agent.casefold() in self.guarded_agents
+
+    def _checkpoint_capabilities(self, agent_id: str) -> dict[str, Any]:
+        try:
+            ready = self.store.checkpoint_storage_ready() is True
+        except Exception:  # The capability endpoint must not disclose database connection details.
+            ready = False
+        return {"agent_id": agent_id, "service": True, "storage": ready, "enabled": True,
+                "required": self._guarded(agent_id), "protocol": 2}
 
     def embed(self, query: str, model: Optional[str]) -> Optional[list[float]]:
         """Query embedding on the service, so clients need no embedding key.
@@ -148,6 +164,15 @@ class SessionService:
             if op in STAMPED_OPERATIONS:
                 call_args["source_token_id"] = principal.token_id
             fn = self._authorize(principal, op, call_args)
+            if op == "checkpoint":
+                # Strict policy belongs to the target session, even for an admin caller.
+                owner = self._owner(session_id) if principal.is_admin else principal.agent_id
+                if owner and self._guarded(owner) and (
+                    call_args.get("check_previous") is not True or not call_args.get("event_id")
+                    or not call_args.get("occurred_at") or "expected_checkpoint_id" not in call_args
+                ):
+                    raise Denied(HTTPStatus.BAD_REQUEST, "checkpoint_protocol_required",
+                                 "This agent requires an event ID, original time and observed predecessor.")
             value = fn(**call_args)
             value = self._filter(principal, op, value)
             body = {"ok": True, "result": codec.encode_result(op, value)}
@@ -195,6 +220,10 @@ class SessionService:
             raise Denied(HTTPStatus.FORBIDDEN, "not_your_session")
 
     def _authorize(self, principal: Principal, op: str, args: dict[str, Any]) -> Callable[..., Any]:
+        if op == "checkpoint_capabilities":
+            if not principal.is_admin or not args.get("agent_id"):
+                args["agent_id"] = principal.agent_id
+            return self._checkpoint_capabilities
         fn = getattr(self.store, op)
         if op == "search_archive":
             # Transport-only flag: the client skipped local embedding.
@@ -319,6 +348,8 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser = argparse.ArgumentParser(prog="agentloom-session-service", description=__doc__.split("\n\n")[0])
     parser.add_argument("--host", default="127.0.0.1", help="bind address (default 127.0.0.1)")
     parser.add_argument("--port", type=int, default=8791)
+    parser.add_argument("--guarded-agent", action="append", default=[],
+                        help="require guarded checkpoints for this agent (repeatable, '*' for all)")
     args = parser.parse_args(argv)
     load_env()
     from agentloom_runtime.db import get_database_settings
@@ -328,7 +359,8 @@ def main(argv: Optional[list[str]] = None) -> int:
               "SQLite store is single-user. Set AGENTLOOM_DB_* (or DATABASE_URL=mysql://...).",
               file=sys.stderr)
         return 2
-    server = serve(SessionService(DbTokenStore(), DbAuditSink()), args.host, args.port)
+    server = serve(SessionService(DbTokenStore(), DbAuditSink(), guarded_agents=frozenset(args.guarded_agent)),
+                   args.host, args.port)
     print(f"agentloom-session-service listening on http://{args.host}:{args.port}", file=sys.stderr)
     try:
         server.serve_forever()

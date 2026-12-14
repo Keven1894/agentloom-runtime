@@ -13,7 +13,10 @@ from __future__ import annotations
 
 import os
 import time
+import uuid
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
+from threading import Barrier
 
 import pytest
 
@@ -99,6 +102,63 @@ def test_checkpoint_resume_and_age(backend):
     assert _updated_at(session.session_id) > created_updated, "a checkpoint moves updated_at"
     age = store.hours_since_last_checkpoint(session.session_id)
     assert age is not None and 0 <= age < 0.1
+
+
+def _event(previous, *, event_id=None, occurred_at="2026-12-13T15:00:00+00:00"):
+    return {"event_id": event_id or str(uuid.uuid4()), "occurred_at": occurred_at,
+            "check_previous": True, "expected_checkpoint_id": previous}
+
+
+def test_concurrent_checkpoints_keep_one_current_result_and_the_other_in_history(backend):
+    session, _ = _open()
+    initial = store.checkpoint(session.session_id, next_action="before concurrent writers", decisions=["baseline"])
+    barrier = Barrier(2)
+
+    def write(action, occurred_at, host):
+        barrier.wait(timeout=5)
+        return store.checkpoint(session.session_id, next_action=action, decisions=[action], host=host,
+                                **_event(initial, occurred_at=occurred_at))
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        a = pool.submit(write, "device A", "2026-12-13T15:00:00+00:00", HOST_A)
+        b = pool.submit(write, "device B", "2026-12-12T15:00:00+00:00", HOST_B)
+        ids = {a.result(timeout=10), b.result(timeout=10)}
+
+    current = store.resume(A, OP, WS, peek=True).checkpoint
+    history = store.list_checkpoints(session.session_id, include_history=True)
+    assert {row["checkpoint_id"] for row in history} == ids | {initial}
+    stale = next(row for row in history if row["checkpoint_id"] == (ids - {current["checkpoint_id"]}).pop())
+    assert stale["payload"]["checkpoint_event"]["historical"] is True
+    assert stale["payload"]["checkpoint_event"]["observed_checkpoint_id"] == current["checkpoint_id"]
+    assert [row["decision"] for row in store.list_decisions(session.session_id)].count(stale["next_action"]) == 0
+
+
+def test_stale_checkpoint_and_its_retry_do_not_change_progress_or_host_activity(backend):
+    session, _ = _open()
+    winner = store.checkpoint(session.session_id, next_action="current", **_event(None))
+    before = store.get_session(session.session_id).to_dict()
+    args = _event(None)
+    stale = store.checkpoint(session.session_id, next_action="offline", host=HOST_B, **args)
+    assert store.checkpoint(session.session_id, next_action="offline", host=HOST_B, **args) == stale
+    with pytest.raises(ValueError, match="different body"):
+        store.checkpoint(session.session_id, next_action="changed", host=HOST_B, **args)
+    assert store.get_session(session.session_id).to_dict() == before
+    assert all(row["host"] != HOST_B.host_hint for row in store.live_hosts(session.session_id))
+    assert [row["checkpoint_id"] for row in store.list_checkpoints(session.session_id)] == [winner]
+    assert len(store.list_checkpoints(session.session_id, include_history=True)) == 2
+    assert store.close_session(session.session_id)
+    store.checkpoint(session.session_id, next_action="late", host=HOST_B, **_event(winner))
+    assert store.get_session(session.session_id).status == "closed"
+    assert store.list_checkpoints(session.session_id)[0]["checkpoint_id"] == winner
+
+
+def test_guarded_checkpoint_requires_an_explicit_predecessor(backend):
+    session, _ = _open()
+    args = _event(None)
+    args.pop("expected_checkpoint_id")
+    with pytest.raises(ValueError, match="observed predecessor"):
+        store.checkpoint(session.session_id, **args)
+    assert store.list_checkpoints(session.session_id) == []
 
 
 def test_park_and_resume_fall_back_to_the_most_recently_parked(backend):
@@ -243,6 +303,19 @@ def test_revoking_a_token_does_not_hide_its_checkpoints(backend):
     provenance, text = _provenance()
     assert provenance == {"source": "device:laptop-a", "revoked": True}
     assert "recorded on: laptop-a (token revoked)" in text and "carry on" in text
+
+
+def test_retry_with_rotated_token_preserves_original_provenance(backend):
+    session, _ = _open()
+    _add_token(backend, "tok-original", A, "device:original")
+    _add_token(backend, "tok-rotated", A, "device:rotated")
+    args = _event(None)
+    first = store.checkpoint(session.session_id, source_token_id="tok-original", **args)
+    _revoke_token(backend, "tok-original")
+    assert store.checkpoint(session.session_id, source_token_id="tok-rotated", **args) == first
+    assert _provenance()[0] == {"source": "device:original", "revoked": True}
+    legacy = store.checkpoint(session.session_id, next_action="legacy advances in compatibility mode")
+    assert store.resume(A, OP, WS, peek=True).checkpoint["checkpoint_id"] == legacy
 
 
 def test_the_newest_checkpoint_decides_which_device_is_shown(backend):

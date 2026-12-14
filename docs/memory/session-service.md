@@ -48,7 +48,7 @@ Session memory is advisory to the agent's work; authorization is not.
 
 | Situation | Behavior |
 |---|---|
-| Service unreachable | Commands warn and exit 0. `checkpoint` writes the resume point to a local **spool**; `agentloom-session spool flush` replays it when the service is back. The spool stores the identity and lane, not a session id, because only the service can resolve the session. |
+| Service unreachable | Guarded checkpoint attempts are retained in the local spool. Once the service returns, `agentloom-session spool flush` can replay entries with a verified original session and predecessor. Older or unbound drafts stay available for review. |
 | Token missing, unknown, expired or revoked | 401. The client stops (exit 1). The reason is recorded in the audit trail, not returned to the caller. |
 | Operation outside the token's scope | 403. The client stops (exit 1). |
 | Audit write fails | The call still completes; a warning goes to stderr. |
@@ -58,7 +58,7 @@ Session memory is advisory to the agent's work; authorization is not.
 | Kind | Operations | Rule for an `agent` token |
 |---|---|---|
 | identity | `open_session`, `resume`, `search_sessions` | The agent id is replaced with the token's agent. Forking from another agent's session is refused. |
-| session | `checkpoint`, `list_checkpoints`, `list_decisions`, `park_session`, `close_session`, `set_session_title`, `get_session_lineage`, `hours_since_last_checkpoint`, `live_hosts`, `get_session` | The session must belong to the token's agent. An unknown id and someone else's id get the same 403, so existence is not confirmed. |
+| session | `checkpoint`, `list_checkpoints`, `list_decisions`, `park_session`, `close_session`, `set_session_title`, `get_session_lineage`, `hours_since_last_checkpoint`, `live_hosts`, `get_session`, `get_checkpoint` | The session must belong to the token's agent. An unknown id and someone else's id get the same 403, so existence is not confirmed. |
 | workspace | `resolve_workspace_key`, `list_workspace_aliases`, `get_workspace_session_tree` | Read-only; the tree is pruned to the agent's own sessions. |
 | upload | `store_transcript` | Written as the token's agent, into its own session. Transcripts are redacted on the client before upload. |
 | archive | `list_transcripts`, `count_transcripts`, `load_transcript`, `search_archive` | Filtered to the token's agent. Archive chunks carry no agent column, so search scopes through the owning transcript, and a scoped search always uses the scan rather than the channel search. |
@@ -80,6 +80,49 @@ lexically. Clients need no embedding API key.
 Transcripts are redacted on the client before upload, and the redactor knows this
 service's token format (`als_<token_id>_<secret>`). A token pasted into a
 conversation is stored as `[redacted:session-token]`.
+
+## Guarded checkpoints
+
+A guarded checkpoint sends a stable event UUID, an offset-aware occurrence
+time, and the observed checkpoint ID. An explicit null predecessor records
+a verified empty session. An omitted predecessor is unknown. The service
+serializes competing events against the session row. A late event remains
+visible as historical conflict and leaves the current progress and activity
+unchanged. Retrying an exact body returns the original checkpoint ID and
+preserves the first writing credential's provenance.
+
+The CLI discovers support through the authenticated
+`checkpoint_capabilities` operation. The response distinguishes service
+support, feature availability, database readiness and the agent's strict
+write policy. The CLI provides the client side of that contract. A compatible
+service accepts both protocols by default. A client that needs an intentional
+online compatibility write to an older service uses `--legacy-checkpoint`.
+Check compatibility explicitly before relying on a version number.
+
+Upgrade the service and apply its existing provenance migration before
+rolling out guarded clients. After clients and pending queues have been
+checked, require guarded writes using `--guarded-agent AGENT`. The flag
+may be repeated. Use `--guarded-agent '*'` to require the protocol for all
+agents. It applies even to admins writing another agent's session. Existing
+direct database clients bypass HTTP policy. Retire or upgrade those writers
+before enabling strict mode for their sessions. Upgraded local clients can
+use the same event rules directly on SQLite or MySQL.
+
+A normal CLI resume retains its observed head locally for the same service,
+agent, operator, workspace, and lane. A peek leaves that cache untouched.
+Sends are journaled before transmission. Replays use the pinned original
+session and follow recorded predecessor links. Changing the service URL,
+replacing the session, or lacking a verified observation leaves the entry
+for review. An authentication failure preserves the queued event. Review
+the original draft and author a fresh checkpoint against the current head
+when appropriate.
+
+Inspect conflicts with `agentloom-session checkpoints --include-history` or
+`session_get_checkpoint` with a session UUID and `include_history: true`.
+To record a completed Git push in a handoff, pass the confirmed full current
+commit ID via `checkpoint --published-head COMMIT`. A clean worktree by
+itself leaves publication unknown. A dirty worktree reports unpublished
+changes.
 
 ## Which device wrote a checkpoint
 
