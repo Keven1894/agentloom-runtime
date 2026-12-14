@@ -20,7 +20,7 @@ import sys
 import uuid
 import zlib
 from dataclasses import asdict, dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
 from functools import lru_cache
 from typing import Any, Optional
 
@@ -115,6 +115,7 @@ _CHECKPOINT_COLUMNS = (
     "vcs_head, vcs_branch, vcs_status_summary, open_plan_path, next_action, "
     "decisions_json, transcript_citations_json, payload_json"
 )
+_UNOBSERVED = object()
 
 
 def _as_json(value: Any) -> Optional[str]:
@@ -327,7 +328,7 @@ def _host_row(row: Any) -> dict[str, Any]:
     }
 
 
-def _touch_host(conn: Any, session_id: str, host: HostContext) -> None:
+def _touch_host(conn: Any, session_id: str, host: HostContext, *, commit: bool = True) -> None:
     """Record that this machine is active in this session, as of now.
 
     ``last_seen_at`` is written explicitly rather than by ON UPDATE, so a row
@@ -344,7 +345,8 @@ def _touch_host(conn: Any, session_id: str, host: HostContext) -> None:
         """,
         [session_id, host.host_hint, host.ide_hint],
     )
-    conn.commit()
+    if commit:
+        conn.commit()
 
 
 def _live_hosts(
@@ -556,11 +558,7 @@ def open_session(
             return SessionRecord.from_row(existing), False
 
         if parent_session_id and not fork_checkpoint_id:
-            cp_row = conn.execute(
-                "SELECT checkpoint_id FROM session_checkpoints "
-                "WHERE session_id = ? ORDER BY created_at DESC LIMIT 1",
-                [parent_session_id],
-            ).fetchone()
+            cp_row = _latest_checkpoint(conn, parent_session_id)
             if cp_row:
                 fork_checkpoint_id = cp_row["checkpoint_id"]
             if not fork_reason:
@@ -637,6 +635,11 @@ def checkpoint(
     payload: Optional[dict[str, Any]] = None,
     host: Optional[HostContext] = None,
     source_token_id: Optional[str] = None,
+    *,
+    event_id: Optional[str] = None,
+    occurred_at: Optional[str] = None,
+    expected_checkpoint_id: Optional[str] | object = _UNOBSERVED,
+    check_previous: bool = False,
 ) -> str:
     """Record a resume point for a session. Returns the checkpoint id.
 
@@ -645,11 +648,74 @@ def checkpoint(
     talks to the database directly leaves it ``None``. The column is part of the statement only
     when a value is given, so a database that has not been migrated yet still accepts every
     other writer.
+
+    Guarded events carry a UUID, an offset-aware occurrence time and the observed predecessor.
+    Explicit ``None`` means the session had no checkpoint. An omitted predecessor does not
+    qualify as an observation. A stale event is retained in history without moving progress.
     """
-    checkpoint_id = str(uuid.uuid4())
+    guarded = (check_previous or event_id is not None or occurred_at is not None
+               or expected_checkpoint_id is not _UNOBSERVED)
+    digest = None
+    if guarded:
+        if (check_previous is not True or not isinstance(event_id, str)
+                or not isinstance(occurred_at, str) or expected_checkpoint_id is _UNOBSERVED):
+            raise ValueError("a guarded checkpoint needs an event ID, time and observed predecessor")
+        checkpoint_id = str(uuid.UUID(event_id))
+        if datetime.fromisoformat(occurred_at.replace("Z", "+00:00")).tzinfo is None:
+            raise ValueError("occurred_at must include a timezone")
+        if expected_checkpoint_id is not None and not isinstance(expected_checkpoint_id, str):
+            raise ValueError("expected_checkpoint_id must be a checkpoint ID or null")
+        # The writer's current credential is transport metadata. A repeat with a
+        # rotated credential must return the original event and its original source.
+        body = dict(session_id=session_id, next_action=next_action, open_plan_path=open_plan_path,
+                    vcs_head=vcs_head, vcs_branch=vcs_branch, vcs_status_summary=vcs_status_summary,
+                    decisions=decisions, transcript_citations=transcript_citations, payload=payload,
+                    host=asdict(host) if host else None, occurred_at=occurred_at,
+                    expected_checkpoint_id=expected_checkpoint_id, check_previous=check_previous)
+        digest = hashlib.sha256(json.dumps(body, sort_keys=True, ensure_ascii=False,
+                                          separators=(",", ":"), default=str).encode()).hexdigest()
+    else:
+        checkpoint_id = str(uuid.uuid4())
+    if payload is not None and "checkpoint_event" in payload:
+        raise ValueError("checkpoint_event is reserved metadata")
+
     stamp, mark = (", source_token_id", ", ?") if source_token_id else ("", "")
     conn = connect()
     try:
+        dialect = sql.of(conn)
+        if dialect == sql.SQLITE:
+            conn.execute("BEGIN IMMEDIATE")
+        lock = " FOR UPDATE" if dialect == sql.MYSQL else ""
+        session = conn.execute("SELECT status FROM agent_sessions WHERE session_id = ?" + lock,
+                               [session_id]).fetchone()
+        if session is None:
+            raise ValueError("unknown session")
+        if guarded:
+            existing = conn.execute(
+                "SELECT checkpoint_id, session_id, payload_json FROM session_checkpoints WHERE checkpoint_id = ?",
+                [checkpoint_id],
+            ).fetchone()
+            if existing:
+                if existing["session_id"] != session_id or _checkpoint_event(existing).get("body_sha256") != digest:
+                    raise ValueError("checkpoint event ID was already used for a different body")
+                conn.rollback()
+                return checkpoint_id
+
+        previous = _latest_checkpoint(conn, session_id)
+        previous_id = previous["checkpoint_id"] if previous else None
+        previous_event = _checkpoint_event(previous)
+        historical = guarded and (expected_checkpoint_id != previous_id or session["status"] != "open")
+        if guarded or previous_event:
+            payload = dict(payload or {})
+            payload["checkpoint_event"] = {
+                "event_id": checkpoint_id,
+                "occurred_at": occurred_at or datetime.now(timezone.utc).isoformat(),
+                "expected_checkpoint_id": expected_checkpoint_id if guarded else None,
+                "observed_checkpoint_id": previous_id,
+                "historical": historical,
+                "sequence": previous_event.get("sequence", 0) + 1,
+                "body_sha256": digest,
+            }
         conn.execute(
             f"""
             INSERT INTO session_checkpoints
@@ -675,15 +741,16 @@ def checkpoint(
                 *([source_token_id] if source_token_id else []),
             ],
         )
-        now = sql.now(sql.of(conn))
-        conn.execute(
-            f"UPDATE agent_sessions SET last_checkpoint_at = {now}, updated_at = {now} "
-            "WHERE session_id = ?",
-            [session_id],
-        )
+        if not historical:
+            now = sql.now(dialect)
+            conn.execute(
+                f"UPDATE agent_sessions SET last_checkpoint_at = {now}, updated_at = {now} "
+                "WHERE session_id = ?",
+                [session_id],
+            )
+            if host:
+                _touch_host(conn, session_id, host, commit=False)
         conn.commit()
-        if host:
-            _touch_host(conn, session_id, host)
         return checkpoint_id
     except Exception:
         conn.rollback()
@@ -741,13 +808,53 @@ def _checkpoint_from_row(row: Any) -> dict[str, Any]:
     }
 
 
-def list_checkpoints(session_id: str, limit: int = 10) -> list[dict[str, Any]]:
+def _checkpoint_event(row: Any) -> dict[str, Any]:
+    payload = _from_json(row["payload_json"]) if row is not None else None
+    event = payload.get("checkpoint_event") if isinstance(payload, dict) else None
+    return event if isinstance(event, dict) and event.get("event_id") == row["checkpoint_id"] else {}
+
+
+def _event_value(conn: Any, field: str) -> str:
+    mysql = sql.of(conn) == sql.MYSQL
+    payload = "payload_json" if mysql else "CASE WHEN JSON_VALID(payload_json) THEN payload_json END"
+
+    def read(key: str) -> str:
+        value = f"JSON_EXTRACT({payload}, '$.checkpoint_event.{key}')"
+        return f"JSON_UNQUOTE({value})" if mysql else value
+
+    return f"CASE WHEN {read('event_id')} = checkpoint_id THEN {read(field)} END"
+
+
+def _current_checkpoint_filter(conn: Any) -> str:
+    historical = _event_value(conn, "historical")
+    return (f"COALESCE({historical}, 'false') != 'true'" if sql.of(conn) == sql.MYSQL
+            else f"COALESCE({historical}, 0) != 1")
+
+
+def _checkpoint_order(conn: Any) -> str:
+    value = _event_value(conn, "sequence")
+    cast_type = "UNSIGNED" if sql.of(conn) == sql.MYSQL else "INTEGER"
+    return f"COALESCE(CAST(({value}) AS {cast_type}), 0) DESC, created_at DESC, checkpoint_id DESC"
+
+
+def _latest_checkpoint(conn: Any, session_id: str) -> Any:
+    return conn.execute(
+        f"SELECT {_CHECKPOINT_COLUMNS} FROM session_checkpoints WHERE session_id = ? "
+        f"AND {_current_checkpoint_filter(conn)} ORDER BY {_checkpoint_order(conn)} LIMIT 1",
+        [session_id],
+    ).fetchone()
+
+
+def list_checkpoints(session_id: str, limit: int = 10, *, include_history: bool = False) -> list[dict[str, Any]]:
+    """List progress checkpoints, or include historical conflicts for reconciliation."""
     conn = connect()
     try:
+        current_only = "" if include_history else f" AND {_current_checkpoint_filter(conn)}"
+        order = "created_at DESC, checkpoint_id DESC" if include_history else _checkpoint_order(conn)
         rows = conn.execute(
             f"""
             SELECT {_CHECKPOINT_COLUMNS} FROM session_checkpoints
-            WHERE session_id = ? ORDER BY created_at DESC, checkpoint_id DESC LIMIT ?
+            WHERE session_id = ?{current_only} ORDER BY {order} LIMIT ?
             """,
             [session_id, int(limit)],
         ).fetchall()
@@ -954,7 +1061,7 @@ def hours_since_last_checkpoint(session_id: str) -> Optional[float]:
         row = conn.execute(
             f"""
             SELECT {sql.minutes_since(sql.of(conn), "MAX(created_at)")} AS age_minutes
-            FROM session_checkpoints WHERE session_id = ?
+            FROM session_checkpoints WHERE session_id = ? AND {_current_checkpoint_filter(conn)}
             """,
             [session_id],
         ).fetchone()
@@ -997,6 +1104,7 @@ def list_decisions(
             SELECT checkpoint_id, session_id, created_at, host_hint, decisions_json, payload_json
             FROM session_checkpoints
             WHERE session_id IN ({placeholders})
+              AND {_current_checkpoint_filter(conn)}
               AND (decisions_json IS NOT NULL OR payload_json LIKE '%supersedes%')
             ORDER BY created_at DESC, checkpoint_id DESC
             LIMIT ?
@@ -1069,13 +1177,7 @@ def resume(
             return None
 
         session = SessionRecord.from_row(row)
-        latest = conn.execute(
-            f"""
-            SELECT {_CHECKPOINT_COLUMNS} FROM session_checkpoints
-            WHERE session_id = ? ORDER BY created_at DESC, checkpoint_id DESC LIMIT 1
-            """,
-            [session.session_id],
-        ).fetchone()
+        latest = _latest_checkpoint(conn, session.session_id)
 
         # Read liveness before recording our own, or this host shows up as its
         # own company on the very first resume.
