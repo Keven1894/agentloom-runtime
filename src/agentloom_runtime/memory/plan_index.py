@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import threading
+from collections.abc import Iterable
 from typing import Any
 
 import numpy as np
@@ -12,6 +13,7 @@ import numpy as np
 from agentloom_runtime.memory.sync import embeddings_sync_mtime
 from agentloom_runtime.memory.embedding_provider import get_embedding_model
 from agentloom_runtime.memory.connection import connect
+from agentloom_runtime.memory.release_reader import current_owner_release, release_rows, released_query_vector
 
 logger = logging.getLogger("agentloom-runtime.memory.plan_index")
 
@@ -48,7 +50,10 @@ def _load_matrix(model: str) -> tuple[np.ndarray, list[dict[str, Any]]]:
         ).fetchall()
     finally:
         conn.close()
+    return _matrix_from_rows(rows)
 
+
+def _matrix_from_rows(rows: Iterable[dict[str, Any]]) -> tuple[np.ndarray, list[dict[str, Any]]]:
     meta: list[dict[str, Any]] = []
     vectors: list[list[float]] = []
     for row in rows:
@@ -127,12 +132,21 @@ def search_plan_chunks_by_vector(
     model: str | None = None,
 ) -> list[tuple[dict[str, Any], float]]:
     """Return (meta, cosine score) sorted by score descending."""
-    matrix, meta = _ensure_matrix(model)
+    release = current_owner_release()
+    if release is not None:
+        manifest = release.manifest()
+        if manifest is None or (model is not None and manifest["model"] != model):
+            return []
+        matrix, meta = _matrix_from_rows(release_rows(release, "plans"))
+    else:
+        matrix, meta = _ensure_matrix(model)
     if matrix.size == 0 or not meta:
         return []
 
     filters = filters or {}
     q = np.array(query_vec, dtype=np.float32)
+    if release is not None and q.shape != (matrix.shape[1],):
+        return []
     q /= np.linalg.norm(q) + 1e-9
     scores = matrix @ q
 
@@ -149,3 +163,29 @@ def search_plan_chunks_by_vector(
         if len(results) >= limit:
             break
     return results
+
+
+def search_published_plans(
+    query: str, *, limit: int = 5, filters: dict[str, str | None] | None = None,
+) -> list[dict[str, Any]]:
+    """Search the pinned plan release with a lexical path for vector-disabled catalogs."""
+    release = current_owner_release()
+    query = query.strip()
+    if release is None or not query:
+        return []
+    vector = released_query_vector(query)
+    if vector:
+        hits = search_plan_chunks_by_vector(vector, limit=limit, min_score=0.05, filters=filters)
+        if hits:
+            return [{**item, "score": score, "search_mode": "vector-index"} for item, score in hits]
+    words = set(query.lower().split())
+    results = []
+    for row in release_rows(release, "plans"):
+        if not _matches_filters(row, filters or {}):
+            continue
+        text = ((row.get("title") or "") + " " + (row.get("content") or "")).lower()
+        score = sum(word in text for word in words) / len(words)
+        if score:
+            row.pop("embedding", None)
+            results.append({**row, "score": score, "search_mode": "keyword"})
+    return sorted(results, key=lambda row: (-row["score"], row["id"]))[:limit]

@@ -13,7 +13,9 @@ from typing import Any
 from agentloom_runtime.db import dialect
 from agentloom_runtime.kg.store_owner import check_owner
 from agentloom_runtime.memory.release_preview import LAYERS, SHA256, ReleaseCandidate
-from agentloom_runtime.memory.release_validation import CandidateError, release_digest, validate_candidate_ids
+from agentloom_runtime.memory.release_validation import (
+    CandidateError, checked_release_vector, release_digest, validate_candidate_ids,
+)
 
 _VISIBLE = (
     "v.rejected_reason IS NULL AND NOT EXISTS ("
@@ -56,17 +58,6 @@ class ReleaseRead:
         return self.store._visible_rows(self.state, layer)
 
 
-def _checked_vector(vector: Any, dimensions: int) -> list[float]:
-    if not isinstance(vector, list) or len(vector) != dimensions:
-        raise CandidateError("Release vector has the wrong dimension")
-    try:
-        if all(type(item) in (int, float) and math.isfinite(item) for item in vector):
-            return [float(item) for item in vector]
-    except OverflowError:
-        pass
-    raise CandidateError("Release vector must contain finite numbers")
-
-
 def _candidate_rows(
     candidate: ReleaseCandidate, vectors: Mapping[str, Mapping[str, list[float]]] | None,
 ) -> dict[tuple[str, str], ReleaseRow]:
@@ -84,7 +75,7 @@ def _candidate_rows(
             key = (layer, chunk.id)
             if key in result or expected.get(chunk.id) != (path, chunk.content_hash):
                 raise CandidateError(f"Release {layer} rows do not match the manifest")
-            vector = _checked_vector(supplied[chunk.id], manifest["dimensions"]) if vectors is not None else None
+            vector = checked_release_vector(supplied[chunk.id], manifest["dimensions"]) if vectors is not None else None
             payload = asdict(chunk)
             payload.pop("updated_at", None)
             if layer == "plans":
@@ -118,7 +109,7 @@ def _same_embedding(actual: list[float] | None, expected: list[float] | None) ->
     if expected is None:
         return actual is None
     try:
-        actual = _checked_vector(actual, len(expected))
+        actual = checked_release_vector(actual, len(expected))
     except CandidateError:
         return False
     # MySQL JSON can round a finite double when it serializes it.
@@ -194,6 +185,19 @@ class ReleaseStore:
 
     def pin(self, instance: str) -> ReleaseRead:
         return ReleaseRead(self, self.state(instance))
+
+    def require_publishable(self, candidate: ReleaseCandidate, expected: ReleaseState) -> None:
+        """Check source, permission, generation and coverage before provider work."""
+        manifest = candidate.manifest
+        instance = manifest["source"]["instance"]
+        _validate_instance(instance)
+        with self._connect() as conn:
+            current, source = _snapshot(conn, instance)
+            if current != expected or source not in (None, release_digest(manifest["source"])):
+                raise ReleaseConflict("Release state changed before vector preparation")
+            if not _scope_allowed(conn, instance, manifest["permission_fingerprint"]):
+                raise ReleaseConflict("Release permission was revoked")
+            _check_coverage(conn, current, candidate)
 
     def _visible_manifest(self, instance: str, release: str | None) -> dict[str, Any] | None:
         if release is None:

@@ -42,6 +42,7 @@ class ReleaseCandidate:
     documents: list[PlanChunk]
     graphs: dict[str, Any]
     approved_deletions: dict[str, list[str]]
+    embedding_approved_paths: frozenset[str]
 
 
 def _git(repo: Path, command: str, *args: str) -> bytes:
@@ -274,7 +275,7 @@ def build_release_candidate(repo: Path, commit: str, policy: dict[str, Any],
                  for layer in LAYERS},
     }
     return ReleaseCandidate(manifest, summary, {"knowledge": list(knowledge), "plans": list(plan_chunks)},
-                            list(documents), graph_documents, deletions)
+                            list(documents), graph_documents, deletions, frozenset(embedding_paths))
 
 
 def preview_release(repo: Path, commit: str, policy: dict[str, Any],

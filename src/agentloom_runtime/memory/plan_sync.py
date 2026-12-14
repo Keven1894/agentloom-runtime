@@ -381,6 +381,9 @@ def sync_plans(conn: Any, layout: PlanLayout, *, model: str, commit: bool = Fals
                no_embed: bool = False, limit: Optional[int] = None, mysql: Optional[bool] = None,
                embed: Any = None, registry: bool = False, log: Any = print) -> RebuildResult:
     """Bring ``plan_embeddings`` in line with the plans folder. Dry by default."""
+    if registry:
+        from agentloom_runtime.kg.store_owner import guard_legacy_catalog
+        guard_legacy_catalog(conn)
     chunks = collect_plan_chunks(layout)
     documents = collect_plan_documents(layout) if registry else []
     if limit:
@@ -391,6 +394,7 @@ def sync_plans(conn: Any, layout: PlanLayout, *, model: str, commit: bool = Fals
     result = rebuild(conn, PLAN_SPEC, chunks, model=model, commit=commit, reset=reset, no_embed=no_embed,
                      mysql=mysql, embed=embed, log=log)
     if registry:
+        guard_legacy_catalog(conn)
         missing = {c.id for c in result.diff.to_insert}
         write_registry(layout, documents, rollup_status(
             documents, {c.id: "pending" if (not commit and c.id in missing) else "embedded" for c in chunks}))

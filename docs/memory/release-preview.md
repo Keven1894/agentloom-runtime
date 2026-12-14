@@ -59,24 +59,54 @@ can leave the release unchanged. For publication, a later trusted publisher
 must independently verify the remote ref and its approval process before
 taking action on this manifest.
 
-## Experiment with release activation
+## Activate a reviewed release
 
 For a new or disposable SQLite or MySQL store, install the release tables with
 `agentloom-session init --group owner`. Run `agentloom-session init --group owner --status`
 to inspect the migration ledger. An older or partially initialized release
 schema requires a separate adoption review before applying this group.
 
-The Python storage API accepts the in-memory candidate from
-`build_release_candidate`. Use `ReleaseStore.state` to capture the expected
-release and generation. A trusted integration supplies the resolver for the
-policy's protected Git branch and an ancestry check. `ReleaseStore.publish`
-stores and reads back the candidate before switching the pointer. A stale
-checkout, revoked scope, conflicting publisher or incomplete readback leaves
-the prior pointer in place. The storage API uses no provider. Pass verified,
-model-matched vectors explicitly to store embeddings with the release.
+Keep the policy and the protected remote configuration under operator control.
+Fetch the approved objects into the local checkout before running the publisher.
+From the trusted runtime environment, run
 
-Capture `ReleaseStore.pin` once per request and use it for every layer. Pinned
-reads check current revocations on each access. Rollback quarantines the
-failed release and can restore an eligible predecessor. Use this API in an
-isolated reference store while the normal knowledge, skill and plan readers
-and legacy writer guards are being integrated.
+```sh
+python -m agentloom_runtime.memory.release_publisher \
+  --repo ./source --policy ./reviewed-policy.json \
+  --remote-url https://example.invalid/catalog.git --embedding-mode disabled
+```
+
+Use the same command for a manual run, scheduled reconciliation or a webhook
+wakeup. The publisher resolves the configured branch directly from the trusted
+remote and verifies ancestry using the local objects. Webhook payloads carry
+no authority over the target commit. A missing object or a changed head stops
+the candidate. Use the protected branch's actual HTTPS or SSH URL. For local
+rehearsals, a `file://` URL can name a bare test repository.
+
+- `disabled` publishes the catalog without vectors and performs lexical reads.
+- `reuse-only` publishes with verified vectors from the active release. A
+  missing or invalid vector blocks activation.
+- `scoped` reuses verified vectors and generates missing ones only from paths
+  listed in `embedding_approved_paths` with approved committed hashes. The
+  publisher checks all missing rows before calling the provider and checks
+  the head, permission and generation again before each batch.
+
+The publisher reports its candidate commit, changes and vector counts. The
+store reads the staged manifest and rows back before atomically switching the
+pointer. Repeating an unchanged publication uses the stored vectors. Tests
+and offline integrations can inject a trusted resolver and provider through
+`publish_release` without making network calls.
+
+Set `owner_release_store` on `team_tools` to enable versioned catalog reads.
+The owner's `memory/search_published` tool searches knowledge, skills and plans
+from one release. Team knowledge lookups retain their existing sharing limits.
+Supply `release_query_embed` only for deployments authorized to send queries
+to that provider. It receives the pinned model and can be called once per query
+per request. Lexical mode needs no provider.
+
+To integrate another authorized reader, open `owner_release_request` around
+the entire request. Pinned reads check current revocations on every access.
+Use `ReleaseStore.rollback` with the failed release's expected state to
+quarantine it and restore an eligible predecessor. Activate only after the
+version-aware readers are configured. Once activated, the legacy knowledge
+and plan embedding writers refuse writes even if rollback clears the pointer.
