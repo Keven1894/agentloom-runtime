@@ -1404,6 +1404,9 @@ def main(argv: Optional[list[str]] = None) -> int:
     if refused:
         print(f"agentloom-session: {refused}", file=sys.stderr)
         return 3
+    banner = session_modes.notice()
+    if banner and args.func.__name__ != "cmd_mcp":
+        print(f"agentloom-session: {banner}", file=sys.stderr)
     try:
         return int(args.func(args))
     except RemoteUnavailable as exc:

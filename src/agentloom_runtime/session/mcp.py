@@ -524,6 +524,9 @@ def handle_request(req: dict[str, Any]) -> Optional[dict[str, Any]]:
 
         try:
             output = handler(arguments)
+            banner = session_modes.notice()
+            if banner:  # incognito: say so in the answer the assistant reads
+                output = f"{banner}\n{output}"
             return {
                 "jsonrpc": "2.0",
                 "id": req_id,

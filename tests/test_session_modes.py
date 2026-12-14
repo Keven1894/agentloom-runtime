@@ -181,3 +181,59 @@ def test_mcp_workspace_pin(env):
     assert env.rec.calls[0][1]["workspace_key"] == "git.example/me/instance"
     call("session_get_checkpoint", {"workspace_key": "explicit/key"})
     assert env.rec.calls[1][1]["workspace_key"] == "explicit/key"
+
+
+# --------------------------------------------------------------------------- machine-wide switch
+
+def write_switch(mode, until=None, raw=None):
+    path = session_modes.switch_path()
+    path.write_text(raw if raw is not None else json.dumps({"mode": mode, "until": until}))
+    return path
+
+
+def test_switch_only_restricts(env):
+    write_switch("incognito")
+    assert session_modes.session_mode() == "incognito"
+    env.set(session_modes.MODE_ENV, "dormant")
+    assert session_modes.session_mode() == "dormant"  # the stricter of the two
+    env.set(session_modes.MODE_ENV, "active")
+    write_switch("active")
+    assert session_modes.session_mode() == "active"
+    env.set(session_modes.MODE_ENV, "incognito")
+    assert session_modes.session_mode() == "incognito"  # a switch cannot loosen the environment
+
+
+def test_switch_expires_and_fails_closed(env):
+    write_switch("dormant", until=1.0)
+    assert session_modes.session_mode() == "active"
+    write_switch("dormant", until=4102444800)
+    assert session_modes.session_mode() == "dormant"
+    write_switch(None, raw="{not json")
+    assert session_modes.session_mode() == "dormant"
+    assert "malformed" in session_modes.mode_source()
+    write_switch(None, raw='{"mode": "asleep"}')
+    assert session_modes.session_mode() == "dormant"
+    session_modes.switch_path().unlink()
+    assert session_modes.session_mode() == "active"
+
+
+def test_switch_takes_effect_on_a_running_mcp_server(env):
+    assert tools() != []
+    path = write_switch("dormant")
+    assert tools() == []
+    resp = call("session_get_checkpoint")
+    assert resp["result"]["isError"] is True and "loom sleep" in resp["result"]["content"][0]["text"]
+    assert env.rec.calls == []
+    path.unlink()
+    assert tools() != []
+
+
+def test_switch_incognito_banner_and_cli_refusal(env, capsys):
+    write_switch("incognito")
+    resp = call("session_get_checkpoint")
+    assert resp["result"]["content"][0]["text"].startswith("[session memory incognito: `loom incognito` switch")
+    assert env.rec.calls[0][1]["peek"] is True
+    assert cli.main(["checkpoint", "--next", "x"]) == 3
+    assert "loom incognito" in capsys.readouterr().err
+    assert cli.main(["resume"]) == 0
+    assert "session memory incognito" in capsys.readouterr().err

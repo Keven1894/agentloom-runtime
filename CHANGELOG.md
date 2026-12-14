@@ -3,6 +3,13 @@
 ## Unreleased
 
 ### Added
+- A machine-wide session switch: `~/.agentloom/session-switch.json`
+  (`AGENTLOOM_SWITCH_FILE` overrides the path) holding `{"mode": "incognito" |
+  "dormant", "until": <epoch seconds or null>}`. The effective mode is the stricter
+  of the switch and `AGENTLOOM_SESSION_MODE`; it is read on every check, so running
+  MCP servers follow it without a restart. Expired switches are ignored; malformed
+  ones count as `dormant`. While a session is not active, MCP tool answers and CLI
+  commands carry a one-line notice naming the switch.
 - `AGENTLOOM_SESSION_MODE` (`active` | `incognito` | `dormant`, unknown values fail
   closed to `dormant`) on the session CLI and MCP server. `incognito` reads only:
   write commands exit 3 without reaching the store, `resume` and
