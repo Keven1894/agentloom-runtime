@@ -63,6 +63,8 @@ Session memory is advisory to the agent's work; authorization is not.
 | upload | `store_transcript` | Written as the token's agent, into its own session. Transcripts are redacted on the client before upload. |
 | archive | `list_transcripts`, `count_transcripts`, `load_transcript`, `search_archive` | Filtered to the token's agent. Archive chunks carry no agent column, so search scopes through the owning transcript, and a scoped search always uses the scan rather than the channel search. |
 | archive record | `get_transcript_record` | The transcript must belong to the token's agent. |
+| explicit archive | `archive_transcript`, `get_transcript_search_state` | Upload is bound to the token's agent. Status requires ownership of the transcript ID. |
+| archive worker | `index_pending_transcripts` | Admin only. Consumes committed lexical index jobs without any embedding calls. |
 | admin | `add_workspace_alias`, `index_workspace`, `compact_embeddings`, `backfill_content_cjk` | Admin only. |
 
 An `admin` token may act on every session. Give it to the deployment operator,

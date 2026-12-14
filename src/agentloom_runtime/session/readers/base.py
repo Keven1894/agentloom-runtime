@@ -15,6 +15,8 @@ a conversation into a host's native UI.
 from __future__ import annotations
 
 import json
+import re
+import stat
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional, Protocol, runtime_checkable
@@ -63,6 +65,33 @@ class TranscriptReader(Protocol):
 
     def read(self, source: TranscriptSource) -> TranscriptDocument:
         """Parse one transcript into the normalized, redacted form."""
+
+
+@runtime_checkable
+class SelectedTranscriptReader(TranscriptReader, Protocol):
+    """Optional reader capability for archiving a verified source."""
+
+    def read_selected(
+        self, workspace: Path, ref: str, context: dict[str, Any] | None,
+    ) -> tuple[TranscriptSource, TranscriptDocument]:
+        """Read one explicitly selected transcript with verified workspace provenance."""
+
+
+def validate_ref(ref: str) -> None:
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}", ref):
+        raise ValueError("Expected a single host conversation ID.")
+
+
+def exact_source(host: str, ref: str, path: Path) -> TranscriptSource:
+    try:
+        if path.resolve(strict=True) != path:
+            raise ValueError("The selected transcript resolves outside its expected path.")
+        info = path.stat()
+    except (OSError, RuntimeError) as exc:
+        raise ValueError("The selected transcript is unavailable in the host store.") from exc
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink > 1:
+        raise ValueError("The selected transcript must be a regular file without hard-link aliases.")
+    return TranscriptSource(host, ref, path, info.st_mtime, info.st_size)
 
 
 def _render_value(value: Any) -> str:

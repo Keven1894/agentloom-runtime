@@ -372,6 +372,91 @@ def test_registered_readers_satisfy_the_protocol():
         assert get_reader(reader.host) is reader
 
 
+def test_cursor_selection_rejects_a_colliding_slug_and_a_symlink(tmp_path):
+    left = tmp_path / "a-b"
+    right = tmp_path / "a" / "b"
+    left.mkdir()
+    right.mkdir(parents=True)
+    ref = "same-ref"
+    root = tmp_path / "projects"
+    reader = CursorTranscriptReader(projects_root=root)
+    assert workspace_slug(left) == workspace_slug(right)
+    path = _write_transcript(root, workspace_slug(left), ref, _sample_lines())
+    context = {"conversation_id": ref, "workspace_roots": [str(left)], "transcript_path": str(path)}
+    assert reader.read_selected(left, ref, context)[1].turns[0].text == "Why?"
+    with pytest.raises(ValueError, match="different source workspace"):
+        reader.read_selected(right, ref, context)
+    with pytest.raises(ValueError, match="exactly one"):
+        reader.read_selected(left, ref, dict(context, workspace_roots=[str(left), str(right)]))
+    outside = tmp_path / "unrelated.jsonl"
+    path.rename(outside)
+    try:
+        path.symlink_to(outside)
+    except OSError:
+        pytest.skip("symlinks are unavailable")
+    with pytest.raises(ValueError, match="resolves outside"):
+        reader.read_selected(left, ref, context)
+
+
+def test_claude_selection_reads_only_the_matching_workspace(tmp_path):
+    left, right = tmp_path / "left" / "repo", tmp_path / "right" / "repo"
+    for workspace in (left, right):
+        workspace.mkdir(parents=True)
+    root = tmp_path / "projects"
+    ref = "same-ref"
+    reader = ClaudeCodeTranscriptReader(projects_root=root)
+    for workspace, body in ((left, "left only"), (right, "right only")):
+        _write_claude_transcript(root, project_slug(workspace), ref, [
+            {"type": "user", "sessionId": ref, "cwd": str(workspace), "message": {"content": body}},
+        ])
+    assert reader.read_selected(left, ref, None)[1].turns[0].text == "left only"
+    assert reader.read_selected(right, ref, None)[1].turns[0].text == "right only"
+    _write_claude_transcript(root, project_slug(left), ref, [
+        {"type": "user", "sessionId": ref, "cwd": str(right), "message": {"content": "wrong workspace"}},
+    ])
+    with pytest.raises(ValueError, match="different working directory"):
+        reader.read_selected(left, ref, None)
+    with pytest.raises(ValueError, match="single host conversation ID"):
+        reader.read_selected(left, "../same-ref", None)
+
+
+def test_archive_cli_uploads_only_the_redacted_selection(monkeypatch, tmp_path, capsys):
+    from agentloom_runtime.session import cli, store
+
+    workspace = tmp_path / "repo"
+    workspace.mkdir()
+    root = tmp_path / "projects"
+    ref = "selected"
+    reader = ClaudeCodeTranscriptReader(projects_root=root)
+    monkeypatch.setattr(cli, "get_reader", lambda host: reader)
+    monkeypatch.delenv("AGENTLOOM_SESSION_URL", raising=False)
+    monkeypatch.setattr(cli, "_identity", lambda args: ("agent", "operator", "memory-workspace"))
+    fake = "sk-abcdefghijklmnopqrstuvwxyz123456"
+    _write_claude_transcript(root, project_slug(workspace), ref, [
+        {"type": "ai-title", "aiTitle": f"Synthetic title {fake}"},
+        {"type": "user", "sessionId": ref, "cwd": str(workspace), "message": {"content": f"Synthetic {fake}"}},
+    ])
+    _write_claude_transcript(root, project_slug(workspace), "other", _claude_lines())
+    sent = []
+
+    def archive(**kwargs):
+        sent.append(kwargs)
+        return {"transcript_id": "test-id", "archive_state": "stored", "search_state": "pending"}
+
+    monkeypatch.setattr(store, "archive_transcript", archive)
+    with pytest.raises(SystemExit) as exit_info:
+        cli.main(["archive", "--all"])
+    assert exit_info.value.code == 2 and sent == []
+    capsys.readouterr()
+    args = ["archive", "--host", "claude-code", "--ref", ref, "--source-path", str(workspace), "--json"]
+    assert cli.main(args) == 0
+    assert json.loads(capsys.readouterr().out)["redactions"] == 2
+    uploaded, = sent
+    assert uploaded["workspace_key"] == "memory-workspace"
+    assert uploaded["doc"].source_ref == ref
+    assert fake not in json.dumps(uploaded["doc"].to_dict())
+
+
 def test_readers_never_open_host_storage_for_writing():
     """A reader that writes can corrupt someone's editor. None may."""
     package = Path(__file__).resolve().parents[1] / "src" / "agentloom_runtime" / "session" / "readers"

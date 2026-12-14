@@ -90,6 +90,18 @@ def test_mcp_session_search_dispatch():
         assert "ref-abc" in text
         assert "decided to use MySQL" in text
         assert "session_get_context" in text
+        assert '"transcript_id"' in text
+
+
+def test_mcp_archive_status_is_a_separate_read():
+    with patch("agentloom_runtime.session.store.get_transcript_search_state", autospec=True, return_value="pending") as read:
+        response = handle_request({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {
+            "name": "session_get_archive_status", "arguments": {"transcript_id": "stored-id"},
+        }})
+    read.assert_called_once_with("stored-id")
+    assert json.loads(response["result"]["content"][0]["text"]) == {
+        "transcript_id": "stored-id", "search_state": "pending",
+    }
 
 
 def test_mcp_session_get_context_dispatch():

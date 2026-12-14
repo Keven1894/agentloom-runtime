@@ -46,9 +46,10 @@
   a unique prefix works as before, an ambiguous prefix (two files with one number) is refused, with the matching names,
   before any ledger or DDL. No existing script or checksum changed. Details: `docs/memory/migration-preflight.md`.
 - **A transactional queue for derived index writes**
-  ([#45](https://github.com/Keven1894/agentloom-runtime/pull/45)). Optional and off by default: migration 027 (MySQL) and
-  0005 (SQLite) are in the new `events` group, which `agentloom-session init` does not apply unless asked
-  (`--group events`); it needs no session, task or message table. `memory.index_events` offers `enqueue` (a source
+  ([#45](https://github.com/Keven1894/agentloom-runtime/pull/45)). Migration 027 (MySQL) and 0005 (SQLite) are in the new
+  `events` group, which `agentloom-session init` does not apply unless asked (`--group events`); the queue needs no
+  session, task or message table. **Explicit transcript archives need it** (#47: they enqueue their lexical indexing in
+  the same transaction as the archive write); a deployment that only writes checkpoints does not. `memory.index_events` offers `enqueue` (a source
   fingerprint, inside the producer's own transaction), `process` (a bounded manual or scheduled run in which a worker
   prepares changes outside the queue transaction, then commits the derived rows and the receipt together after checking the
   revision, fingerprint and unexpired lease), `withdraw` (records the withdrawal, invalidates claims and removes derived rows
@@ -66,6 +67,14 @@
   `docs/memory/release-preview.md`.
 
 ### Changed
+- `agentloom-session checkpoint` and `checkpoint --auto` save summary state only.
+  `--no-archive` remains accepted for existing scripts. `--cite` records a reference
+  without importing a transcript, and `transcripts` in checkpoint JSON is now always
+  empty. Upgrade any client
+  that previously archived transcripts during checkpoints, or run it with `--no-archive`.
+- `agentloom-session archive` requires an IDE host, conversation ID and source workspace.
+  Explicit archives need the `events` migration and an updated service for remote writes.
+  Use `index-pending` and `archive-status` for lexical indexing and status.
 - **The checkpoint protocol of the session service is version 2** (#44; `SERVICE_VERSION`). A client that checks capabilities
   needs a service that answers `checkpoint_capabilities`; the service still accepts version-1 clients unless strict mode is
   enabled for their agent.

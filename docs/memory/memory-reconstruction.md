@@ -179,7 +179,9 @@ sequenceDiagram
     A->>A: derive (agent, operator, workspace_key)<br/>from the VCS remote
     A->>DB: open session
     A->>DB: checkpoint — next action, open plan,<br/>redacted working-tree state
-    A->>DB: archive transcript (redacted, compressed)
+    opt operator runs a separate archive command
+        A->>DB: archive transcript (redacted, compressed)
+    end
     end
 
     note over A: laptop closed.<br/>Nothing exported, nothing synced.

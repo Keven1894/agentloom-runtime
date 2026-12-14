@@ -30,6 +30,8 @@ class _RecordingConn:
 
     def execute(self, statement, params=()):
         self.statements.append((" ".join(statement.split()), list(params)))
+        if "information_schema.tables" in statement:
+            return _Cursor({"n": 0})
         return _Cursor(self.existing if statement.lstrip().upper().startswith("SELECT") else None)
 
     def commit(self):
@@ -64,7 +66,8 @@ def test_a_new_transcript_is_inserted_with_the_token_and_without_it_when_none_is
 
 
 def test_a_changed_transcript_records_the_latest_uploader(monkeypatch):
-    existing = {"transcript_id": "t-1", "content_sha256": "different", "title": "t", "title_source": "derived"}
+    existing = {"transcript_id": "t-1", "content_sha256": "different", "title": "t", "title_source": "derived",
+                "workspace_key": "w", "agent_id": "alice"}
     stamped, plain = _RecordingConn(existing), _RecordingConn(existing)
     _store(monkeypatch, stamped, source_token_id="tok-b")
     _store(monkeypatch, plain)
@@ -82,7 +85,7 @@ def test_an_unchanged_transcript_writes_nothing_new(monkeypatch):
     doc = TranscriptDocument(source_host="editor", source_ref="ref-1")
     body = json.dumps(doc.to_dict(), ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     conn = _RecordingConn({"transcript_id": "t-1", "content_sha256": hashlib.sha256(body).hexdigest(),
-                           "title": "t", "title_source": "derived"})
+                           "title": "t", "title_source": "derived", "workspace_key": "w", "agent_id": None})
     monkeypatch.setattr(store, "_archive_connect", lambda: conn)
     assert store.store_transcript(doc, "w", source_token_id="tok-c") == ("t-1", False)
     assert not any("session_transcripts" in s and s.startswith(("INSERT", "UPDATE")) for s, _ in conn.statements)

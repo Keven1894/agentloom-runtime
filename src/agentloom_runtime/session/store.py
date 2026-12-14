@@ -26,9 +26,11 @@ from typing import Any, Optional
 
 from agentloom_runtime.db import connect
 from agentloom_runtime.db import dialect as sql
+from agentloom_runtime.memory import index_events
 from agentloom_runtime.session.identity import DEFAULT_LANE, HostContext
 from agentloom_runtime.session.index import (
     ArchiveHit,
+    TranscriptChunk,
     apply_turn_overlay,
     chunk_document,
     cjk_runs,
@@ -42,6 +44,7 @@ from agentloom_runtime.session.transcript import TranscriptDocument
 
 __all__ = [
     "ArchiveHit",
+    "archive_transcript",
     "LanesUnavailableError",
     "ResumePack",
     "SessionInUseError",
@@ -69,6 +72,8 @@ __all__ = [
     "list_transcripts",
     "load_transcript",
     "get_transcript_record",
+    "get_transcript_search_state",
+    "index_pending_transcripts",
     "set_transcript_title",
     "set_transcript_presentation",
     "normalize_presentation",
@@ -1394,6 +1399,10 @@ class ArchiveUnavailableError(RuntimeError):
     """The transcript archive needs MySQL; the local SQLite store does not have it."""
 
 
+class TranscriptConflictError(RuntimeError):
+    """The archive already has this source reference under another identity."""
+
+
 def _archive_connect():
     conn = connect()
     if sql.of(conn) != sql.MYSQL:
@@ -1557,20 +1566,31 @@ def store_transcript(
     occurred_at: Any = None,
     source_token_id: Optional[str] = None,
 ) -> tuple[str, bool]:
-    """Archive a normalized transcript. Returns ``(transcript_id, changed)``.
+    """Archive a normalized transcript using the legacy ``(id, changed)`` receipt."""
+    transcript_id, changed, _ = _store_transcript(
+        doc, workspace_key, session_id, agent_id, operator_id, occurred_at, source_token_id, require_queue=False,
+    )
+    return transcript_id, changed
 
-    ``source_token_id`` is the id of the service token that uploaded it (see :func:`checkpoint`);
-    a re-upload with a changed body records the latest uploader, an unchanged body writes nothing.
 
-    Conversations grow while they happen, so re-archiving is expected and
-    updates the existing row for that ``(source_host, source_ref)``. An
-    unchanged body is detected by hash and skips the blob write, which keeps
-    repeated archiving cheap enough to run on every checkpoint.
+def archive_transcript(
+    doc: TranscriptDocument, workspace_key: str, agent_id: str,
+    operator_id: Optional[str] = None, occurred_at: Any = None, source_token_id: Optional[str] = None,
+) -> dict[str, Any]:
+    """Commit one explicit archive and its lexical indexing event together."""
+    if not agent_id or not doc.turns:
+        raise ValueError("Archiving requires an agent identity and a readable conversation.")
+    transcript_id, changed, search_state = _store_transcript(
+        doc, workspace_key, None, agent_id, operator_id, occurred_at, source_token_id, require_queue=True,
+    )
+    return {"transcript_id": transcript_id, "archive_state": "stored" if changed else "unchanged",
+            "search_state": search_state}
 
-    ``occurred_at`` is when the host last wrote the conversation (file mtime).
-    That is what the listing date is. Without it, a bulk import stamps every
-    row with the same ingest second.
-    """
+
+def _store_transcript(
+    doc: TranscriptDocument, workspace_key: str, session_id: Optional[str], agent_id: Optional[str],
+    operator_id: Optional[str], occurred_at: Any, source_token_id: Optional[str], *, require_queue: bool,
+) -> tuple[str, bool, str]:
     body = json.dumps(doc.to_dict(), ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     digest = hashlib.sha256(body).hexdigest()
     compressed = zlib.compress(body, 6)
@@ -1581,27 +1601,32 @@ def store_transcript(
 
     conn = _archive_connect()
     try:
+        queue = sql.table_exists(conn, "memory_index_events")
+        if require_queue and not queue:
+            raise ArchiveUnavailableError("Apply `agentloom-session init --group events` on the archive server first.")
         existing = conn.execute(
-            "SELECT transcript_id, content_sha256, title, title_source FROM session_transcripts "
-            "WHERE source_host = ? AND source_ref = ?",
+            "SELECT transcript_id, content_sha256, title, title_source, agent_id, workspace_key, presentation_json "
+            "FROM session_transcripts WHERE source_host = ? AND source_ref = ? FOR UPDATE",
             [doc.source_host, doc.source_ref],
         ).fetchone()
 
-        if existing:
+        if existing and (existing["agent_id"] != agent_id or existing["workspace_key"].casefold() != workspace_key.casefold()):
+            raise TranscriptConflictError("The conversation reference is unavailable for this archive identity.")
+        changed = not existing or existing["content_sha256"] != digest
+        if existing and not changed:
+            transcript_id = existing["transcript_id"]
+            if when is not None:
+                _stamp_captured_at(conn, transcript_id, when)
+        elif existing:
             transcript_id = existing["transcript_id"]
             title, title_source = next_archive_title(
                 derived_title, existing["title"], existing["title_source"]
             )
-            if existing["content_sha256"] == digest:
-                if when is not None:
-                    _stamp_captured_at(conn, transcript_id, when)
-                    conn.commit()
-                return transcript_id, False
             conn.execute(
                 f"""
                 UPDATE session_transcripts
                 SET session_id = COALESCE(?, session_id),
-                    workspace_key = ?, agent_id = ?, operator_id = ?,
+                    operator_id = ?,
                     title = ?, title_source = ?,
                     turn_count = ?, redaction_count = ?, body_bytes = ?,
                     content_sha256 = ?, body_zlib = ?,
@@ -1610,8 +1635,6 @@ def store_transcript(
                 """,
                 [
                     session_id,
-                    workspace_key,
-                    agent_id,
                     operator_id,
                     title,
                     title_source,
@@ -1656,8 +1679,15 @@ def store_transcript(
                     *([source_token_id] if source_token_id else []),
                 ],
             )
+        search_state = "untracked"
+        if queue:
+            presentation = existing["presentation_json"] if existing else None
+            version = _transcript_index_version(digest, presentation)
+            index_events.enqueue(conn, "transcript", transcript_id, version)
+            if require_queue:
+                search_state = _transcript_search_state(conn, transcript_id, version)
         conn.commit()
-        return transcript_id, True
+        return transcript_id, changed, search_state
     except Exception:
         conn.rollback()
         raise
@@ -1826,7 +1856,7 @@ def set_transcript_presentation(transcript_id: str, payload: Any) -> TranscriptR
     conn = _archive_connect()
     try:
         row = conn.execute(
-            f"SELECT {_TRANSCRIPT_COLUMNS} FROM session_transcripts WHERE transcript_id = ?",
+            "SELECT content_sha256 FROM session_transcripts WHERE transcript_id = ? FOR UPDATE",
             [transcript_id],
         ).fetchone()
         if row is None:
@@ -1836,6 +1866,8 @@ def set_transcript_presentation(transcript_id: str, payload: Any) -> TranscriptR
             "captured_at = captured_at WHERE transcript_id = ?",
             [_as_json(pack), transcript_id],
         )
+        if sql.table_exists(conn, "memory_index_events"):
+            index_events.enqueue(conn, "transcript", transcript_id, _transcript_index_version(row["content_sha256"], pack))
         conn.commit()
         updated = conn.execute(
             f"SELECT {_TRANSCRIPT_COLUMNS} FROM session_transcripts WHERE transcript_id = ?",
@@ -2038,27 +2070,45 @@ def _load_transcript_row(
         conn.close()
 
 
-def index_transcript(
-    transcript_id: str,
-    *,
-    model: str,
-    embed_fn: Optional[Any] = None,
-) -> dict[str, int]:
-    """Chunk one archived conversation and upsert its index rows.
+def _transcript_index_version(content_sha256: str, presentation: Any) -> str:
+    fingerprint = json.dumps([content_sha256, _parse_presentation(presentation)],
+                             ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(fingerprint.encode("utf-8")).hexdigest()
 
-    ``embed_fn`` maps a list of strings to a list of vectors. When omitted,
-    chunks are stored with NULL embeddings and lexical search still works.
-    Re-indexing is cheap: unchanged content hashes skip both rewrite and embed.
 
-    When ``presentation_json`` has English or Spanish turn overlays, those
-    locales are chunked and embedded as extra rows (same table, ``locale``
-    column). The archive body stays original; a query in another language
-    ranks the overlay rows.
-    """
-    row = _load_transcript_row(transcript_id=transcript_id)
-    if row is None or row.get("body_zlib") is None:
-        return {"chunks": 0, "embedded": 0, "unchanged": 0}
+def _transcript_search_state(conn: Any, transcript_id: str, version: str) -> str:
+    from agentloom_runtime.memory.embedding_provider import get_embedding_model
 
+    state = index_events.get_state(conn, "transcript", transcript_id)
+    if state is None:
+        return "untracked"
+    if state["source_version"] != version:
+        return "stale"
+    if state["state"] != "indexed":
+        return state["state"]
+    chunk = conn.execute(
+        "SELECT 1 FROM session_transcript_chunks WHERE transcript_id = ? AND embedding_model = ? LIMIT 1",
+        [transcript_id, get_embedding_model()],
+    ).fetchone()
+    return "lexical_ready" if chunk else "no_indexable_prose"
+
+
+def get_transcript_search_state(transcript_id: str) -> str:
+    """Read the lexical index status for an archived conversation."""
+    with _archive_connect() as conn:
+        if not sql.table_exists(conn, "memory_index_events"):
+            return "untracked"
+        row = conn.execute(
+            "SELECT content_sha256, presentation_json FROM session_transcripts WHERE transcript_id = ?",
+            [transcript_id],
+        ).fetchone()
+        if row is None:
+            return "untracked"
+        version = _transcript_index_version(row["content_sha256"], row["presentation_json"])
+        return _transcript_search_state(conn, transcript_id, version)
+
+
+def _transcript_chunks(row: dict[str, Any]) -> list[TranscriptChunk]:
     doc = TranscriptDocument.from_dict(
         json.loads(zlib.decompress(row["body_zlib"]).decode("utf-8"))
     )
@@ -2082,125 +2132,180 @@ def index_transcript(
                     locale=loc,
                 )
             )
+    return chunks
+
+
+def _index_source_for_update(conn: Any, transcript_id: str, version: str, *, nowait: bool = False) -> dict[str, Any]:
+    # Uploads hold the source lock while enqueueing. A worker already holds
+    # the queue row, so it must not wait on an upload holding the source row.
+    lock = " FOR UPDATE NOWAIT" if nowait else " FOR UPDATE"
+    row = conn.execute(
+        "SELECT content_sha256, presentation_json, captured_at, workspace_key, source_host, source_ref "
+        "FROM session_transcripts WHERE transcript_id = ?" + lock, [transcript_id],
+    ).fetchone()
+    if row is None or _transcript_index_version(row["content_sha256"], row["presentation_json"]) != version:
+        raise TranscriptConflictError("The archive changed while it was being indexed.")
+    return dict(row)
+
+
+def index_pending_transcripts(limit: int = 20) -> list[dict[str, Any]]:
+    """Consume committed transcript jobs without calling an embedding provider."""
+    from agentloom_runtime.memory.embedding_provider import get_embedding_model
+
+    model = get_embedding_model()
+
+    def prepare(event: index_events.IndexEvent) -> index_events.IndexWrite:
+        row = _load_transcript_row(transcript_id=event.source_id)
+        if row is None or row["body_zlib"] is None:
+            raise TranscriptConflictError("The archived conversation is unavailable.")
+        version = _transcript_index_version(row["content_sha256"], row["presentation_json"])
+        if version != event.source_version:
+            raise TranscriptConflictError("The queued archive version no longer matches.")
+        chunks = _transcript_chunks(row)
+
+        def apply(conn):
+            current = _index_source_for_update(conn, event.source_id, version, nowait=True)
+            _write_transcript_chunks(conn, event.source_id, current, chunks, model=model)
+
+        return apply
+
+    return index_events.process({"transcript": prepare}, limit=limit, connect_fn=_archive_connect)
+
+
+def index_transcript(
+    transcript_id: str,
+    *,
+    model: str,
+    embed_fn: Optional[Any] = None,
+) -> dict[str, int]:
+    """Index an archived conversation and its presentation overlays."""
+    row = _load_transcript_row(transcript_id=transcript_id)
+    if row is None or row.get("body_zlib") is None:
+        return {"chunks": 0, "embedded": 0, "unchanged": 0}
+    chunks = _transcript_chunks(row)
+    version = _transcript_index_version(row["content_sha256"], row["presentation_json"])
+    with _archive_connect() as conn:
+        current = _index_source_for_update(conn, transcript_id, version)
+        stats = _write_transcript_chunks(conn, transcript_id, current, chunks, model=model, embed_fn=embed_fn)
+        conn.commit()
+        return stats
+
+
+def _write_transcript_chunks(
+    conn: Any, transcript_id: str, row: dict[str, Any], chunks: list[TranscriptChunk],
+    *, model: str, embed_fn: Optional[Any] = None,
+) -> dict[str, int]:
     captured_at = row["captured_at"]
     workspace_key = row["workspace_key"]
     source_host = row["source_host"]
     source_ref = row["source_ref"]
 
-    conn = _archive_connect()
-    try:
-        # Test for a vector's presence rather than selecting it: re-indexing
-        # only needs to know whether one exists, and pulling the column here
-        # would move the whole archive's embeddings for a no-op run.
-        existing_rows = conn.execute(
-            "SELECT chunk_id, locale, granularity, seq_start, seq_end, content_sha256, "
-            "       (embedding_f32 IS NOT NULL) AS has_vector "
-            "FROM session_transcript_chunks "
-            "WHERE transcript_id = ? AND embedding_model = ?",
-            [transcript_id, model],
-        ).fetchall()
-        existing = {
-            (
-                r.get("locale") or "original",
-                r["granularity"],
-                int(r["seq_start"]),
-                int(r["seq_end"]),
-            ): r
-            for r in existing_rows
-        }
+    # Test for a vector's presence rather than selecting it: re-indexing
+    # only needs to know whether one exists, and pulling the column here
+    # would move the whole archive's embeddings for a no-op run.
+    existing_rows = conn.execute(
+        "SELECT chunk_id, locale, granularity, seq_start, seq_end, content_sha256, "
+        "       (embedding_f32 IS NOT NULL) AS has_vector "
+        "FROM session_transcript_chunks "
+        "WHERE transcript_id = ? AND embedding_model = ?",
+        [transcript_id, model],
+    ).fetchall()
+    existing = {
+        (
+            r.get("locale") or "original",
+            r["granularity"],
+            int(r["seq_start"]),
+            int(r["seq_end"]),
+        ): r
+        for r in existing_rows
+    }
 
-        wanted_keys = {(c.locale, c.granularity, c.seq_start, c.seq_end) for c in chunks}
-        stale = [r["chunk_id"] for key, r in existing.items() if key not in wanted_keys]
-        if stale:
-            placeholders = ",".join("?" * len(stale))
-            conn.execute(
-                f"DELETE FROM session_transcript_chunks WHERE chunk_id IN ({placeholders})",
-                stale,
-            )
+    wanted_keys = {(c.locale, c.granularity, c.seq_start, c.seq_end) for c in chunks}
+    stale = [r["chunk_id"] for key, r in existing.items() if key not in wanted_keys]
+    if stale:
+        placeholders = ",".join("?" * len(stale))
+        conn.execute(
+            f"DELETE FROM session_transcript_chunks WHERE chunk_id IN ({placeholders})",
+            stale,
+        )
 
-        to_embed: list[tuple[str, str]] = []  # (chunk_id, content)
-        unchanged = 0
-        for chunk in chunks:
-            key = (chunk.locale, chunk.granularity, chunk.seq_start, chunk.seq_end)
-            prev = existing.get(key)
-            if prev and prev["content_sha256"] == chunk.content_sha256:
-                has_vec = bool(prev["has_vector"])
-                if has_vec or embed_fn is None:
-                    unchanged += 1
-                    continue
-                to_embed.append((prev["chunk_id"], chunk.content))
+    to_embed: list[tuple[str, str]] = []  # (chunk_id, content)
+    unchanged = 0
+    for chunk in chunks:
+        key = (chunk.locale, chunk.granularity, chunk.seq_start, chunk.seq_end)
+        prev = existing.get(key)
+        if prev and prev["content_sha256"] == chunk.content_sha256:
+            has_vec = bool(prev["has_vector"])
+            if has_vec or embed_fn is None:
+                unchanged += 1
                 continue
+            to_embed.append((prev["chunk_id"], chunk.content))
+            continue
 
-            chunk_id = prev["chunk_id"] if prev else str(uuid.uuid4())
-            cjk_insert = ", content_cjk" if _has_cjk_column() else ""
-            cjk_value = ", ?" if cjk_insert else ""
-            cjk_update = ",\n                    content_cjk = VALUES(content_cjk)" if cjk_insert else ""
-            params = [
-                chunk_id,
-                transcript_id,
-                workspace_key,
-                source_host,
-                source_ref,
-                chunk.granularity,
-                chunk.locale,
-                chunk.seq_start,
-                chunk.seq_end,
-                captured_at,
-                chunk.content,
-                chunk.content_sha256,
-                model,
-            ]
-            if cjk_insert:
-                params.append(cjk_runs(chunk.content))
-            conn.execute(
-                f"""
-                INSERT INTO session_transcript_chunks
-                    (chunk_id, transcript_id, workspace_key, source_host, source_ref,
-                     granularity, locale, seq_start, seq_end, captured_at, content,
-                     content_sha256, embedding_f32, embedding_dim,
-                     embedding_model{cjk_insert})
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?{cjk_value})
-                ON DUPLICATE KEY UPDATE
-                    workspace_key = VALUES(workspace_key),
-                    source_host = VALUES(source_host),
-                    source_ref = VALUES(source_ref),
-                    captured_at = VALUES(captured_at),
-                    content = VALUES(content),
-                    content_sha256 = VALUES(content_sha256),
-                    embedding_f32 = NULL,
-                    embedding_dim = NULL{cjk_update}
-                """,
-                params,
+        chunk_id = prev["chunk_id"] if prev else str(uuid.uuid4())
+        cjk_insert = ", content_cjk" if _has_cjk_column() else ""
+        cjk_value = ", ?" if cjk_insert else ""
+        cjk_update = ",\n                    content_cjk = VALUES(content_cjk)" if cjk_insert else ""
+        params = [
+            chunk_id,
+            transcript_id,
+            workspace_key,
+            source_host,
+            source_ref,
+            chunk.granularity,
+            chunk.locale,
+            chunk.seq_start,
+            chunk.seq_end,
+            captured_at,
+            chunk.content,
+            chunk.content_sha256,
+            model,
+        ]
+        if cjk_insert:
+            params.append(cjk_runs(chunk.content))
+        conn.execute(
+            f"""
+            INSERT INTO session_transcript_chunks
+                (chunk_id, transcript_id, workspace_key, source_host, source_ref,
+                 granularity, locale, seq_start, seq_end, captured_at, content,
+                 content_sha256, embedding_f32, embedding_dim,
+                 embedding_model{cjk_insert})
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?{cjk_value})
+            ON DUPLICATE KEY UPDATE
+                workspace_key = VALUES(workspace_key),
+                source_host = VALUES(source_host),
+                source_ref = VALUES(source_ref),
+                captured_at = VALUES(captured_at),
+                content = VALUES(content),
+                content_sha256 = VALUES(content_sha256),
+                embedding_f32 = NULL,
+                embedding_dim = NULL{cjk_update}
+            """,
+            params,
+        )
+        to_embed.append((chunk_id, chunk.content))
+
+    embedded = 0
+    if embed_fn and to_embed:
+        vectors = embed_fn([content for _, content in to_embed])
+        if len(vectors) != len(to_embed):
+            raise RuntimeError(
+                f"embed_fn returned {len(vectors)} vectors for {len(to_embed)} chunks"
             )
-            to_embed.append((chunk_id, chunk.content))
+        for (chunk_id, _), vector in zip(to_embed, vectors):
+            conn.execute(
+                "UPDATE session_transcript_chunks "
+                "SET embedding_f32 = ?, embedding_dim = ? WHERE chunk_id = ?",
+                [encode_vector(vector), len(vector) if vector else None, chunk_id],
+            )
+            embedded += 1
 
-        embedded = 0
-        if embed_fn and to_embed:
-            vectors = embed_fn([content for _, content in to_embed])
-            if len(vectors) != len(to_embed):
-                raise RuntimeError(
-                    f"embed_fn returned {len(vectors)} vectors for {len(to_embed)} chunks"
-                )
-            for (chunk_id, _), vector in zip(to_embed, vectors):
-                conn.execute(
-                    "UPDATE session_transcript_chunks "
-                    "SET embedding_f32 = ?, embedding_dim = ? WHERE chunk_id = ?",
-                    [encode_vector(vector), len(vector) if vector else None, chunk_id],
-                )
-                embedded += 1
-
-        conn.commit()
-        return {
-            "chunks": len(chunks),
-            "embedded": embedded,
-            "unchanged": unchanged,
-            "deleted": len(stale),
-        }
-    except Exception:
-        conn.rollback()
-        raise
-    finally:
-        conn.close()
+    return {
+        "chunks": len(chunks),
+        "embedded": embedded,
+        "unchanged": unchanged,
+        "deleted": len(stale),
+    }
 
 
 def compact_embeddings(
