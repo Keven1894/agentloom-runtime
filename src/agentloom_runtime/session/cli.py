@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from agentloom_runtime.config import load_env
+from agentloom_runtime.db.migrate import GROUPS as MIGRATION_GROUPS
 from agentloom_runtime.session.backend import RemoteUnsupported, store
 from agentloom_runtime.session.codec import CheckpointCompatibilityError, RemoteAuthError, RemoteError, RemoteUnavailable
 from agentloom_runtime.session.remote import Spool, checkpoint_event, checkpoint_receipt
@@ -841,17 +842,20 @@ def cmd_ui(args: argparse.Namespace) -> int:
 
 
 def cmd_init(args: argparse.Namespace) -> int:
-    from agentloom_runtime.db import migrate
+    from agentloom_runtime.db import connect, dialect, migrate
 
     group = None if args.group == "all" else args.group
 
-    if args.status:
-        states = migrate.status(group)
-        print(f"migrations: {migrate.migrations_dir()}")
-        print(migrate.describe(states))
-        return 0
-
     try:
+        if args.status:
+            with connect() as conn:
+                inspection = migrate.inspect_migrations(conn, group, through=args.through)
+                directory = migrate.migrations_dir(dialect.of(conn))
+            print(f"migrations: {directory}")
+            print(migrate.describe(inspection.states))
+            if inspection.foreign_filenames:
+                print("Unrecognized migration records: " + ", ".join(inspection.foreign_filenames))
+            return 0
         actions = migrate.apply_migrations(
             group, baseline=args.baseline, through=args.through
         )
@@ -1303,7 +1307,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("init", help="create or update the database schema")
     p.add_argument(
         "--group",
-        choices=["session", "core", "service", "team", "all"],
+        choices=(*MIGRATION_GROUPS, "all"),
         default="session",
         help="which schema to install (default: session — Layer 0 memory only)",
     )
@@ -1324,7 +1328,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_common(p)
     p.add_argument(
         "--group",
-        choices=["session", "core", "service", "team", "all"],
+        choices=(*MIGRATION_GROUPS, "all"),
         default="session",
         help="which schema to verify (default: session)",
     )

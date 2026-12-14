@@ -19,9 +19,12 @@ the policy before a handler runs.
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from typing import Any, Callable, Optional
 
 from agentloom_runtime.kg import team
+from agentloom_runtime.memory.release_reader import owner_release_request, released_query_vector
+from agentloom_runtime.memory.release_store import ReleaseStore
 from agentloom_runtime.service.auth import Principal
 from agentloom_runtime.service.policy import Tool
 
@@ -49,8 +52,12 @@ def team_tools(
     embed_texts: Optional[Callable[..., list[list[float]]]] = None,
     embed_query: Optional[Callable[[str], Optional[list[float]]]] = None,
     owner_search: Optional[Callable[..., list[dict[str, Any]]]] = None,
+    owner_release_store: ReleaseStore | None = None,
+    release_query_embed: Callable[..., list[float] | None] | None = None,
 ) -> list[Tool]:
-    """The six tools. ``connect`` opens a connection to the owner's store; the rest have defaults."""
+    """Expose team tools and, with an explicit release store, owner catalog search."""
+    if owner_release_store is not None and owner_search is not None:
+        raise ValueError("A released catalog requires the version-aware owner search")
     index = index or team.TeamIndex(connect)
 
     def caller_instance(principal: Principal) -> str:
@@ -96,10 +103,21 @@ def team_tools(
             return {"success": False, "error": "query is required"}
         owner = is_owner(principal)
         view = team.TeamView(settings.owner_instance if owner else caller_instance(principal), owner)
-        hits = team.search_team(query, view, settings=settings, index=index, shares=shares,
-                                top_k=_bounded(args.get("top_k"), 5, 1, 20),
-                                min_score=float(args.get("min_score") or 0.3),
-                                embed=embed_query, owner_search=owner_search)
+        context = (owner_release_request(owner_release_store, settings.owner_instance,
+                                         embed_query=release_query_embed)
+                   if owner_release_store is not None else nullcontext())
+        with context as pinned:
+            team_embed = embed_query
+            if pinned is not None and team_embed is None:
+                manifest = pinned.manifest()
+                team_embed = (released_query_vector if manifest and manifest["model"] == settings.embedding_model
+                              else lambda text: None)
+            hits = team.search_team(query, view, settings=settings, index=index, shares=shares,
+                                    top_k=_bounded(args.get("top_k"), 5, 1, 20),
+                                    min_score=float(args.get("min_score") or 0.3),
+                                    embed=team_embed, owner_search=owner_search)
+            if pinned is not None and pinned.manifest() is None:
+                hits = [hit for hit in hits if hit["store"] != "l1.kg"]
         limit = _bounded(args.get("max_content_chars"), 800, 0, 4000)
         results = [{"instance_id": h["instance_id"], "store": h["store"], "id": h.get("id"),
                     "node_id": h.get("node_id"), "node_type": h.get("node_type"), "topic": h.get("topic"),
@@ -139,12 +157,45 @@ def team_tools(
                     revoked.append(token.token_id)
         return {"success": True, "instance_id": instance, **counts, "tokens_revoked": len(revoked)}
 
-    return [
+    def catalog_search(args: dict, principal: Principal) -> dict:
+        from agentloom_runtime.kg.retrieval import search_kg
+        from agentloom_runtime.memory.plan_index import search_published_plans
+
+        if not is_owner(principal):
+            raise PermissionError("the published catalog is available to its owner")
+        query = str(args.get("query") or "").strip()
+        if not query:
+            return {"success": False, "error": "query is required"}
+        limit = _bounded(args.get("top_k"), 5, 1, 20)
+        excerpt = _bounded(args.get("max_content_chars"), 800, 0, 4000)
+
+        def item(row):
+            return {key: row.get(key) for key in ("id", "node_id", "node_type", "topic", "path", "title", "score")} | {
+                "excerpt": (row.get("content") or "")[:excerpt],
+            }
+
+        with owner_release_request(owner_release_store, settings.owner_instance, embed_query=release_query_embed) as pin:
+            if pin.manifest() is None:
+                return {"success": False, "error": "No authorized published catalog"}
+            node_types = sorted({row.payload["node_type"] for row in pin.rows("knowledge")
+                                 if row.payload["node_type"] != "skill"})
+            knowledge = search_kg(query, top_k=limit, node_types=node_types) if node_types else []
+            skills = search_kg(query, top_k=limit, node_types=["skill"])
+            plans = search_published_plans(query, limit=limit)
+            if pin.manifest() is None:
+                return {"success": False, "error": "The catalog was withdrawn during the request"}
+            return {"success": True, "release": pin.state.active_release,
+                    "knowledge": [item(row) for row in knowledge], "skills": [item(row) for row in skills],
+                    "plans": [item(row) for row in plans]}
+
+    search_effect = ("external" if owner_release_store is not None
+                     and (release_query_embed is not None or embed_query is not None) else "read")
+    tools = [
         Tool("kg/sync", sync, "write", per_person=True, scopes={SCOPE_SYNC},
              description="Replace this instance's knowledge in the team store with the chunks sent."),
         Tool("kg/sync_status", sync_status, "read", per_person=True, scopes={SCOPE_SYNC},
              description="The commit this instance's last sync was built from."),
-        Tool("kg/search", search, "read", per_person=True, scopes={SCOPE_READ},
+        Tool("kg/search", search, search_effect, per_person=True, scopes={SCOPE_READ},
              description="Search the team's curated knowledge; each hit names its instance."),
         Tool("kg/share", share, "write", scopes={SCOPE_ADMIN},
              description="Grant (expiring) or revoke (overriding) a share of an owner node."),
@@ -153,6 +204,11 @@ def team_tools(
         Tool("kg/team_remove", team_remove, "write", scopes={SCOPE_ADMIN},
              description="Remove a partner: its rows, its sync state and its tokens."),
     ]
+    if owner_release_store is not None:
+        catalog_effect = "external" if release_query_embed is not None else "read"
+        tools.append(Tool("memory/search_published", catalog_search, catalog_effect, per_person=True, scopes={SCOPE_READ},
+                          description="Search the owner's knowledge, skills and plans from one published release."))
+    return tools
 
 
 __all__ = ["SCOPE_ADMIN", "SCOPE_READ", "SCOPE_SYNC", "team_tools"]

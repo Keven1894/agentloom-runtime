@@ -25,6 +25,21 @@ class StoreOwnedByAnotherInstance(RuntimeError):
     """The store's marker names another instance (or this instance has no id to compare)."""
 
 
+def guard_legacy_catalog(conn: Any, *, lock: bool = False) -> None:
+    """Fence the unpartitioned legacy catalogs once a version has been activated."""
+    if not sql_dialect.table_exists(conn, "owner_release_state"):
+        return
+    backend = sql_dialect.of(conn)
+    if lock and backend == sql_dialect.SQLITE:
+        # Start a write transaction without touching any rows. Activation
+        # cannot move the pointer between this check and the legacy write.
+        conn.execute("UPDATE owner_release_state SET generation = generation WHERE 1 = 0")
+    suffix = " FOR UPDATE" if lock and backend == sql_dialect.MYSQL else ""
+    rows = conn.execute("SELECT generation FROM owner_release_state" + suffix).fetchall()
+    if any(row["generation"] > 0 for row in rows):
+        raise StoreOwnedByAnotherInstance("The published catalog owns this store. Use the release publisher.")
+
+
 @dataclass(frozen=True)
 class OwnerCheck:
     marker: Optional[str]      # the instance recorded in the store, if any
