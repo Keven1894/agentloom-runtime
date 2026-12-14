@@ -1,0 +1,196 @@
+"""Reference CORE task and reply adapters over the business transaction protocol."""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Callable, Mapping
+from datetime import date, datetime
+from typing import Any
+
+from agentloom_runtime.db import dialect
+from agentloom_runtime.memory import index_events
+from agentloom_runtime.memory.business_events import (
+    Mutation, MutationEffect, indexed_snapshot_is_current, run_mutation, snapshot_fingerprint,
+)
+
+_TASK_FIELDS = frozenset({"name", "description", "status", "priority", "assigned_to_user_id", "project_id", "due_date"})
+_TASK_COLUMNS = "id, name, description, status, priority, assigned_to_user_id, project_id, due_date"
+_MESSAGE_COLUMNS = "id, reporter, recipient, title, description, status, context, project_id, resolution"
+_STATUSES = frozenset({"open", "in_progress", "resolved", "closed"})
+
+
+def _lock(conn: Any, *, nowait: bool = False) -> str:
+    if dialect.of(conn) != dialect.MYSQL:
+        return ""
+    return " FOR UPDATE NOWAIT" if nowait else " FOR UPDATE"
+
+
+def _task(conn: Any, source_id: str, *, suffix: str = "") -> dict[str, Any] | None:
+    row = conn.execute(f"SELECT {_TASK_COLUMNS} FROM tasks WHERE id = ?" + suffix,
+                       [source_id]).fetchone()
+    if row is None:
+        return None
+    return {key: str(value) if isinstance(value, (date, datetime)) else value for key, value in dict(row).items()}
+
+
+def _message(conn: Any, source_id: str, *, suffix: str = "") -> dict[str, Any] | None:
+    row = conn.execute(f"SELECT {_MESSAGE_COLUMNS} FROM messages WHERE id = ?" + suffix,
+                       [source_id]).fetchone()
+    if row is None:
+        return None
+    message = dict(row)
+    if isinstance(message["context"], str):
+        message["context"] = json.loads(message["context"])
+    return message
+
+
+def _message_snapshot(conn: Any, source_id: str, *, suffix: str = "") -> dict[str, Any] | None:
+    message = _message(conn, source_id, suffix=suffix)
+    if message is None:
+        return None
+    replies = conn.execute("SELECT id, author, note FROM message_replies "
+                           "WHERE message_id = ? AND COALESCE(draft, 0) = 0 ORDER BY id", [source_id]).fetchall()
+    return {"message": message, "replies": [dict(row) for row in replies]}
+
+
+def update_task(
+    connect: Callable[[], Any], *, actor: str, event_id: str, task_id: str, expected_version: int,
+    changes: Mapping[str, str | None], may_edit_task: Callable[[str, Mapping[str, Any]], bool],
+) -> dict[str, Any]:
+    """Apply a versioned task update under the caller's current task policy."""
+    if not changes or changes.keys() - _TASK_FIELDS:
+        raise ValueError("Provide supported task fields only")
+    if type(expected_version) is not int or expected_version < 0:
+        raise ValueError("Expected version must be a nonnegative integer")
+    if any(value is not None and not isinstance(value, str) for value in changes.values()):
+        raise ValueError("Task values must be strings or null")
+    if any(field in changes and changes[field] is None for field in ("name", "status", "priority")):
+        raise ValueError("Task name, status and priority must be strings")
+    values = dict(changes)
+    body = {"task_id": task_id, "expected_version": expected_version, "changes": values}
+
+    def authorize(conn, event):
+        task = _task(conn, event.source_id, suffix=_lock(conn))
+        if task is None or not may_edit_task(event.actor, task):
+            raise PermissionError("Task editing is not authorized")
+
+    def apply(conn, event):
+        assignments = ", ".join(f"{key} = ?" for key in values)
+        conn.execute(f"UPDATE tasks SET {assignments}, updated_at = {dialect.now(dialect.of(conn))} WHERE id = ?",
+                     [*values.values(), event.source_id])
+        task = _task(conn, event.source_id)
+        if task is None:
+            raise ValueError("Task disappeared during its update")
+        return MutationEffect({"task_id": event.source_id}, task)
+
+    return run_mutation(connect, Mutation(actor, event_id, "task_update", "task", task_id, body, expected_version),
+                        authorize=authorize, apply=apply, legacy_body=body)
+
+
+def reply_message(
+    connect: Callable[[], Any], *, actor: str, event_id: str, message_id: str, body: str, status: str | None = None,
+) -> dict[str, Any]:
+    """Append one participant reply without contacting any external delivery service."""
+    if not body.strip() or (status is not None and status not in _STATUSES):
+        raise ValueError("Provide a reply and a supported message status")
+    data = {"message_id": message_id, "body": body, "status": status}
+
+    def authorize(conn, event):
+        message = _message(conn, event.source_id, suffix=_lock(conn))
+        if message is None or event.actor not in (message["reporter"], message["recipient"]):
+            raise PermissionError("Only current participants can reply")
+
+    def apply(conn, event):
+        now = dialect.now(dialect.of(conn))
+        reply = conn.execute(
+            f"INSERT INTO message_replies (message_id, author, note, created_at) VALUES (?, ?, ?, {now})",
+            [event.source_id, event.actor, body],
+        )
+        resolved = f", resolved_by = ?, resolved_at = {now}" if status == "resolved" else ""
+        params = [status, *([event.actor] if status == "resolved" else []), event.source_id]
+        conn.execute(f"UPDATE messages SET status = COALESCE(?, status), updated_at = {now}{resolved} WHERE id = ?",
+                     params)
+        snapshot = _message_snapshot(conn, event.source_id)
+        if snapshot is None:
+            raise ValueError("Message disappeared during its reply")
+        return MutationEffect({"message_id": event.source_id, "reply_id": reply.lastrowid,
+                               "status": snapshot["message"]["status"]}, snapshot)
+
+    return run_mutation(connect, Mutation(actor, event_id, "message_reply", "message", message_id, data),
+                        authorize=authorize, apply=apply, legacy_body=data)
+
+
+_READ_SOURCE = {"task": _task, "message": _message_snapshot}
+
+
+def index_pending(connect: Callable[[], Any], *, limit: int = 20) -> list[dict[str, Any]]:
+    """Build a keyword document on the same transaction as the A2 index receipt."""
+    def prepare(event: index_events.IndexEvent) -> index_events.IndexWrite:
+        def write(conn):
+            kind, source_id = event.source_kind, event.source_id
+            # The producer locks the CORE row before enqueueing. A consumer
+            # already holds the queue row and must not wait on that producer.
+            snapshot = _READ_SOURCE[kind](conn, source_id, suffix=_lock(conn, nowait=True))
+            if snapshot is None:
+                conn.execute("DELETE FROM business_search_documents WHERE source_kind = ? AND source_id = ?",
+                             [kind, source_id])
+                return
+            if snapshot_fingerprint(conn, kind, source_id, snapshot) != event.source_version:
+                raise IndexSourceChanged("The source changed outside the managed event")
+            row = snapshot if kind == "task" else snapshot["message"]
+            title = row["name"] if kind == "task" else row["title"]
+            pieces = [title, row["description"], row["status"], row.get("resolution")]
+            pieces += [reply["note"] for reply in snapshot.get("replies", [])]
+            columns = ("source_version", "title", "content", "reporter", "recipient")
+            backend = dialect.of(conn)
+            upsert = dialect.upsert(backend, ("source_kind", "source_id"), {
+                **{column: dialect.incoming(backend, column) for column in columns},
+                "updated_at": dialect.now(backend),
+            })
+            conn.execute(
+                "INSERT INTO business_search_documents (source_kind, source_id, source_version, title, content, "
+                "reporter, recipient) VALUES (?, ?, ?, ?, ?, ?, ?) " + upsert,
+                [kind, source_id, event.source_version, title, "\n".join(piece for piece in pieces if piece),
+                 row.get("reporter"), row.get("recipient")],
+            )
+        return write
+
+    return index_events.process({kind: prepare for kind in _READ_SOURCE}, limit=limit, connect_fn=connect)
+
+
+class IndexSourceChanged(ValueError):
+    """A legacy write changed a snapshot without its matching index event."""
+
+
+def search(
+    conn: Any, *, kind: str, actor: str, query: str, may_read_task: Callable[[str, Mapping[str, Any]], bool],
+    limit: int = 20,
+) -> list[dict[str, Any]]:
+    """Return indexed text only if the current, authorized source still matches it."""
+    terms = list(dict.fromkeys(query.split()))[:10]
+    if kind not in _READ_SOURCE or not actor or not terms:
+        return []
+    limit = min(100, max(1, limit))
+    match = " AND ".join("INSTR(LOWER(content), LOWER(?)) > 0" for _ in terms)
+    participants = " AND (reporter = ? OR recipient = ?)" if kind == "message" else ""
+    params = [kind, *terms, *([actor, actor] if kind == "message" else []), limit * 4]
+    candidates = conn.execute(
+        "SELECT source_id, title, content, source_version FROM business_search_documents WHERE source_kind = ? "
+        f"AND {match}{participants} ORDER BY updated_at DESC, source_id LIMIT ?", params,
+    ).fetchall()
+    results = []
+    for row in candidates:
+        snapshot = _READ_SOURCE[kind](conn, row["source_id"], suffix=_lock(conn))
+        if snapshot is None:
+            continue
+        if kind == "task":
+            allowed = may_read_task(actor, snapshot)
+        else:
+            message = snapshot["message"]
+            allowed = actor in (message["reporter"], message["recipient"])
+        if (allowed and row["source_version"] == snapshot_fingerprint(conn, kind, row["source_id"], snapshot)
+                and indexed_snapshot_is_current(conn, kind, row["source_id"], snapshot)):
+            results.append(dict(row))
+        if len(results) == limit:
+            break
+    return results
