@@ -46,11 +46,14 @@ __all__ = [
     "Migration",
     "MIGRATIONS",
     "MigrationState",
+    "MigrationInspection",
     "SQLITE_MIGRATIONS",
     "apply_migrations",
+    "inspect_migrations",
     "migrations_dir",
     "pending",
     "split_statements",
+    "select_through",
     "status",
 ]
 
@@ -329,6 +332,53 @@ def pending(group: Optional[str] = None, conn=None) -> list[Migration]:
     return [s.migration for s in status(group, conn=conn) if s.state == "pending"]
 
 
+def select_through(migrations: Iterable[Migration], through: Optional[str] = None) -> tuple[Migration, ...]:
+    """Resolve an exact filename or a unique prefix before touching a database."""
+    selected = tuple(migrations)
+    if not through:
+        return selected
+    exact = [i for i, migration in enumerate(selected) if migration.filename == through]
+    matches = exact or [i for i, migration in enumerate(selected) if migration.filename.startswith(through)]
+    if not matches:
+        raise ValueError(f"no migration matching {through!r}")
+    if len(matches) != 1:
+        names = ", ".join(selected[i].filename for i in matches)
+        raise ValueError(f"ambiguous migration prefix {through!r}; use an exact filename: {names}")
+    return selected[:matches[0] + 1]
+
+
+@dataclass(frozen=True)
+class MigrationInspection:
+    """Read-only bookkeeping report; it does not certify the live table structure."""
+
+    states: tuple[MigrationState, ...]
+    foreign_filenames: tuple[str, ...]
+    ledger_exists: bool
+
+
+def inspect_migrations(conn, group: Optional[str] = None, *, through: Optional[str] = None) -> MigrationInspection:
+    """Inspect without creating a ledger, applying DDL, or changing bookkeeping.
+
+    Unknown filenames are reported rather than mapped to similar numeric prefixes.
+    A matching checksum describes recorded scripts, not current schema equivalence.
+    Callers must verify structure separately before adopting a private migration.
+    """
+    backend = sql_dialect.of(conn)
+    selected = select_through(_selected(group, backend), through)
+    exists = sql_dialect.table_exists(conn, LEDGER_TABLE)
+    recorded = _ledger_rows(conn) if exists else {}
+    states = []
+    for migration in selected:
+        text = _read(migration, backend)
+        entry = recorded.get(migration.filename)
+        state = ("missing" if text is None else "pending" if entry is None else
+                 "changed" if entry["checksum"] != _checksum(text) else "applied")
+        states.append(MigrationState(migration, state, entry["applied_at"] if entry else None,
+                                     bool(entry and entry["baseline"])))
+    known = {migration.filename for migration in _migrations_for(backend)}
+    return MigrationInspection(tuple(states), tuple(sorted(set(recorded) - known)), exists)
+
+
 def apply_migrations(
     group: Optional[str] = None,
     baseline: bool = False,
@@ -343,7 +393,7 @@ def apply_migrations(
     is destructive: re-running an ``ALTER`` fails loudly, and skipping one that
     was never applied fails much later and quietly.
 
-    ``through`` stops after the named migration, matched on a filename prefix
+    ``through`` stops after the named migration, matched on an exact filename or unique prefix
     so ``"016"`` is enough. An expand/contract rollout needs this: the widening
     half is safe to apply while other hosts still run old code, the narrowing
     half is not, and the gap between them is where those hosts get upgraded.
@@ -354,19 +404,8 @@ def apply_migrations(
     conn = conn or connect()
     actions: list[tuple[str, str]] = []
     dialect = sql_dialect.of(conn)
-    selected = _selected(group, dialect)
-
-    if through:
-        stop = next(
-            (i for i, m in enumerate(selected) if m.filename.startswith(through)), None
-        )
-        if stop is None:
-            raise ValueError(
-                f"no migration matching {through!r} in group {group or 'all'}"
-            )
-        selected = selected[: stop + 1]
-
     try:
+        selected = select_through(_selected(group, dialect), through)
         ensure_ledger(conn)
         recorded = _ledger_rows(conn)
 
