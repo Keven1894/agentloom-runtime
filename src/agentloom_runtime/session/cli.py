@@ -23,8 +23,10 @@ from agentloom_runtime.session.codec import CheckpointCompatibilityError, Remote
 from agentloom_runtime.session.remote import Spool, checkpoint_event, checkpoint_receipt
 from agentloom_runtime.session import mode as session_modes
 from agentloom_runtime.session.identity import (
+    DEFAULT_LANE,
     detect_host_context,
     detect_workspace_key,
+    explicit_lane,
     resolve_lane,
     resolve_operator_id,
 )
@@ -57,13 +59,21 @@ def _identity(args: argparse.Namespace, *, resolve_workspace: bool = True) -> tu
     return agent_id, operator_id, store.resolve_workspace_key(workspace_key) if resolve_workspace else workspace_key
 
 
-def _checkpoint_identity(args: argparse.Namespace) -> dict[str, str]:
+def _checkpoint_identity(args: argparse.Namespace, *, lane: Optional[str] = None) -> dict[str, Any]:
     agent, operator, workspace = _identity(args, resolve_workspace=False)
-    return {"agent_id": agent, "operator_id": operator, "workspace_key": workspace, "lane": _lane(args)}
+    resolved_lane = lane if lane is not None else _lane(args)
+    return {"agent_id": agent, "operator_id": operator, "workspace_key": workspace, "lane": resolved_lane}
 
 
 def _lane(args: argparse.Namespace) -> str:
     return resolve_lane(getattr(args, "lane", None))
+
+
+def _lane_for_call(args: argparse.Namespace) -> Optional[str]:
+    """Keep omitted lane as None for remote services so per-agent default-lane policy applies."""
+    if store.mode == "remote":
+        return explicit_lane(getattr(args, "lane", None))
+    return _lane(args)
 
 
 def _emit(payload: Any, text: str, as_json: bool) -> None:
@@ -75,11 +85,11 @@ def _resolve_session_id(args: argparse.Namespace) -> str:
     if getattr(args, "session", None):
         return args.session
     agent_id, operator_id, workspace_key = _identity(args)
-    lane = _lane(args)
+    lane = _lane_for_call(args)
     pack = store.resume(agent_id, operator_id, workspace_key, lane=lane)
     if pack is None:
         raise SystemExit(
-            f"error: no open session for this identity in lane '{lane}'. "
+            f"error: no open session for this identity in lane '{lane or DEFAULT_LANE}'. "
             "Run 'agentloom-session open' first."
         )
     return pack.session.session_id
@@ -114,7 +124,7 @@ def cmd_whoami(args: argparse.Namespace) -> int:
 def cmd_open(args: argparse.Namespace) -> int:
     agent_id, operator_id, workspace_key = _identity(args)
     host = detect_host_context(Path(args.path) if args.path else None)
-    lane = _lane(args)
+    lane = _lane_for_call(args)
     try:
         session, created = store.open_session(
             agent_id,
@@ -159,7 +169,7 @@ def cmd_resume(args: argparse.Namespace) -> int:
         agent_id,
         operator_id,
         workspace_key,
-        lane=_lane(args),
+        lane=_lane_for_call(args),
         host=host,
         peek=peek,
     )
@@ -168,8 +178,13 @@ def cmd_resume(args: argparse.Namespace) -> int:
     if payload is not None:
         payload["host_switch"] = store.detect_host_switch(pack, host.host_hint)
         if store.mode == "remote" and not peek:
-            Spool().remember(store.remote().destination, _checkpoint_identity(args), pack.session,
-                             (pack.checkpoint or {}).get("checkpoint_id"))
+            dest = store.remote().destination
+            cp_id = (pack.checkpoint or {}).get("checkpoint_id")
+            spool = Spool()
+            spool.remember(dest, _checkpoint_identity(args, lane=pack.session.lane), pack.session, cp_id)
+            if explicit_lane(getattr(args, "lane", None)) is None:
+                omitted_ident = {**_checkpoint_identity(args, lane=pack.session.lane), "lane": None}
+                spool.remember(dest, omitted_ident, pack.session, cp_id)
 
     _emit(
         payload,
@@ -201,10 +216,20 @@ def _spool_checkpoint(args: argparse.Namespace, exc: RemoteUnavailable) -> int:
     if args.auto:
         print(f"warning: {exc}. --auto needs the previous checkpoint; nothing spooled.", file=sys.stderr)
         return 0
-    identity = _checkpoint_identity(args)
     remote = store.remote()
     spool = Spool()
-    target = spool.observed(remote.destination, identity)
+    exp_lane = explicit_lane(getattr(args, "lane", None))
+    if exp_lane is None:
+        omitted_ident = {**_checkpoint_identity(args, lane=DEFAULT_LANE), "lane": None}
+        target = spool.observed(remote.destination, omitted_ident)
+        if target.get("lane"):
+            identity = _checkpoint_identity(args, lane=target["lane"])
+        else:
+            identity = _checkpoint_identity(args)
+            target = spool.observed(remote.destination, identity)
+    else:
+        identity = _checkpoint_identity(args, lane=exp_lane)
+        target = spool.observed(remote.destination, identity)
     if args.session and target.get("session_id") != args.session:
         target = {}
     workspace_path = Path(args.path) if args.path else Path.cwd()
@@ -257,9 +282,26 @@ def cmd_checkpoint(args: argparse.Namespace) -> int:
     legacy = getattr(args, "legacy_checkpoint", False)
     if legacy and not remote:
         raise CheckpointCompatibilityError("--legacy-checkpoint is only for intentionally unguarded remote writes.")
+    caps: dict[str, Any] = {}
     if remote and not legacy:
-        remote.require_checkpoint_events(identity["agent_id"])
+        caps = remote.require_checkpoint_events(identity["agent_id"])
     agent_id, operator_id, workspace_key = _identity(args)
+    exp_lane = explicit_lane(getattr(args, "lane", None))
+    target_lane: Optional[str] = exp_lane
+    if not args.session and exp_lane is None:
+        if remote and not legacy:
+            if caps.get("default_lane_policy") == "device" and not caps.get("default_lane"):
+                raise CheckpointCompatibilityError(
+                    "This agent uses device default lanes and requires a verified device identity when lane is omitted. "
+                    "Pass --lane explicitly or use a device-bound token."
+                )
+            target_lane = caps.get("default_lane") or DEFAULT_LANE
+        elif remote:
+            target_lane = None
+        else:
+            target_lane = DEFAULT_LANE
+    if target_lane is not None:
+        identity = dict(identity, lane=target_lane)
     host = detect_host_context(Path(args.path) if args.path else None)
     workspace_path = Path(args.path) if args.path else Path.cwd()
 
@@ -283,9 +325,10 @@ def cmd_checkpoint(args: argparse.Namespace) -> int:
             workspace_key,
             title=args.title,
             host=None,
-            lane=_lane(args),
+            lane=target_lane,
         )
         session_id = session.session_id
+        identity = dict(identity, lane=session.lane)
 
     # Skip working-tree capture and checkpoint construction on a fresh lane.
     if args.if_stale is not None:

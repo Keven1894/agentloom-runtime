@@ -35,12 +35,15 @@ __all__ = [
     "HostContext",
     "detect_host_context",
     "detect_workspace_key",
+    "device_lane_name",
+    "explicit_lane",
     "normalize_workspace_key",
     "resolve_lane",
     "resolve_operator_id",
 ]
 
 DEFAULT_LANE = "default"
+_DEVICE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,47}$")
 
 _SCP_LIKE = re.compile(r"^(?P<user>[^@/]+)@(?P<host>[^:/]+):(?P<path>.+)$")
 _SCHEME = re.compile(r"^(?P<scheme>[a-zA-Z][a-zA-Z0-9+.-]*)://")
@@ -145,6 +148,27 @@ def resolve_operator_id(explicit: Optional[str] = None) -> str:
     return "unknown"
 
 
+def explicit_lane(explicit: Optional[str] = None) -> Optional[str]:
+    """Return an explicitly supplied lane (flag or ``AGENTLOOM_SESSION_LANE``), else None.
+
+    Unlike :func:`resolve_lane`, this keeps an omitted lane distinct from an
+    explicit ``default`` so a remote session service can apply its per-agent
+    default-lane policy without collapsing the two on the client.
+    """
+    for candidate in (explicit, os.environ.get("AGENTLOOM_SESSION_LANE")):
+        if candidate and candidate.strip():
+            return candidate.strip()[:64]
+    return None
+
+
+def device_lane_name(device_id: str) -> str:
+    """Build the canonical ``dev/<device-id>`` lane name for a verified device ID."""
+    cleaned = (device_id or "").strip().lower()
+    if not _DEVICE_ID_RE.fullmatch(cleaned):
+        raise ValueError(f"invalid device_id for device lane: {device_id!r}")
+    return f"dev/{cleaned}"
+
+
 def resolve_lane(explicit: Optional[str] = None) -> str:
     """Resolve the work stream, defaulting to the single shared lane.
 
@@ -156,10 +180,7 @@ def resolve_lane(explicit: Optional[str] = None) -> str:
     ``AGENTLOOM_SESSION_LANE`` lets a checkout pin its lane once instead of
     passing the flag on every command.
     """
-    for candidate in (explicit, os.environ.get("AGENTLOOM_SESSION_LANE")):
-        if candidate and candidate.strip():
-            return candidate.strip()[:64]
-    return DEFAULT_LANE
+    return explicit_lane(explicit) or DEFAULT_LANE
 
 
 @dataclass(frozen=True)

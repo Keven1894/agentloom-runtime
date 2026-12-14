@@ -27,9 +27,10 @@ import time
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import ModuleType
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Collection, Optional
 
 from agentloom_runtime.session import codec
+from agentloom_runtime.session.identity import DEFAULT_LANE, device_lane_name
 from agentloom_runtime.session.tokens import (
     AuditSink,
     Principal,
@@ -111,7 +112,9 @@ class SessionService:
         store: Optional[ModuleType] = None,
         embed_query: Optional[Callable[..., Optional[list[float]]]] = None,
         *,
-        guarded_agents: frozenset[str] = frozenset(),
+        guarded_agents: Collection[str] = frozenset(),
+        device_lane_agents: Collection[str] = frozenset(),
+        device_resolver: Optional[Callable[[Principal], Optional[str]]] = None,
     ):
         if store is None:
             from agentloom_runtime.session import store as default_store
@@ -122,17 +125,62 @@ class SessionService:
         self.store = store
         self._embed_query = embed_query
         self.guarded_agents = frozenset(agent.casefold() for agent in guarded_agents)
+        self.device_lane_agents = frozenset(agent.casefold() for agent in device_lane_agents)
+        self._device_resolver = device_resolver
 
     def _guarded(self, agent: str) -> bool:
         return "*" in self.guarded_agents or agent.casefold() in self.guarded_agents
 
-    def _checkpoint_capabilities(self, agent_id: str) -> dict[str, Any]:
+    def _uses_device_lanes(self, agent: str) -> bool:
+        return "*" in self.device_lane_agents or agent.casefold() in self.device_lane_agents
+
+    def _resolve_device_id(self, principal: Principal) -> Optional[str]:
+        raw = self._device_resolver(principal) if self._device_resolver is not None else principal.device_id
+        if not raw:
+            return None
+        try:
+            return device_lane_name(raw)[len("dev/"):]
+        except ValueError:
+            return None
+
+    def _resolve_default_lane(self, principal: Principal, agent_id: str) -> str:
+        if not self._uses_device_lanes(agent_id):
+            return DEFAULT_LANE
+        device_id = self._resolve_device_id(principal)
+        if not device_id:
+            raise Denied(
+                HTTPStatus.BAD_REQUEST,
+                "device_identity_required",
+                "This agent uses device default lanes and requires a verified device identity when lane is omitted. "
+                "Pass an explicit lane or use a device-bound token.",
+            )
+        return device_lane_name(device_id)
+
+    def _checkpoint_capabilities(self, agent_id: str, principal: Optional[Principal] = None) -> dict[str, Any]:
         try:
             ready = self.store.checkpoint_storage_ready() is True
         except Exception:  # The capability endpoint must not disclose database connection details.
             ready = False
-        return {"agent_id": agent_id, "service": True, "storage": ready, "enabled": True,
-                "required": self._guarded(agent_id), "protocol": 2}
+        uses_device = self._uses_device_lanes(agent_id)
+        out: dict[str, Any] = {
+            "agent_id": agent_id,
+            "service": True,
+            "storage": ready,
+            "enabled": True,
+            "required": self._guarded(agent_id),
+            "protocol": 2,
+            "default_lane_policy": "device" if uses_device else "shared",
+        }
+        # Only report a concrete default lane for the caller's own agent; never disclose
+        # another agent's device mapping to a partner or cross-agent admin query.
+        if principal is not None and principal.agent_id.casefold() == agent_id.casefold():
+            if uses_device:
+                did = self._resolve_device_id(principal)
+                out["device_resolved"] = did is not None
+                out["default_lane"] = device_lane_name(did) if did else None
+            else:
+                out["default_lane"] = DEFAULT_LANE
+        return out
 
     def embed(self, query: str, model: Optional[str]) -> Optional[list[float]]:
         """Query embedding on the service, so clients need no embedding key.
@@ -226,12 +274,18 @@ class SessionService:
         if op == "checkpoint_capabilities":
             if not principal.is_admin or not args.get("agent_id"):
                 args["agent_id"] = principal.agent_id
+            args["principal"] = principal
             return self._checkpoint_capabilities
         fn = getattr(self.store, op)
         if op == "search_archive":
             # Transport-only flag: the client skipped local embedding.
             if args.pop("server_embed", False) and not args.get("query_vec"):
                 args["query_vec"] = self.embed(str(args.get("query") or ""), args.get("model"))
+        if op in ("open_session", "resume"):
+            target_agent = args.get("agent_id") if principal.is_admin and args.get("agent_id") else principal.agent_id
+            lane_val = args.get("lane")
+            if lane_val is None or (isinstance(lane_val, str) and not lane_val.strip()):
+                args["lane"] = self._resolve_default_lane(principal, target_agent)
         if principal.is_admin:
             return fn
         kind = POLICY[op]
