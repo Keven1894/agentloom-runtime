@@ -250,21 +250,24 @@ agentloom-session open --fork-from <session_id> --reason host_switch
 agentloom-session tree                                      # view ASCII DAG tree
 ```
 
-Checkpoints are deliberately terse — they load on every resume. When you need
-the actual conversation behind one, the archive holds it:
+Checkpoints load on every resume and save summary state only. This also applies
+to `checkpoint --auto`. Use `checkpoint --cite <ref>` to record a reference
+without reading or importing the conversation. Archive conversations separately
+when you need to search or replay them:
 
 ```bash
-agentloom-session archive --all      # capture this host's conversations (read-only)
-agentloom-session index --all        # locate later: prose windows + optional embeddings
-agentloom-session search "password policy"
-agentloom-session replay --ref <id> --around 14
+agentloom-session archive --host claude-code --ref <conversation-id> --source-path /path/to/checkout
+agentloom-session index-pending                     # run on the archive server or with an admin token
+agentloom-session archive-status --id <transcript-id>
+agentloom-session search --lexical "password policy"
+agentloom-session replay --id <transcript-id> --around 14
 ```
 
-Capture reads the local editor's transcript store, so it has to run on each
-machine that talks to an agent — no server-side process can do it for you.
-Schedule `archive --all && index --all` on every such host; both are idempotent
-and store by content hash, so re-running costs a scan rather than duplicate
-rows.
+Run capture on the machine where the IDE recorded the conversation. Install
+the `events` migration on the MySQL archive before enabling uploads. Schedule
+`index-pending` to process committed archive jobs without embedding calls.
+See [Explicit transcript archives](docs/memory/layer-0-session-memory.md#explicit-transcript-archives)
+for Cursor metadata and upgrade steps.
 
 #### Dynamic recall for agents (MCP Server)
 AI coding agents (Cursor, Cline, OpenCode, Claude Desktop) can dynamically recall past conversations on demand:
@@ -272,7 +275,7 @@ AI coding agents (Cursor, Cline, OpenCode, Claude Desktop) can dynamically recal
 ```bash
 agentloom-session-mcp                # or: agentloom-session mcp
 ```
-Provides tools: `session_search`, `session_get_context`, `session_get_checkpoint`, `session_get_lineage`.
+Provides `session_search`, `session_get_context`, `session_get_archive_status`, `session_get_checkpoint`, and `session_get_lineage`.
 
 #### Session Web Viewer (deprecated)
 Use AgentLoom's workbench instead: `agentloom ui` (AgentLoom 3.3.0 or later) shows the

@@ -21,8 +21,12 @@ from threading import Barrier
 import pytest
 
 from agentloom_runtime.db import connect, migrate
+from agentloom_runtime.memory import index_events
 from agentloom_runtime.session import store
 from agentloom_runtime.session.identity import HostContext
+from agentloom_runtime.session.service import SessionService
+from agentloom_runtime.session.tokens import MemoryAuditSink, MemoryTokenStore
+from agentloom_runtime.session.transcript import TranscriptBlock, TranscriptDocument, TranscriptTurn
 
 MYSQL_URL = os.environ.get("AGENTLOOM_TEST_MYSQL_URL", "").strip()
 BACKENDS = ["sqlite"] + (["mysql"] if MYSQL_URL else [])
@@ -66,6 +70,74 @@ def backend(request, tmp_path, monkeypatch):
 
 def _open(lane="default", host=HOST_A, **kw):
     return store.open_session(A, OP, WS, host=host, lane=lane, **kw)
+
+
+@pytest.mark.skipif(not MYSQL_URL, reason="transcript archive needs disposable MySQL")
+@pytest.mark.parametrize("backend", ["mysql"], indirect=True)
+def test_explicit_archive_recovers_missing_jobs_and_fences_old_index_writes(backend, monkeypatch):
+    migrate.apply_migrations("events")
+    doc = TranscriptDocument(source_host="claude-code", source_ref="synthetic-archive",
+                             turns=[TranscriptTurn(1, "human", [TranscriptBlock(
+                                 type="text", text="We selected the prototype reflector and kept a copy as old prose.",
+                             )])])
+
+    def fail_enqueue(*_args):
+        raise RuntimeError("simulated enqueue failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(index_events, "enqueue", fail_enqueue)
+        with pytest.raises(RuntimeError, match="enqueue failure"):
+            store.archive_transcript(doc, WS, A)
+    assert store.count_transcripts(workspace_key=WS) == 0
+
+    receipt = store.archive_transcript(doc, WS, A)
+    transcript_id = receipt["transcript_id"]
+    assert receipt["archive_state"] == "stored" and receipt["search_state"] == "pending"
+    with connect() as conn:
+        conn.execute("DELETE FROM memory_index_events WHERE source_kind = 'transcript' AND source_id = ?", [transcript_id])
+        conn.commit()
+    assert store.get_transcript_search_state(transcript_id) == "untracked"
+    assert store.archive_transcript(doc, WS, A) == {
+        "transcript_id": transcript_id, "archive_state": "unchanged", "search_state": "pending",
+    }
+
+    # A newer upload arrives after the worker prepared old chunks.
+    apply_index = index_events.apply_index
+
+    def upload_then_apply(event, write, **kwargs):
+        doc.turns[0].blocks[0].text = "The astronomy telescope was refocused on the far side of the field."
+        assert store.archive_transcript(doc, WS, A)["search_state"] == "pending"
+        return apply_index(event, write, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(index_events, "apply_index", upload_then_apply)
+        result, = store.index_pending_transcripts(limit=1)
+    assert result["state"] == "lease_lost"
+    assert not store.search_archive("old prose", workspace_key=WS, agent_id=A)
+    result, = store.index_pending_transcripts(limit=1)
+    assert result["state"] == "indexed"
+    assert store.get_transcript_search_state(transcript_id) == "lexical_ready"
+    assert store.archive_transcript(doc, WS, A)["search_state"] == "lexical_ready"
+    hits = store.search_archive("telescope", workspace_key=WS, agent_id=A)
+    assert hits and {hit.transcript_id for hit in hits} == {transcript_id}
+
+    tokens = MemoryTokenStore()
+    service = SessionService(tokens, MemoryAuditSink())
+    token, _ = tokens.issue("another-agent")
+    args = {"doc": {"__transcript__": doc.to_dict()}, "workspace_key": WS, "agent_id": A}
+    assert service.handle(token, "archive_transcript", args)[0] == 409
+    assert service.handle(token, "get_transcript_search_state", {"transcript_id": transcript_id})[0] == 403
+    assert service.handle(token, "index_pending_transcripts", {"limit": 1})[0] == 403
+    with pytest.raises(store.TranscriptConflictError):
+        store.store_transcript(doc, WS + "/elsewhere", agent_id=A)
+    assert store.count_transcripts(workspace_key=WS) == 1
+
+    # A legacy writer can update the source without recording an index event.
+    with connect() as conn:
+        conn.execute("UPDATE session_transcripts SET content_sha256 = ? WHERE transcript_id = ?",
+                     ["0" * 64, transcript_id])
+        conn.commit()
+    assert store.get_transcript_search_state(transcript_id) == "stale"
 
 
 def _updated_at(session_id: str) -> datetime:

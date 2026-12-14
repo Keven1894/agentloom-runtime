@@ -35,7 +35,7 @@ import json
 from pathlib import Path
 from typing import Any, Optional
 
-from agentloom_runtime.session.readers.base import TranscriptSource, summarize_tool_input
+from agentloom_runtime.session.readers.base import TranscriptSource, exact_source, summarize_tool_input, validate_ref
 from agentloom_runtime.session.transcript import (
     TranscriptBlock,
     TranscriptDocument,
@@ -115,9 +115,20 @@ class ClaudeCodeTranscriptReader:
         sources.sort(key=lambda s: s.modified_at, reverse=True)
         return sources
 
-    def read(self, source: TranscriptSource) -> TranscriptDocument:
+    def read_selected(
+        self, workspace: Path, ref: str, context: dict[str, Any] | None,
+    ) -> tuple[TranscriptSource, TranscriptDocument]:
+        validate_ref(ref)
+        if context is not None:
+            raise ValueError("--cursor-context applies only to Cursor.")
+        path = self._root.resolve() / project_slug(workspace) / f"{ref}.jsonl"
+        source = exact_source(HOST, ref, path)
+        return source, self.read(source, workspace=workspace)
+
+    def read(self, source: TranscriptSource, *, workspace: Path | None = None) -> TranscriptDocument:
         doc = TranscriptDocument(source_host=HOST, source_ref=source.ref)
         seq = 0
+        verified_workspace = False
         with source.path.open("r", encoding="utf-8", errors="replace") as handle:
             for line in handle:
                 line = line.strip()
@@ -133,7 +144,8 @@ class ClaudeCodeTranscriptReader:
                 if entry.get("type") == "ai-title":
                     title = entry.get("aiTitle")
                     if isinstance(title, str) and title.strip():
-                        doc.title_hint = title.strip()
+                        doc.title_hint, hits = redact(title.strip())
+                        doc.redaction_count += hits
                     continue
 
                 if entry.get("isSidechain") or entry.get("isMeta"):
@@ -142,6 +154,14 @@ class ClaudeCodeTranscriptReader:
                 role = _ROLE_MAP.get(entry.get("type", ""))
                 if role is None:
                     continue
+                if workspace is not None:
+                    if entry.get("sessionId", source.ref) != source.ref:
+                        raise ValueError("Claude Code transcript contains a different conversation ID.")
+                    if "cwd" in entry:
+                        cwd = entry["cwd"]
+                        if not isinstance(cwd, str) or not Path(cwd).is_absolute() or Path(cwd).resolve() != workspace:
+                            raise ValueError("Claude Code transcript contains a different working directory.")
+                        verified_workspace = True
 
                 blocks, redactions = self._parse_blocks(entry.get("message"))
                 if not blocks:
@@ -150,6 +170,8 @@ class ClaudeCodeTranscriptReader:
                 seq += 1
                 doc.turns.append(TranscriptTurn(seq=seq, role=role, blocks=blocks))
                 doc.redaction_count += redactions
+        if workspace is not None and not verified_workspace:
+            raise ValueError("Claude Code transcript has no matching working-directory metadata.")
         return doc
 
     def _parse_blocks(self, message: Any) -> tuple[list[TranscriptBlock], int]:

@@ -100,6 +100,36 @@ def test_cli_and_mcp_show_conflict_after_cached_resume(deployed, monkeypatch, ca
     assert remote.resume(**IDENTITY, peek=True).checkpoint["checkpoint_id"] == winner
 
 
+@pytest.mark.parametrize("flags", [(), ("--auto",), ("--no-archive",)])
+def test_checkpoint_saves_citations_without_opening_or_uploading_transcripts(deployed, monkeypatch, capsys, flags):
+    remote, session_id = deployed.remote, deployed.session.session_id
+    _configure(monkeypatch, remote)
+    previous = remote.checkpoint(
+        session_id, next_action="initial", open_plan_path="docs/plan.md",
+        decisions=["keep the old workflow"], **checkpoint_event(None),
+    )
+
+    def unexpected(*_args, **_kwargs):
+        pytest.fail("checkpoint tried to archive a transcript")
+
+    for reader in cli.READERS:
+        monkeypatch.setattr(reader, "discover", unexpected)
+        monkeypatch.setattr(reader, "read_selected", unexpected)
+    monkeypatch.setattr(store, "store_transcript", unexpected)
+    monkeypatch.setattr(store, "archive_transcript", unexpected)
+    citation = "cursor:example-ref"
+    assert cli.main(_cli_args("checkpoint", "--cite", citation, "--no-vcs", "--json", *flags)) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["status"] == "saved" and result["transcripts"] == []
+    checkpoint = remote.get_checkpoint(session_id, result["checkpoint_id"])
+    assert checkpoint["checkpoint_id"] != previous
+    assert checkpoint["transcript_citations"] == [citation]
+    if "--auto" in flags:
+        assert checkpoint["next_action"] == "initial"
+        assert checkpoint["open_plan_path"] == "docs/plan.md"
+        assert not checkpoint["decisions"]
+
+
 def test_lost_ack_is_replayed_once_into_the_original_session(deployed, monkeypatch):
     path = deployed.spool.add(_entry(deployed, "original body", None))
     session_id = deployed.session.session_id
@@ -173,10 +203,11 @@ def test_cli_offline_event_replays_against_observed_head_without_overwriting(dep
             raise RemoteUnavailable("test offline")
 
         patch.setattr(RemoteStore, "require_checkpoint_events", unreachable)
-        assert cli.main(_cli_args("checkpoint", "--next", "offline", "--no-vcs", "--no-archive")) == 0
+        assert cli.main(_cli_args("checkpoint", "--next", "offline", "--no-vcs", "--cite", "cursor:example-ref")) == 0
     pending, = deployed.spool.entries()
     entry = json.loads(pending.read_text())
     assert entry["checkpoint"]["expected_checkpoint_id"] == first
+    assert entry["checkpoint"]["transcript_citations"] == ["cursor:example-ref"]
     assert entry["target"]["session_id"] == session_id
     winner = remote.checkpoint(session_id, next_action="online", **checkpoint_event(first))
     assert deployed.spool.flush(remote)[0]["status"] == "history_conflict"

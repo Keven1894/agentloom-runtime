@@ -1062,26 +1062,6 @@ def test_auto_refuses_to_coexist_with_an_authored_next_action():
     assert "args.auto and (args.next or args.decision)" in guard
 
 
-def test_auto_carries_the_plan_forward_but_never_the_decisions():
-    """Decisions are append-only events; next action and plan are state.
-
-    Copying a decision into every automatic checkpoint would repeat it once
-    per run in `agentloom-session decisions`, turning the corpus B2 made
-    readable back into noise.
-    """
-    import inspect
-
-    from agentloom_runtime.session import cli
-
-    source = inspect.getsource(cli.cmd_checkpoint)
-    block = source[source.index("if args.auto:") : source.index("# Archive the")]
-    code = "\n".join(
-        line for line in block.splitlines() if not line.lstrip().startswith("#")
-    )
-    assert "next_action" in code and "open_plan_path" in code
-    assert "decision" not in code, "an inherited decision would be recorded twice"
-
-
 def test_a_superseded_checkpoint_marks_its_decisions():
     class _Conn:
         def execute(self, sql, params=None):
@@ -1135,7 +1115,7 @@ def test_staleness_is_checked_before_the_expensive_work():
     from agentloom_runtime.session import cli
 
     source = inspect.getsource(cli.cmd_checkpoint)
-    assert source.index("args.if_stale") < source.index("discover_transcripts")
+    assert source.index("args.if_stale") < source.index("collect_vcs_state")
 
 
 def test_checkpoint_age_is_measured_on_the_server():
