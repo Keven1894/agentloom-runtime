@@ -15,6 +15,7 @@ from agentloom_runtime.db import connect
 from agentloom_runtime.memory.embedding_provider import embed_query, get_embedding_model
 from agentloom_runtime.memory.kg_index import search_kg_ids_by_vector
 from agentloom_runtime.memory.partition import is_node_allowed, resolve_partition
+from agentloom_runtime.memory.release_reader import current_owner_release, release_rows, released_query_vector
 
 logger = logging.getLogger("agentloom-runtime.kg.retrieval")
 
@@ -55,6 +56,19 @@ def _keyword_search(
     words = [w.strip() for w in query.lower().split() if len(w.strip()) > 3]
     if not words:
         return []
+    release = current_owner_release()
+    if release is not None:
+        matches = (
+            row for row in release_rows(release, "knowledge")
+            if (not node_types or row.get("node_type") in node_types)
+            and any(word in ((row.get("content") or "") + " " + (row.get("topic") or "")).lower() for word in words)
+            and _row_allowed(row, allowed_categories=allowed_categories, max_visibility=max_visibility,
+                             node_set=node_set)
+        )
+        ordered = sorted(matches, key=lambda row: (-len(row.get("content") or ""), row["id"]))
+        keys = ("id", "source_file", "node_id", "node_type", "topic", "content")
+        return [{**{key: row.get(key) for key in keys}, "score": 0.5, "search_mode": "keyword"}
+                for row in ordered[:top_k]]
     conn = connect()
     try:
         conditions = " OR ".join(
@@ -161,8 +175,9 @@ def search_kg(
     if node_ids is not None:
         node_ids = set(node_ids)
 
-    model = get_embedding_model()
-    query_vec = embed_query(query.strip(), model=model)
+    release = current_owner_release()
+    query_vec = (released_query_vector(query.strip()) if release is not None
+                 else embed_query(query.strip(), model=get_embedding_model()))
     if query_vec:
         results = _vector_search(query_vec, top_k, node_types, allowed_categories=allowed_categories,
                                  max_visibility=max_visibility, node_ids=node_ids)

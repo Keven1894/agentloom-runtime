@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from collections.abc import Collection, Iterable
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
@@ -16,6 +17,17 @@ class CandidateError(ValueError):
 def release_digest(value: object) -> str:
     encoded = json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
+
+
+def checked_release_vector(vector: object, dimensions: int) -> list[float]:
+    if not isinstance(vector, list) or len(vector) != dimensions:
+        raise CandidateError("Release vector has the wrong dimension")
+    try:
+        if all(type(item) in (int, float) and math.isfinite(item) for item in vector):
+            return [float(item) for item in vector]
+    except OverflowError:
+        pass
+    raise CandidateError("Release vector must contain finite numbers")
 
 
 @dataclass(frozen=True)

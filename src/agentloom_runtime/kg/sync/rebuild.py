@@ -70,7 +70,7 @@ from typing import Any, Callable, Iterable, Protocol
 from agentloom_runtime.db import connect, get_database_settings, is_mysql
 from agentloom_runtime.db import dialect as sql_dialect
 from agentloom_runtime.kg.paths import get_instance_id, get_kg_dir, get_repo_root, get_sync_report_path, kg_files
-from agentloom_runtime.kg.store_owner import check_owner, claim
+from agentloom_runtime.kg.store_owner import StoreOwnedByAnotherInstance, check_owner, claim, guard_legacy_catalog
 from agentloom_runtime.kg.sync.graph_sync import run_graph_sync
 from agentloom_runtime.memory.chunking import chunk_id, chunk_markdown
 from agentloom_runtime.memory.release_validation import CandidateError, CandidateSources, validate_candidate_ids
@@ -741,6 +741,7 @@ def apply_diff(
     now = datetime.now().isoformat()
 
     try:
+        guard_legacy_catalog(conn, lock=True)
         # Delete stale rows.
         if diff.to_delete:
             placeholders = ",".join("?" * len(diff.to_delete))
@@ -844,6 +845,12 @@ def main() -> int:
         conn.close()
         return 4
     if not dry_run:
+        try:
+            guard_legacy_catalog(conn)
+        except StoreOwnedByAnotherInstance as exc:
+            print(f"   REFUSED: {exc}")
+            conn.close()
+            return 4
         ensure_table(conn)
         if instance:
             claim(conn, instance)
@@ -852,8 +859,15 @@ def main() -> int:
 
     if args.reset and not dry_run:
         print("\n2) --reset: truncating knowledge_embeddings")
-        conn.execute("DELETE FROM knowledge_embeddings")
-        conn.commit()
+        try:
+            guard_legacy_catalog(conn, lock=True)
+            conn.execute("DELETE FROM knowledge_embeddings")
+            conn.commit()
+        except StoreOwnedByAnotherInstance as exc:
+            conn.rollback()
+            conn.close()
+            print(f"   REFUSED: {exc}")
+            return 4
         existing: dict[str, tuple[str, str | None]] = {}
     elif args.reset and dry_run:
         print("\n2) --reset requested but in DRY-RUN, skipping truncate")

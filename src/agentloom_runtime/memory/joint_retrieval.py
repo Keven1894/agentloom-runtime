@@ -9,6 +9,7 @@ from typing import Any
 from agentloom_runtime.memory.docshare_index import search_doc_ids_by_vector
 from agentloom_runtime.memory.embedding_provider import embed_query, get_embedding_model
 from agentloom_runtime.memory.kg_index import search_kg_ids_by_vector
+from agentloom_runtime.memory.release_reader import current_owner_release, released_query_vector
 
 logger = logging.getLogger("agentloom-runtime.memory.joint_retrieval")
 
@@ -62,8 +63,14 @@ def search_kg_docshare_joint(
         return [], [], "empty"
 
     use_rrf = retrieval_use_rrf() if use_rrf is None else use_rrf
-    model = get_embedding_model()
-    query_vec = embed_query(query, model=model)
+    release = current_owner_release()
+    if release is not None:
+        manifest = release.manifest()
+        model = manifest["model"] if manifest is not None else None
+        query_vec = released_query_vector(query)
+    else:
+        model = get_embedding_model()
+        query_vec = embed_query(query, model=model)
     if not query_vec:
         return [], [], "no_embed"
 

@@ -184,6 +184,9 @@ def apply_diff(conn: Any, spec: TableSpec, diff: Diff, embeddings: dict[str, Opt
     updates = ", ".join(f"{c} = VALUES({c})" for c in cols[1:]) + ", updated_at = VALUES(updated_at)"
     where, params = _scope_sql(scope)
     try:
+        if spec.table in {"knowledge_embeddings", "plan_embeddings"}:
+            from agentloom_runtime.kg.store_owner import guard_legacy_catalog
+            guard_legacy_catalog(conn, lock=True)
         if diff.to_delete:
             marks_del = ",".join("?" * len(diff.to_delete))
             conn.execute(f"DELETE FROM {spec.table} WHERE id IN ({marks_del}) AND embedding_model = ?{where}",
@@ -224,12 +227,23 @@ def rebuild(conn: Any, spec: TableSpec, chunks: Sequence[Any], *, model: str, co
             log: Callable[[str], None] = print,
             scope: Optional[Mapping[str, Any]] = None) -> RebuildResult:
     """Bring ``spec.table`` (or the ``scope`` slice of it) in line with ``chunks``. A dry run (the default) writes nothing."""
+    from agentloom_runtime.kg.store_owner import guard_legacy_catalog
+
+    legacy_catalog = spec.table in {"knowledge_embeddings", "plan_embeddings"}
     where, params = _scope_sql(scope)
     if commit:
+        if legacy_catalog:
+            guard_legacy_catalog(conn)
         ensure_table(conn, spec, mysql=mysql)
     if reset and commit:
-        conn.execute(f"DELETE FROM {spec.table} WHERE embedding_model = ?{where}", (model, *params))
-        conn.commit()
+        try:
+            if legacy_catalog:
+                guard_legacy_catalog(conn, lock=True)
+            conn.execute(f"DELETE FROM {spec.table} WHERE embedding_model = ?{where}", (model, *params))
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
         existing: dict[str, tuple[str, Optional[str]]] = {}
     else:
         existing = load_existing(conn, spec, model, scope)

@@ -5,15 +5,22 @@ import json
 import os
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from copy import deepcopy
 from pathlib import Path
+from threading import Barrier
 
 import pytest
 
 import agentloom_runtime
+from agentloom_runtime.db import migrate
+from agentloom_runtime.db.adapter import DatabaseSettings, connect, settings_from_url
 from agentloom_runtime.kg.sync.rebuild import collect_candidate_chunks
 from agentloom_runtime.memory.plan_sync import collect_plan_candidate
-from agentloom_runtime.memory.release_preview import preview_release
+from agentloom_runtime.memory.release_preview import build_release_candidate, preview_release
+from agentloom_runtime.memory.release_publisher import TrustedGitHead, publish_release
+from agentloom_runtime.memory.release_store import ReleaseConflict, ReleaseStore
 from agentloom_runtime.memory.release_validation import CandidateError, CandidateSources
 
 GRAPH = "graphs/knowledge.json"
@@ -204,3 +211,317 @@ def test_cli_previews_without_worktree_configuration_or_database(catalog):
     )
     assert json.loads(response.stdout)["manifest"]["commit"] == first
     assert "End marker" not in response.stdout
+
+
+# Release activation reads the full legacy catalog, so this database must be
+# separate from the shared MySQL fixtures that populate it for index tests.
+RELEASE_MYSQL_URL = os.environ.get("AGENTLOOM_TEST_RELEASE_MYSQL_URL")
+
+
+@pytest.fixture(params=["sqlite", "mysql"] if RELEASE_MYSQL_URL else ["sqlite"])
+def release_db(request, tmp_path):
+    settings = (settings_from_url(RELEASE_MYSQL_URL) if request.param == "mysql"
+                else DatabaseSettings(driver="sqlite", path=str(tmp_path / "release.db")))
+
+    def open_db():
+        return connect(settings=settings)
+
+    with open_db() as conn:
+        migrate.apply_migrations("owner", conn=conn)
+        for table in ("owner_release_rows", "owner_releases", "owner_release_state", "owner_release_revocations"):
+            conn.execute(f"DELETE FROM {table} WHERE instance_id = ?", ["fixture"])
+        conn.commit()
+    return open_db
+
+
+def _publish(store, candidate, expected=None, **options):
+    commit = candidate.manifest["commit"]
+    return store.publish(candidate, expected=expected or store.state("fixture"),
+                         trusted_head=options.pop("trusted_head", lambda source: commit),
+                         is_ancestor=options.pop("is_ancestor", lambda a, b: True), **options)
+
+
+def test_publish_preserves_pinned_catalog_and_never_restores_revoked_predecessor(catalog, release_db):
+    repo, policy, first, graph, write, commit, approved = catalog
+    store = ReleaseStore(release_db)
+    original = build_release_candidate(repo, first, policy)
+    initial = store.state("fixture")
+    first_state = _publish(store, original, initial)
+    pinned = store.pin("fixture")
+    assert _publish(store, original, initial) == first_state
+    assert pinned.rows("knowledge") and pinned.rows("plans") and pinned.rows("registry")
+    assert all(row.embedding is None for row in pinned.rows("knowledge"))
+
+    write("unrelated.md", "A change outside the release policy.")
+    unchanged_commit = commit("unrelated.md")
+    unchanged = build_release_candidate(repo, unchanged_commit, policy, pinned.manifest())
+    advanced = _publish(store, unchanged, first_state)
+    assert advanced.active_release == first_state.active_release
+    assert advanced.last_checked_commit == unchanged_commit
+
+    graph["edges"] = [{"source": "entry", "target": "entry", "type": "related"}]
+    write(GRAPH, json.dumps(graph))
+    next_commit = commit(GRAPH)
+    policy["permission_scope"] = "updated-synthetic-scope"
+    policy["approved_source_hashes"].update(approved(GRAPH))
+    updated = build_release_candidate(repo, next_commit, policy, pinned.manifest())
+    vectors = {layer: {chunk.id: [0.30000000000000004, 0.1] for chunk in chunks}
+               for layer, chunks in updated.chunks.items()}
+    active = _publish(store, updated, advanced, vectors=vectors)
+    assert active.previous_release == first_state.active_release
+    assert pinned.state.active_release != active.active_release
+    assert "edges" not in pinned.rows("graph")[0].payload
+    assert store.pin("fixture").rows("graph")[0].payload["edges"] == graph["edges"]
+    assert store.pin("fixture").rows("knowledge")[0].embedding == pytest.approx([0.3, 0.1])
+
+    store.revoke_scope("fixture", original.manifest["permission_fingerprint"])
+    assert pinned.manifest() is None and pinned.rows("plans") == []
+    assert store.rollback(active).active_release is None
+    with pytest.raises(ReleaseConflict, match="revoked"):
+        _publish(store, original)
+
+
+def test_failed_stage_and_moved_head_leave_previous_release_active(catalog, release_db, monkeypatch):
+    repo, policy, first, graph, write, commit, approved = catalog
+    store = ReleaseStore(release_db)
+    old = _publish(store, build_release_candidate(repo, first, policy))
+    graph["edges"] = [{"source": "entry", "target": "entry", "type": "related"}]
+    write(GRAPH, json.dumps(graph))
+    next_commit = commit(GRAPH)
+    policy["approved_source_hashes"].update(approved(GRAPH))
+    candidate = build_release_candidate(repo, next_commit, policy, store.pin("fixture").manifest())
+
+    def corrupt(conn, instance, release, manifest, rows):
+        stage(conn, instance, release, manifest, rows)
+        conn.execute("UPDATE owner_release_rows SET payload_json = ? WHERE instance_id = ? AND release_id = ?",
+                     ["{}", instance, release])
+
+    stage = store._stage
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "_stage", corrupt)
+        with pytest.raises(CandidateError, match="rows failed readback"):
+            _publish(store, candidate, old)
+    assert store.state("fixture") == old
+    heads = iter([next_commit, first])
+    with pytest.raises(ReleaseConflict, match="head changed"):
+        _publish(store, candidate, old, trusted_head=lambda source: next(heads))
+    assert store.pin("fixture").manifest()["commit"] == first
+    new = _publish(store, candidate, old)
+    assert new.active_release != old.active_release
+    assert store.rollback(new).active_release == old.active_release
+
+
+def test_revocation_between_staging_and_activation_prevents_pointer_switch(catalog, release_db, monkeypatch):
+    repo, policy, first, *_ = catalog
+    candidate = build_release_candidate(repo, first, policy)
+    store = ReleaseStore(release_db)
+    write = store._write
+    revoked = False
+
+    @contextmanager
+    def revoke_after_stage():
+        nonlocal revoked
+        with write() as conn:
+            yield conn
+        if not revoked:
+            revoked = True
+            ReleaseStore(release_db).revoke_scope("fixture", candidate.manifest["permission_fingerprint"])
+
+    monkeypatch.setattr(store, "_write", revoke_after_stage)
+    with pytest.raises(ReleaseConflict, match="revoked"):
+        _publish(store, candidate)
+    assert revoked and store.pin("fixture").manifest() is None
+
+
+def test_only_one_publisher_advances_the_same_expected_generation(catalog, release_db):
+    repo, policy, first, _, _, _, _ = catalog
+    store = ReleaseStore(release_db)
+    expected = store.state("fixture")
+    ready = Barrier(2)
+
+    def publish(scope):
+        candidate = build_release_candidate(repo, first, dict(policy, permission_scope=scope))
+        ready.wait(timeout=10)
+        return _publish(store, candidate, expected)
+
+    with ThreadPoolExecutor(max_workers=2) as threads:
+        jobs = [threads.submit(publish, scope) for scope in ("synthetic-a", "synthetic-b")]
+        results = []
+        for job in jobs:
+            try:
+                results.append(job.result(timeout=20))
+            except ReleaseConflict:
+                pass
+    assert results == [store.state("fixture")]
+    assert results[0].generation == 1
+
+
+def test_release_reconciles_trusted_git_and_enforces_embedding_modes(catalog, release_db, tmp_path):
+    repo, policy, first, _, write, commit, approved = catalog
+    remote = tmp_path / "trusted.git"
+    subprocess.run(["git", "init", "-q", "--bare", str(remote)], check=True)
+
+    def move(ref):
+        subprocess.run(["git", "-C", str(repo), "-c", "core.hooksPath=/dev/null",
+                        "push", "-q", remote.as_uri(), f"+{ref}:refs/heads/main"], check=True)
+
+    move(first)
+    trusted = TrustedGitHead(policy["repository"], policy["branch"], remote.as_uri())
+    store = ReleaseStore(release_db)
+    sends, reports = [], []
+
+    def provider(texts, *, model):
+        sends.extend(texts)
+        assert model == policy["embedding_model"]
+        return [[1.0, 2.0] for _ in texts]
+
+    initial = publish_release(store, repo, policy, trusted_head=trusted, embed=provider)
+    assert publish_release(store, repo, policy, trusted_head=trusted) == initial
+    assert sends == []
+    with pytest.raises(CandidateError, match="without verified reuse"):
+        publish_release(store, repo, policy, trusted_head=trusted, mode="reuse-only", embed=provider)
+    policy["embedding_approved_paths"] = [DOCUMENT]
+    with pytest.raises(CandidateError, match="without verified reuse"):
+        publish_release(store, repo, policy, trusted_head=trusted, mode="scoped", embed=provider, report=reports.append)
+    assert sends == [] and reports[-1]["blocked"] > 0
+    assert store.state("fixture") == initial
+
+    policy["embedding_approved_paths"] = [DOCUMENT, PLAN]
+    with pytest.raises(CandidateError, match="incomplete"):
+        publish_release(store, repo, policy, trusted_head=trusted, mode="scoped", embed=lambda texts, model: [])
+    assert store.state("fixture") == initial
+    state = publish_release(store, repo, policy, trusted_head=trusted, mode="scoped", embed=provider)
+    calls = len(sends)
+    assert calls > 0 and state.previous_release == initial.active_release
+    assert publish_release(store, repo, policy, trusted_head=trusted, mode="reuse-only", embed=provider) == state
+    assert len(sends) == calls
+    assert "End marker" not in json.dumps(reports)
+
+    # A notification was missed. Polling advances to the remote head without
+    # re-embedding catalog rows when only an unrelated file changed.
+    write("later.md", "Not part of the approved release.")
+    later = commit("later.md")
+    move(later)
+    advanced = publish_release(store, repo, policy, trusted_head=trusted, mode="reuse-only")
+    assert advanced.last_checked_commit == later and advanced.active_release == state.active_release
+    assert len(sends) == calls
+    move(first)
+    with pytest.raises(ReleaseConflict, match="diverged"):
+        publish_release(store, repo, policy, trusted_head=trusted, mode="scoped", embed=provider)
+    assert store.state("fixture") == advanced and len(sends) == calls
+
+
+def test_release_rechecks_scope_between_provider_batches(catalog, release_db, monkeypatch):
+    from agentloom_runtime.memory import release_publisher
+
+    repo, policy, first, *_ = catalog
+    store = ReleaseStore(release_db)
+    policy["embedding_approved_paths"] = [DOCUMENT, PLAN]
+    scope = build_release_candidate(repo, first, policy).manifest["permission_fingerprint"]
+    monkeypatch.setattr(release_publisher, "BATCH_SIZE", 1)
+    sends = []
+
+    def revoke(texts, *, model):
+        sends.extend(texts)
+        store.revoke_scope("fixture", scope)
+        return [[1.0, 2.0] for _ in texts]
+
+    with pytest.raises(ReleaseConflict, match="revoked"):
+        publish_release(store, repo, policy, trusted_head=lambda source: first, mode="scoped", embed=revoke)
+    assert len(sends) == 1
+    assert store.pin("fixture").manifest() is None
+
+
+def test_first_release_checks_legacy_coverage_before_provider_calls(catalog, release_db):
+    repo, policy, first, *_ = catalog
+    store = ReleaseStore(release_db)
+    policy["embedding_approved_paths"] = [DOCUMENT, PLAN]
+    with release_db() as conn:
+        conn.execute("CREATE TABLE IF NOT EXISTS knowledge_embeddings (id VARCHAR(64) PRIMARY KEY, node_id TEXT)")
+        conn.execute("INSERT INTO knowledge_embeddings (id, node_id) VALUES (?, ?)", ["old-fixture", "old-entry"])
+        conn.commit()
+    try:
+        with pytest.raises(CandidateError, match="omit legacy knowledge"):
+            publish_release(store, repo, policy, trusted_head=lambda source: first, mode="scoped",
+                            embed=lambda *args, **kwargs: pytest.fail("source text was sent before coverage validation"))
+        assert store.state("fixture").active_release is None
+    finally:
+        with release_db() as conn:
+            conn.execute("DELETE FROM knowledge_embeddings WHERE id = ?", ["old-fixture"])
+            conn.commit()
+
+
+def test_published_catalog_request_pins_knowledge_skills_plans_and_embeds_once(catalog, release_db):
+    from agentloom_runtime.kg.team import TeamSettings
+    from agentloom_runtime.service import MemoryTokenStore, ServicePolicy, ToolService
+    from agentloom_runtime.service.team_tools import team_tools
+
+    repo, policy, _, _, write, commit, approved = catalog
+    skills = "graphs/skills.json"
+    write(skills, json.dumps({"skills": [{"id": "method", "name": "Example method",
+                                        "description": "A synthetic method with enough detail to search."}]}))
+    first = commit(skills)
+    policy["graphs"]["builder-skills"] = skills
+    policy["approved_source_hashes"].update(approved(skills))
+    store = ReleaseStore(release_db)
+    first_candidate = build_release_candidate(repo, first, policy)
+    def publish(candidate, **options):
+        return _publish(store, candidate, **options)
+    state = publish(first_candidate)
+    token_store = MemoryTokenStore()
+    principal = token_store.issue("fixture", "operator", "release-test", scopes={"kg:read"})[0]
+    partner = token_store.issue("partner", "operator", "release-test", scopes={"kg:read"})[0]
+    queries = []
+    activate_during_query = None
+
+    def embed(query, *, model):
+        queries.append((query, model))
+        if activate_during_query is not None:
+            activate_during_query()
+        return [1.0, 2.0]
+
+    tools = team_tools(TeamSettings("fixture"), connect=release_db, owner_release_store=store,
+                       release_query_embed=embed)
+    service = ToolService(tools, ServicePolicy(mode="enforce", audience="release-test"), token_store)
+
+    def run(token):
+        return service.call_tool({"name": "memory/search_published", "arguments": {"query": "synthetic"}}, token)
+
+    assert run(partner)["isError"]
+    lexical = json.loads(run(principal)["content"][0]["text"])
+    assert [bool(lexical[layer]) for layer in ("knowledge", "skills", "plans")] == [True, True, True]
+    assert lexical["release"] == state.active_release and queries == []
+    vectors = {layer: {row.id: [1.0, 2.0] for row in rows} for layer, rows in first_candidate.chunks.items()}
+    vector_state = publish(first_candidate, vectors=vectors)
+
+    write(PLAN, TEXT.replace("A synthetic paragraph.", "A different narrative."))
+    latest = commit(PLAN)
+    policy["approved_source_hashes"].update(approved(PLAN))
+    updated = build_release_candidate(repo, latest, policy, store.pin("fixture").manifest())
+    activate_during_query = lambda: publish(updated)
+    prior = json.loads(run(principal)["content"][0]["text"])
+    assert len(queries) == 1 and prior["release"] == vector_state.active_release
+    assert all(prior[layer] for layer in ("knowledge", "skills", "plans"))
+    assert all("different narrative" not in row["excerpt"] for row in prior["plans"])
+    assert store.state("fixture").active_release != vector_state.active_release
+
+
+def test_legacy_writes_stay_fenced_after_rollback(catalog, release_db, tmp_path):
+    from agentloom_runtime.db import dialect
+    from agentloom_runtime.kg.store_owner import StoreOwnedByAnotherInstance
+    from agentloom_runtime.kg.sync import rebuild as kg_rebuild
+    from agentloom_runtime.memory.plan_sync import PlanLayout, sync_plans
+
+    repo, policy, first, *_ = catalog
+    store = ReleaseStore(release_db)
+    state = _publish(store, build_release_candidate(repo, first, policy))
+    store.rollback(state)
+    with release_db() as conn:
+        with pytest.raises(StoreOwnedByAnotherInstance, match="published catalog"):
+            kg_rebuild.apply_diff(conn, kg_rebuild.DiffReport(), {}, {})
+        with pytest.raises(StoreOwnedByAnotherInstance, match="published catalog"):
+            sync_plans(conn, PlanLayout(repo_root=repo), model="fixture-embed", commit=True, reset=True,
+                       mysql=dialect.of(conn) == dialect.MYSQL)
+        with pytest.raises(StoreOwnedByAnotherInstance, match="published catalog"):
+            sync_plans(conn, PlanLayout(repo_root=repo), model="fixture-embed", registry=True)
+    assert store.state("fixture").active_release is None

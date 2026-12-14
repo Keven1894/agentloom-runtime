@@ -59,7 +59,9 @@ __all__ = [
 
 LEDGER_TABLE = "agentloom_schema_history"
 
-GROUPS = ("core", "session", "service", "team", "events", "business")
+GROUPS = ("core", "session", "service", "team", "events", "business", "owner")
+_OWNER_TABLES = ("owner_release_state", "owner_releases", "owner_release_rows", "owner_release_revocations")
+_LEGACY_OWNER_MIGRATIONS = {"026_owner_releases.sql", "0004_owner_releases.sql"}
 
 
 @dataclass(frozen=True)
@@ -101,6 +103,7 @@ MIGRATIONS: tuple[Migration, ...] = (
     Migration("026_session_source_token.sql", "session", "which device token wrote a checkpoint or transcript"),
     Migration("027_memory_index_events.sql", "events", "durable index work with version and lease fencing"),
     Migration("028_business_mutations.sql", "business", "optional business versions and mutation receipts"),
+    Migration("029_owner_releases.sql", "owner", "versioned releases, active pointer and permission revocations"),
 )
 
 # The local SQLite store: the current session-core schema in one file (SQLite
@@ -112,6 +115,7 @@ SQLITE_MIGRATIONS: tuple[Migration, ...] = (
     Migration("0004_session_source_token.sql", "session", "which device token wrote a checkpoint"),
     Migration("0005_memory_index_events.sql", "events", "durable index work with version and lease fencing"),
     Migration("0006_business_mutations.sql", "business", "optional business versions and mutation receipts"),
+    Migration("0007_owner_releases.sql", "owner", "versioned releases, active pointer and permission revocations"),
 )
 
 
@@ -410,6 +414,14 @@ def apply_migrations(
     dialect = sql_dialect.of(conn)
     try:
         selected = select_through(_selected(group, dialect), through)
+        owner_step = next((item for item in selected if item.group == "owner"), None)
+        if owner_step is not None:
+            recorded = _ledger_rows(conn) if sql_dialect.table_exists(conn, LEDGER_TABLE) else {}
+            if owner_step.filename not in recorded and (
+                _LEGACY_OWNER_MIGRATIONS.intersection(recorded)
+                or any(sql_dialect.table_exists(conn, table) for table in _OWNER_TABLES)
+            ):
+                raise ValueError("Existing owner-release schema requires an explicit verified migration adoption.")
         ensure_ledger(conn)
         recorded = _ledger_rows(conn)
 
