@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.9.0 — 2026-12-14
 
 ### Added
 - **Which device token wrote each checkpoint and transcript** (#40). Migration 026 (MySQL) adds a nullable
@@ -65,6 +65,18 @@
   deletions and revoked permission scopes (`--previous` compares with an earlier manifest). It has no publication, database or
   embedding step, never reads vectors, and an empty `embedding_approved_paths` grants no external processing. Details:
   `docs/memory/release-preview.md`.
+- **Activate and roll back reviewed catalogs**
+  ([#50](https://github.com/Keven1894/agentloom-runtime/pull/50)). The optional `owner` group adds release, staging,
+  and pointer tables in MySQL migration 029 and SQLite migration 0007. The publisher resolves a trusted Git branch,
+  verifies the reviewed candidate, and switches the active pointer only after readback. Authenticated catalog queries
+  use a single release per request. Once activated, the controlled path fences legacy knowledge and plan writes.
+  Embeddings are disabled by default, with explicit reuse-only and approved-scope modes. See `docs/memory/release-preview.md`
+  for adoption, permission checks, and rollback.
+- **Retry task updates and message replies safely**
+  ([#51](https://github.com/Keven1894/agentloom-runtime/pull/51)). Apply `events` and the optional `business` group
+  (MySQL 028 or SQLite 0006) when using the CORE adapter. The adapter commits a version, receipt, and index event
+  with the source mutation, checks current permissions before replay, and withholds stale search documents until
+  indexing catches up. Session-only deployments need neither group. See `docs/memory/business-mutations.md`.
 
 ### Changed
 - `agentloom-session checkpoint` and `checkpoint --auto` save summary state only.
@@ -88,6 +100,8 @@
   frozen teaching instance.
 
 ### Fixed
+- `agentloom-session init` and `doctor` accept the registered optional migration groups, including `events`,
+  `business`, and `owner`. `init --status` inspects the selected group without creating a ledger.
 - **A client on Windows could not `resume` against a session service** (found in the unreleased guarded-checkpoint work,
   #44). `Spool._write` renamed its temp file while the file was still open, which Windows refuses (`WinError 32`) and POSIX
   allows. The spool writes on every remote `resume` (the observed head) as well as for an offline checkpoint, so every guarded
