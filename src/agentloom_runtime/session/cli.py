@@ -26,6 +26,7 @@ from agentloom_runtime.session import mode as session_modes
 from agentloom_runtime.session.identity import (
     detect_host_context,
     detect_workspace_key,
+    explicit_lane,
     resolve_lane,
     resolve_operator_id,
 )
@@ -58,6 +59,21 @@ def _lane(args: argparse.Namespace) -> str:
     return resolve_lane(getattr(args, "lane", None))
 
 
+def _lane_for_call(args: argparse.Namespace) -> Optional[str]:
+    """The lane to send: against a session service an omitted lane stays None.
+
+    The service then applies the agent's default, which may be this device's
+    ``dev/<device-id>`` lane. The local store has no such policy: ``default``.
+    """
+    if store.mode == "remote":
+        return explicit_lane(getattr(args, "lane", None))
+    return _lane(args)
+
+
+def _lane_omitted(args: argparse.Namespace) -> bool:
+    return store.mode == "remote" and explicit_lane(getattr(args, "lane", None)) is None
+
+
 def _emit(payload: Any, text: str, as_json: bool) -> None:
     print(json.dumps(payload, indent=2, ensure_ascii=False, default=str) if as_json else text)
 
@@ -67,11 +83,11 @@ def _resolve_session_id(args: argparse.Namespace) -> str:
     if getattr(args, "session", None):
         return args.session
     agent_id, operator_id, workspace_key = _identity(args)
-    lane = _lane(args)
+    lane = _lane_for_call(args)
     pack = store.resume(agent_id, operator_id, workspace_key, lane=lane)
     if pack is None:
         raise SystemExit(
-            f"error: no open session for this identity in lane '{lane}'. "
+            f"error: no open session for this identity in lane '{lane or 'the default for this device'}'. "
             "Run 'agentloom-session open' first."
         )
     return pack.session.session_id
@@ -106,7 +122,7 @@ def cmd_whoami(args: argparse.Namespace) -> int:
 def cmd_open(args: argparse.Namespace) -> int:
     agent_id, operator_id, workspace_key = _identity(args)
     host = detect_host_context(Path(args.path) if args.path else None)
-    lane = _lane(args)
+    lane = _lane_for_call(args)
     try:
         session, created = store.open_session(
             agent_id,
@@ -151,7 +167,7 @@ def cmd_resume(args: argparse.Namespace) -> int:
         agent_id,
         operator_id,
         workspace_key,
-        lane=_lane(args),
+        lane=_lane_for_call(args),
         host=host,
         peek=peek,
     )
@@ -160,9 +176,9 @@ def cmd_resume(args: argparse.Namespace) -> int:
     if payload is not None:
         payload["host_switch"] = store.detect_host_switch(pack, host.host_hint)
     if payload is not None and not peek:
-        Spool().remember(dict(agent_id=agent_id, operator_id=operator_id,
-                              workspace_key=workspace_key, lane=_lane(args)),
-                         pack.session.session_id, (pack.checkpoint or {}).get("checkpoint_id"))
+        Spool().remember_resolved(dict(agent_id=agent_id, operator_id=operator_id, workspace_key=workspace_key),
+                                  pack.session, (pack.checkpoint or {}).get("checkpoint_id"),
+                                  omitted=_lane_omitted(args))
 
     _emit(
         payload,
@@ -243,14 +259,20 @@ def _spool_checkpoint(args: argparse.Namespace, exc: RemoteUnavailable) -> int:
         raise SystemExit("error: no agent id. Pass --agent or set AGENTLOOM_AGENT_ID.")
     workspace_path = Path(args.path) if args.path else Path.cwd()
     vcs = collect_vcs_state(workspace_path) if not args.no_vcs else None
+    identity = {
+        "agent_id": agent_id,
+        "operator_id": resolve_operator_id(args.operator),
+        "workspace_key": (args.workspace or session_modes.pinned_workspace()
+                          or detect_workspace_key(Path(args.path) if args.path else None)),
+        "lane": _lane_for_call(args),
+    }
+    if identity["lane"] is None:
+        # Freeze the lane the service chose when this machine last resumed, so a
+        # replay cannot land elsewhere. Unknown: the same device token resolves it.
+        identity["lane"] = Spool().observed(identity).get("lane")
     entry = (
         {
-            "identity": {
-                "agent_id": agent_id,
-                "operator_id": resolve_operator_id(args.operator),
-                "workspace_key": args.workspace or detect_workspace_key(Path(args.path) if args.path else None),
-                "lane": _lane(args),
-            },
+            "identity": identity,
             "checkpoint": {
                 "next_action": args.next,
                 "open_plan_path": args.plan,
@@ -308,8 +330,11 @@ def cmd_checkpoint(args: argparse.Namespace) -> int:
             "It cannot also take --next or --decision; drop --auto to author them."
         )
 
+    resolved_session = None
     if args.session:
         session_id = args.session
+        # An explicit session id carries its own lane; read it rather than assume.
+        resolved_session = store.get_session(session_id)
     else:
         session, _ = store.open_session(
             agent_id,
@@ -317,9 +342,10 @@ def cmd_checkpoint(args: argparse.Namespace) -> int:
             workspace_key,
             title=args.title,
             host=host,
-            lane=_lane(args),
+            lane=_lane_for_call(args),
         )
         session_id = session.session_id
+        resolved_session = session
 
     # Asked before anything expensive: the point of --if-stale is that most
     # invocations do nothing, so discovering that must cost one SELECT rather
@@ -392,8 +418,12 @@ def cmd_checkpoint(args: argparse.Namespace) -> int:
     event = ((receipt or {}).get("payload") or {}).get("checkpoint_event", {})
     historical = event.get("historical", False)
     if not historical:
-        Spool().remember(dict(agent_id=agent_id, operator_id=operator_id,
-                              workspace_key=workspace_key, lane=_lane(args)), session_id, checkpoint_id)
+        identity = dict(agent_id=agent_id, operator_id=operator_id, workspace_key=workspace_key)
+        if resolved_session is not None:
+            Spool().remember_resolved(identity, resolved_session, checkpoint_id,
+                                      omitted=_lane_omitted(args) and not args.session)
+        else:
+            Spool().remember(dict(identity, lane=_lane(args)), session_id, checkpoint_id)
     status = "history_conflict" if historical else "saved"
     lines = [f"checkpoint {checkpoint_id} {status} for session {session_id}"]
     if historical:

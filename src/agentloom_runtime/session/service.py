@@ -30,6 +30,7 @@ from types import ModuleType
 from typing import Any, Callable, Optional
 
 from agentloom_runtime.session import codec
+from agentloom_runtime.session.identity import DEFAULT_LANE, device_lane_name
 from agentloom_runtime.session.tokens import (
     AuditSink,
     Principal,
@@ -88,6 +89,10 @@ POLICY: dict[str, str] = {
 assert set(POLICY) == set(codec.OPERATIONS), "every remote operation needs a policy"
 
 
+# Operations whose ``lane`` argument the service resolves when the client omits it.
+LANE_OPERATIONS = frozenset({"open_session", "resume"})
+
+
 class Denied(Exception):
     def __init__(self, status: int, code: str, message: str = ""):
         self.status = status
@@ -105,6 +110,7 @@ class SessionService:
         store: Optional[ModuleType] = None,
         embed_query: Optional[Callable[..., Optional[list[float]]]] = None,
         guarded_agents: Optional[frozenset[str]] = None,
+        device_lane_agents: Optional[frozenset[str]] = None,
     ):
         if store is None:
             from agentloom_runtime.session import store as default_store
@@ -117,6 +123,24 @@ class SessionService:
         # None is strict for every agent. A staged deployment may select its
         # upgraded Owner while other instances retain their existing protocol.
         self.guarded_agents = guarded_agents
+        # Agents whose omitted lane means this device's own lane, dev/<device-id>.
+        # None (the default) keeps the shared "default" lane for everyone.
+        self.device_lane_agents = frozenset(a.casefold() for a in device_lane_agents or ())
+
+    def default_lane(self, principal: Principal, agent_id: str) -> str:
+        """The lane an omitted ``lane`` means for this caller.
+
+        Resolved on the server from the token's device, after authentication, so
+        a client cannot choose another device's lane by omission. Renaming the
+        machine or rotating its token keeps the device key and so the lane.
+        """
+        if agent_id.casefold() not in self.device_lane_agents:
+            return DEFAULT_LANE
+        if principal.device_id and principal.agent_id.casefold() == agent_id.casefold():
+            return device_lane_name(principal.device_id)
+        raise Denied(HTTPStatus.BAD_REQUEST, "device_identity_required",
+                     "This agent's default lane is per device, and this token names no device. "
+                     "Pass an explicit lane, or use a token issued for a device.")
 
     def embed(self, query: str, model: Optional[str]) -> Optional[list[float]]:
         """Query embedding on the service, so clients need no embedding key.
@@ -147,6 +171,9 @@ class SessionService:
             if op not in POLICY:
                 raise Denied(HTTPStatus.BAD_REQUEST, "unknown_operation", op)
             call_args = codec.decode_args(args or {})
+            if op in LANE_OPERATIONS and not (isinstance(call_args.get("lane"), str) and call_args["lane"].strip()):
+                target = call_args.get("agent_id") if principal.is_admin and call_args.get("agent_id") else principal.agent_id
+                call_args["lane"] = self.default_lane(principal, str(target))
             fn = self._authorize(principal, op, call_args)
             guarded = self.guarded_agents is None or principal.agent_id in self.guarded_agents
             if op == "checkpoint" and guarded and (
@@ -326,6 +353,8 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser = argparse.ArgumentParser(prog="agentloom-session-service", description=__doc__.split("\n\n")[0])
     parser.add_argument("--host", default="127.0.0.1", help="bind address (default 127.0.0.1)")
     parser.add_argument("--port", type=int, default=8791)
+    parser.add_argument("--device-lane-agent", action="append",
+                        help="an omitted lane means this device's lane, dev/<device-id>, for this agent (repeatable)")
     parser.add_argument("--guarded-agent", action="append", help="require checkpoint protocol 2 for this agent (repeatable; default: all agents)")
     args = parser.parse_args(argv)
     load_env()
@@ -337,7 +366,8 @@ def main(argv: Optional[list[str]] = None) -> int:
               file=sys.stderr)
         return 2
     guarded_agents = frozenset(args.guarded_agent) if args.guarded_agent else None
-    server = serve(SessionService(DbTokenStore(), DbAuditSink(), guarded_agents=guarded_agents), args.host, args.port)
+    server = serve(SessionService(DbTokenStore(), DbAuditSink(), guarded_agents=guarded_agents,
+                                   device_lane_agents=frozenset(args.device_lane_agent or ())), args.host, args.port)
     print(f"agentloom-session-service listening on http://{args.host}:{args.port}", file=sys.stderr)
     try:
         server.serve_forever()

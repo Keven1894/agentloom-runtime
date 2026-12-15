@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import re
 import secrets
 import sys
 import uuid
@@ -30,6 +31,21 @@ TOKEN_PREFIX = "als"
 SCOPE_AGENT = "agent"
 SCOPE_ADMIN = "admin"
 KNOWN_SCOPES = frozenset({SCOPE_AGENT, SCOPE_ADMIN})
+DEVICE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,47}$")
+
+
+def parse_device_id(note: Optional[str]) -> Optional[str]:
+    """The stable device key of a token whose note reads ``device:<id>``, else None.
+
+    The note is written by the operator when the token is issued, so the device
+    comes from the server's token table, never from anything the client sends.
+    """
+    text = (note or "").strip()
+    if not text.lower().startswith("device:"):
+        return None
+    rest = text[len("device:"):].split()
+    candidate = rest[0].lower() if rest else ""
+    return candidate if DEVICE_ID_RE.fullmatch(candidate) else None
 
 
 @dataclass(frozen=True)
@@ -39,6 +55,7 @@ class Principal:
     token_id: str
     agent_id: str
     scopes: frozenset = field(default_factory=lambda: frozenset({SCOPE_AGENT}))
+    device_id: Optional[str] = None
 
     @property
     def is_admin(self) -> bool:
@@ -116,7 +133,8 @@ def check_token(row: Optional[TokenRow], secret: str, now: datetime) -> tuple[Op
         return None, "revoked"
     if row.expires_at is not None and row.expires_at <= now:
         return None, "expired"
-    return Principal(token_id=row.token_id, agent_id=row.agent_id, scopes=row.scopes), ""
+    return Principal(token_id=row.token_id, agent_id=row.agent_id, scopes=row.scopes,
+                     device_id=parse_device_id(row.note)), ""
 
 
 class TokenStore(Protocol):

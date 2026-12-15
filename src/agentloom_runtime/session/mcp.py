@@ -19,6 +19,7 @@ from agentloom_runtime.session import mode as session_modes
 from agentloom_runtime.session.identity import (
     detect_host_context,
     detect_workspace_key,
+    explicit_lane,
     resolve_lane,
     resolve_operator_id,
 )
@@ -243,12 +244,16 @@ def _resolve_identity(arguments: dict[str, Any]) -> tuple[str, str, str]:
     return agent_id, operator_id, _resolve_workspace(arguments.get("workspace_key"))
 
 
-def _resolve_lane(arguments: dict[str, Any]) -> str:
+def _resolve_lane(arguments: dict[str, Any]) -> Optional[str]:
     """Resolve the lane a tool call acts on.
 
     Falls through to the same environment variable the CLI reads, so a checkout
-    pinned to one lane answers consistently no matter which surface asks.
+    pinned to one lane answers consistently no matter which surface asks. Against
+    a session service an omitted lane stays None: the service resolves it, for
+    example to this device's ``dev/<device-id>`` lane.
     """
+    if store.mode == "remote":
+        return explicit_lane(arguments.get("lane"))
     return resolve_lane(arguments.get("lane"))
 
 
@@ -376,7 +381,7 @@ def tool_session_get_checkpoint(arguments: dict[str, Any]) -> str:
     if pack is None:
         return (
             f"No active or parked session found for ({agent_id}, {operator_id}, "
-            f"{workspace_key}) in lane '{lane}'."
+            f"{workspace_key}) in lane '{lane or 'the default for this device'}'."
         )
 
     return store.render_resume_pack(pack, current_host=host.host_hint)

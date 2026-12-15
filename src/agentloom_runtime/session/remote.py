@@ -174,8 +174,25 @@ class Spool:
         key = hashlib.sha256(json.dumps(identity, sort_keys=True).casefold().encode()).hexdigest()
         return self.directory / "heads" / f"{key}.json"
 
-    def remember(self, identity: dict[str, Any], session_id: str, checkpoint_id: Optional[str]) -> None:
-        self._write(self._head_path(identity), {"session_id": session_id, "checkpoint_id": checkpoint_id})
+    def remember(self, identity: dict[str, Any], session_id: str, checkpoint_id: Optional[str],
+                 lane: Optional[str] = None) -> None:
+        """Record the head this machine last saw for an identity and lane.
+
+        With an omitted lane (``identity["lane"] is None``) the service chose the
+        lane; ``lane`` records which one, so a checkpoint spooled offline later is
+        frozen to that lane instead of being resolved again at replay.
+        """
+        head: dict[str, Any] = {"session_id": session_id, "checkpoint_id": checkpoint_id}
+        if lane:
+            head["lane"] = lane
+        self._write(self._head_path(identity), head)
+
+    def remember_resolved(self, identity: dict[str, Any], session: Any, checkpoint_id: Optional[str],
+                          omitted: bool) -> None:
+        """Remember the session's own lane, and the omitted-lane alias that led to it."""
+        self.remember(dict(identity, lane=session.lane), session.session_id, checkpoint_id)
+        if omitted:
+            self.remember(dict(identity, lane=None), session.session_id, checkpoint_id, lane=session.lane)
 
     def observed(self, identity: dict[str, Any]) -> dict[str, Any]:
         path = self._head_path(identity)
@@ -260,7 +277,8 @@ class Spool:
                 raise RuntimeError("checkpoint receipt missing; entry retained for a compatible service")
             current = remote.resume(ident["agent_id"], ident["operator_id"], workspace_key, lane=lane, peek=True)
             if current:
-                self.remember(ident, current.session.session_id, (current.checkpoint or {}).get("checkpoint_id"))
+                self.remember_resolved(ident, current.session, (current.checkpoint or {}).get("checkpoint_id"),
+                                       omitted=lane is None)
             path.unlink(missing_ok=True)
             results.append({"spooled_at": entry.get("spooled_at"), "session_id": session_id,
                             "checkpoint_id": checkpoint_id,
