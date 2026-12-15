@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.10.0 — 2026-12-15
+
+### Added
+- **Session participation modes (`active` / `incognito` / `dormant`), side-effect-free peek, and workspace pinning**
+  ([#53](https://github.com/Keven1894/agentloom-runtime/pull/53)). `AGENTLOOM_SESSION_MODE` and the machine-wide switch
+  file (`AGENTLOOM_SWITCH_FILE`, default `~/.agentloom/session-switch.json`) compose monotonically so stricter modes
+  always win; unknown or malformed settings fail closed to `dormant`. In `incognito`, CLI and MCP reads stay strictly
+  side-effect-free (no host heartbeat, no spool writes, lexical-only search with zero external query embedding calls)
+  and write commands are refused; in `dormant`, CLI sends no requests and the MCP server advertises an empty tool list.
+  `AGENTLOOM_WORKSPACE` pins the session workspace key independently of the current working directory. Details:
+  `docs/memory/session-modes.md`.
+- **Optional server-resolved device default lanes (`dev/<stable-device-id>`)**
+  ([#54](https://github.com/Keven1894/agentloom-runtime/pull/54)). Agents opted into `device_lane_agents` resolve
+  omitted lanes server-side from the authenticated token's stable device identity (`dev/<id>`), while explicit lanes
+  (including explicit `default`) always take precedence and non-opted-in agents keep shared `default` unchanged.
+  Unmapped or missing device identities fail closed (`device_identity_required`), host renames and token rotations
+  preserve the same lane, offline checkpoints pin the resolved lane in the local spool so replay never switches lanes,
+  and `checkpoint_capabilities` only reports concrete default lane scope for authorized callers. Details:
+  `docs/memory/device-default-lanes.md`.
+
+### Changed
+- `agentloom-session resume --peek` no longer writes observed head metadata to the local spool, and `present` is no
+  longer classified as read-only while `archive-status` is allowed in `incognito` read-only mode.
+
 ## 0.9.0 — 2026-12-14
 
 ### Added
