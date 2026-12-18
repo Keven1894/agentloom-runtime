@@ -258,3 +258,125 @@ def test_business_schema_is_optional_in_the_installed_entry_point(monkeypatch, t
     assert cli.main(["init", "--group", "business"]) == 0
     with connect() as conn:
         assert dialect.table_exists(conn, "business_mutations")
+
+
+def _core_tables(conn):
+    if dialect.of(conn) == dialect.MYSQL:
+        migrate.apply_migrations("core", conn=conn, through="001")
+        return
+    conn.execute("CREATE TABLE IF NOT EXISTS tasks (id TEXT PRIMARY KEY, data_source_type TEXT, name TEXT, "
+                 "description TEXT, status TEXT, priority TEXT, assigned_to_user_id TEXT, "
+                 "project_id TEXT, due_date TEXT, updated_at TEXT)")
+    conn.execute("CREATE TABLE IF NOT EXISTS messages (id TEXT PRIMARY KEY, reporter TEXT, recipient TEXT, "
+                 "title TEXT, description TEXT, category TEXT NOT NULL, severity TEXT DEFAULT 'medium', "
+                 "status TEXT, context TEXT, project_id TEXT, resolution TEXT, resolved_by TEXT, "
+                 "resolved_at TEXT, created_at TEXT, updated_at TEXT)")
+    conn.execute("CREATE TABLE IF NOT EXISTS message_replies (id INTEGER PRIMARY KEY, message_id TEXT, "
+                 "author TEXT, note TEXT, created_at TEXT, draft INTEGER DEFAULT 0)")
+
+
+def test_send_message_is_idempotent_indexed_and_accepts_receipts_recorded_before_the_adapter(world):
+    connect_db, key = world
+    with connect_db() as conn:
+        _core_tables(conn)
+        conn.commit()
+    sender, receiver = "sender-" + key, "receiver-" + key
+    send = dict(actor=sender, event_id=str(uuid4()), recipient=receiver, title="Plan review",
+                body="a searchable note " + key, category="team_message", severity="normal",
+                context={"email_message_id": "<id@example.invalid>"}, project_id=None)
+    first = core_mutations.send_message(connect_db, **send)
+    assert first == core_mutations.send_message(connect_db, **send)
+    assert first["message_id"] == core_mutations.message_id_for(sender, send["event_id"])
+    assert first["status"] == "open" and first["version"] == 1
+    with pytest.raises(ValueError):
+        core_mutations.send_message(connect_db, **dict(send, body="a different body"))
+    with connect_db() as conn:
+        row = conn.execute("SELECT reporter, recipient, category, severity, context FROM messages WHERE id = ?",
+                           [first["message_id"]]).fetchone()
+        assert (row["reporter"], row["recipient"], row["category"], row["severity"]) == (
+            sender, receiver, "team_message", "normal")
+        context = row["context"]
+        assert (json.loads(context) if isinstance(context, str) else context) == send["context"]
+
+    reply = core_mutations.reply_message(connect_db, actor=receiver, event_id=str(uuid4()),
+                                         message_id=first["message_id"], body="received", status="in_progress")
+    assert reply["version"] == 2 and reply["status"] == "in_progress"
+    core_mutations.index_pending(connect_db)
+    with connect_db() as conn:
+        hits = core_mutations.search(conn, kind="message", actor=receiver, query="searchable " + key,
+                                     may_read_task=lambda *_: False)
+        assert [hit["source_id"] for hit in hits] == [first["message_id"]]
+        assert core_mutations.search(conn, kind="message", actor="outsider", query="searchable",
+                                     may_read_task=lambda *_: False) == []
+
+    # A send recorded by the earlier adapter stored the SHA-256 of the request body alone.
+    old_event = str(uuid4())
+    old_body = dict(send, event_id=old_event)
+    old_data = {name: old_body[name] for name in
+                ("recipient", "title", "body", "category", "severity", "context", "project_id")}
+    old_hash = hashlib.sha256(json.dumps(old_data, ensure_ascii=False, sort_keys=True,
+                                         separators=(",", ":")).encode()).hexdigest()
+    old_result = {"message_id": core_mutations.message_id_for(sender, old_event), "status": "open",
+                  "index_state": "pending"}
+    with connect_db() as conn:
+        conn.execute("INSERT INTO business_mutations (actor, event_id, operation, body_sha256, result_json) "
+                     "VALUES (?, ?, 'message_send', ?, ?)", [sender, old_event, old_hash, json.dumps(old_result)])
+        conn.commit()
+    assert core_mutations.send_message(connect_db, **dict(send, event_id=old_event)) == old_result
+
+
+def test_enqueue_existing_makes_rows_written_before_the_adapter_searchable(world):
+    connect_db, key = world
+    owner, other = "owner-" + key, "other-" + key
+    task_id, mine, theirs = key + "-t", key + "-m1", key + "-m2"
+    with connect_db() as conn:
+        _core_tables(conn)
+        conn.execute("INSERT INTO tasks (id, data_source_type, name, description, assigned_to_user_id) "
+                     "VALUES (?, 'manual', 'Legacy task', ?, ?)", [task_id, "findable " + key, owner])
+        for message_id, reporter, recipient in ((mine, other, owner), (theirs, other, "third-" + key)):
+            conn.execute("INSERT INTO messages (id, reporter, recipient, title, description, category, status) "
+                         "VALUES (?, ?, ?, 'Legacy', ?, 'team_message', 'open')",
+                         [message_id, reporter, recipient, "findable " + key])
+        # An index document left by an earlier fingerprint format must not be served.
+        conn.execute("INSERT INTO business_search_documents (source_kind, source_id, source_version, title, "
+                     "content, reporter, recipient) VALUES ('message', ?, ?, 'Legacy', ?, ?, ?)",
+                     [mine, "0" * 64, "findable " + key, other, owner])
+        conn.commit()
+
+    def owns(actor, row):
+        return actor == row["assigned_to_user_id"]
+
+    def search(kind):
+        with connect_db() as conn:
+            return [hit["source_id"] for hit in core_mutations.search(
+                conn, kind=kind, actor=owner, query="findable " + key, may_read_task=owns)]
+
+    assert search("message") == [] and search("task") == []
+    with connect_db() as conn:
+        assert core_mutations.get_task(conn, task_id)["version"] == 0
+    batch = core_mutations.enqueue_existing(connect_db, kind="message", actor=owner, after_id=key)
+    assert batch["queued"] == 1 and batch["after_id"] == mine
+    assert core_mutations.enqueue_existing(connect_db, kind="task", actor=owner, after_id=key)["queued"] >= 1
+    core_mutations.index_pending(connect_db, limit=100)
+    assert search("message") == [mine] and search("task") == [task_id]
+    with connect_db() as conn:
+        assert core_mutations.get_task(conn, task_id)["version"] == 0
+        assert source_version(conn, "message", mine) == 0
+        conn.execute("DELETE FROM business_search_documents WHERE source_id IN (?, ?, ?)", [task_id, mine, theirs])
+        conn.execute("DELETE FROM memory_index_events WHERE source_id IN (?, ?, ?)", [task_id, mine, theirs])
+        conn.execute("DELETE FROM business_versions WHERE source_id IN (?, ?, ?)", [task_id, mine, theirs])
+        conn.commit()
+
+
+def test_message_vectors_skip_managed_messages_when_business_reads_are_on(monkeypatch):
+    import numpy as np
+    from agentloom_runtime.memory import message_index
+
+    meta = [{"message_id": mid, "chunk_type": "body", "reply_id": None} for mid in ("managed", "legacy")]
+    monkeypatch.setattr(message_index, "_ensure_matrix", lambda model=None: (np.eye(2, dtype=np.float32), meta))
+    monkeypatch.setattr(message_index, "_managed_message_ids", lambda rows: {"managed"})
+    monkeypatch.delenv("AGENTLOOM_BUSINESS_READS", raising=False)
+    assert {m["message_id"] for m, _ in message_index.search_message_chunks_by_vector([1.0, 1.0])} == {
+        "managed", "legacy"}
+    monkeypatch.setenv("AGENTLOOM_BUSINESS_READS", "1")
+    assert [m["message_id"] for m, _ in message_index.search_message_chunks_by_vector([1.0, 1.0])] == ["legacy"]
