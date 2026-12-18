@@ -23,6 +23,8 @@ LAYERS = ("knowledge", "plans")
 SHA256 = re.compile(r"[0-9a-f]{64}")
 COMMIT_ID = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
 VECTOR_IDENTITY = ("model", "dimensions", "chunk_version", "permission_fingerprint")
+_UNVERSIONED_FIELDS = ("source", "commit", "model", "dimensions", "chunk_version", "permission_fingerprint",
+                       "approved_source_fingerprint", "graph_fingerprint", "registry_fingerprint", "rows")
 NODE_ARRAYS = {
     "builder-knowledge": ("nodes",),
     "domain-knowledge": ("nodes",),
@@ -264,7 +266,7 @@ def build_release_candidate(repo: Path, commit: str, policy: dict[str, Any],
         "embedding_policy_fingerprint": release_digest(sorted(embedding_paths)),
         "rows": rows,
     }
-    reuse = (previous is not None and previous.get("schema_version") == MANIFEST_VERSION
+    reuse = (previous is not None and manifest_schema_version(previous) == MANIFEST_VERSION
              and all(previous.get(field) == manifest[field] for field in VECTOR_IDENTITY))
     summary = {
         "commit": commit,
@@ -276,6 +278,26 @@ def build_release_candidate(repo: Path, commit: str, policy: dict[str, Any],
     }
     return ReleaseCandidate(manifest, summary, {"knowledge": list(knowledge), "plans": list(plan_chunks)},
                             list(documents), graph_documents, deletions, frozenset(embedding_paths))
+
+
+def manifest_schema_version(manifest: dict[str, Any]) -> int | None:
+    """Return the layout version of a stored manifest.
+
+    Manifests written before ``schema_version`` (and ``embedding_policy_fingerprint``) were recorded
+    have exactly the version-1 fields and row layout, so they count as version 1 and their vectors
+    stay reusable; each reused row is still checked against its content hash. Anything else that
+    lacks the field is not a known layout.
+    """
+    version = manifest.get("schema_version")
+    if version is not None:
+        return version if isinstance(version, int) and not isinstance(version, bool) else None
+    rows = manifest.get("rows")
+    if (set(manifest) != set(_UNVERSIONED_FIELDS) or not isinstance(rows, dict) or set(rows) != set(LAYERS)
+            or any(not isinstance(rows[layer], list) for layer in LAYERS)):
+        return None
+    if any(not isinstance(row, dict) or set(row) != {"id", "path", "sha256"} for layer in LAYERS for row in rows[layer]):
+        return None
+    return 1
 
 
 def preview_release(repo: Path, commit: str, policy: dict[str, Any],

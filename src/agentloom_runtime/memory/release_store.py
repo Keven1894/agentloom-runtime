@@ -25,7 +25,16 @@ _VISIBLE = (
 
 
 class ReleaseConflict(CandidateError):
-    """A candidate no longer matches the trusted source or release state."""
+    """A candidate no longer matches the trusted source or release state.
+
+    ``retryable`` is False when another attempt cannot succeed without a person: the trusted
+    history diverged, the registered source identity differs, or the permission scope was revoked.
+    A moved head or a concurrent publisher is retryable.
+    """
+
+    def __init__(self, message: str, *, retryable: bool = True):
+        super().__init__(message)
+        self.retryable = retryable
 
 
 @dataclass(frozen=True)
@@ -193,10 +202,12 @@ class ReleaseStore:
         _validate_instance(instance)
         with self._connect() as conn:
             current, source = _snapshot(conn, instance)
-            if current != expected or source not in (None, release_digest(manifest["source"])):
+            if source not in (None, release_digest(manifest["source"])):
+                raise ReleaseConflict("Release source identity differs from the registered source", retryable=False)
+            if current != expected:
                 raise ReleaseConflict("Release state changed before vector preparation")
             if not _scope_allowed(conn, instance, manifest["permission_fingerprint"]):
-                raise ReleaseConflict("Release permission was revoked")
+                raise ReleaseConflict("Release permission was revoked", retryable=False)
             _check_coverage(conn, current, candidate)
 
     def _visible_manifest(self, instance: str, release: str | None) -> dict[str, Any] | None:
@@ -288,14 +299,14 @@ class ReleaseStore:
         source_fingerprint = release_digest(source)
         rows = _candidate_rows(candidate, vectors)
         if expected.last_checked_commit not in (None, commit) and not is_ancestor(expected.last_checked_commit, commit):
-            raise ReleaseConflict("Trusted source diverged from the previous release")
+            raise ReleaseConflict("Trusted source diverged from the previous release", retryable=False)
         if trusted_head(dict(source)) != commit:
             raise ReleaseConflict("Candidate is no longer at the trusted head")
 
         def check(conn):
             current, registered = _snapshot(conn, instance, lock=True)
             if registered != source_fingerprint or not _scope_allowed(conn, instance, scope):
-                raise ReleaseConflict("Source identity changed or release permission was revoked")
+                raise ReleaseConflict("Source identity changed or release permission was revoked", retryable=False)
             duplicate = current.active_release == release and current.last_checked_commit == commit
             if current != expected and not duplicate:
                 raise ReleaseConflict("Active release changed while staging the candidate")

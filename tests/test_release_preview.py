@@ -525,3 +525,80 @@ def test_legacy_writes_stay_fenced_after_rollback(catalog, release_db, tmp_path)
         with pytest.raises(StoreOwnedByAnotherInstance, match="published catalog"):
             sync_plans(conn, PlanLayout(repo_root=repo), model="fixture-embed", registry=True)
     assert store.state("fixture").active_release is None
+
+
+def _unversioned(manifest):
+    """A manifest as written before schema_version and the embedding policy fingerprint were recorded."""
+    legacy = deepcopy(manifest)
+    legacy.pop("schema_version")
+    legacy.pop("embedding_policy_fingerprint")
+    return legacy
+
+
+def test_manifests_written_before_schema_version_keep_vectors_reusable(catalog):
+    root, policy, first, *_ = catalog
+    previous, _ = preview_release(root, first, policy)
+    _, summary = preview_release(root, first, policy, _unversioned(previous))
+    assert all(row["reusable_if_valid"] == len(previous["rows"][layer]) for layer, row in summary["rows"].items())
+
+    unknown = _unversioned(previous)
+    unknown["extra"] = True
+    _, summary = preview_release(root, first, policy, unknown)
+    assert all(row["reusable_if_valid"] == 0 for row in summary["rows"].values())
+    unknown = _unversioned(previous)
+    unknown["rows"]["plans"][0]["note"] = "unexpected"
+    _, summary = preview_release(root, first, policy, unknown)
+    assert all(row["reusable_if_valid"] == 0 for row in summary["rows"].values())
+
+
+def test_publisher_reuses_vectors_of_a_release_written_before_schema_version(catalog, release_db):
+    repo, policy, first, _, write, commit, approved = catalog
+    policy["embedding_approved_paths"] = [DOCUMENT, PLAN]
+    store = ReleaseStore(release_db)
+    sends, reports = [], []
+
+    def provider(texts, *, model):
+        sends.extend(texts)
+        return [[1.0, 2.0] for _ in texts]
+
+    initial = publish_release(store, repo, policy, trusted_head=lambda source: first, mode="scoped", embed=provider)
+    total = len(sends)
+    with release_db() as conn:
+        row = conn.execute("SELECT manifest_json FROM owner_releases WHERE instance_id = ? AND release_id = ?",
+                           ["fixture", initial.active_release]).fetchone()
+        stored = json.loads(row["manifest_json"])
+        stored.pop("embedding_mode", None)
+        conn.execute("UPDATE owner_releases SET manifest_json = ? WHERE instance_id = ? AND release_id = ?",
+                     [json.dumps(_unversioned(stored)), "fixture", initial.active_release])
+        conn.commit()
+
+    write(PLAN, TEXT + "\n## Added later\nOne new section.\n")
+    second = commit(PLAN)
+    policy["approved_source_hashes"].update(approved(PLAN))
+    state = publish_release(store, repo, policy, trusted_head=lambda source: second, mode="scoped", embed=provider,
+                            report=reports.append)
+    assert state.previous_release == initial.active_release
+    assert reports[-1]["reused"] > 0 and reports[-1]["missing"] == len(sends) - total < total
+    assert any("One new section" in text for text in sends[total:])
+
+
+def test_conflicts_say_whether_a_retry_can_succeed(catalog, release_db):
+    root, policy, first, *_ = catalog
+    store = ReleaseStore(release_db)
+    candidate = build_release_candidate(root, first, policy)
+    vectors = {layer: {chunk.id: [1.0, 2.0] for chunk in candidate.chunks[layer]} for layer in ("knowledge", "plans")}
+    with pytest.raises(ReleaseConflict) as moved:
+        _publish(store, candidate, vectors=vectors, trusted_head=lambda source: "0" * 40)
+    assert moved.value.retryable is True
+    _publish(store, candidate, vectors=vectors)
+    later = store.state("fixture")
+    diverged_candidate = build_release_candidate(root, first, policy)
+    diverged_candidate.manifest["commit"] = "1" * 40
+    with pytest.raises(ReleaseConflict, match="diverged") as diverged:
+        _publish(store, diverged_candidate, expected=later, vectors=vectors,
+                 trusted_head=lambda source: "1" * 40, is_ancestor=lambda a, b: False)
+    assert diverged.value.retryable is False
+    store.revoke_scope("fixture", candidate.manifest["permission_fingerprint"])
+    with pytest.raises(ReleaseConflict, match="revoked") as revoked:
+        store.require_publishable(candidate, store.state("fixture"))
+    assert revoked.value.retryable is False
