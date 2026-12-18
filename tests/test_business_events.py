@@ -283,7 +283,7 @@ def test_send_message_is_idempotent_indexed_and_accepts_receipts_recorded_before
     sender, receiver = "sender-" + key, "receiver-" + key
     send = dict(actor=sender, event_id=str(uuid4()), recipient=receiver, title="Plan review",
                 body="a searchable note " + key, category="team_message", severity="normal",
-                context={"email_message_id": "<id@example.invalid>"}, project_id=None)
+                context={"email_message_id": "<synthetic-message-id>"}, project_id=None)
     first = core_mutations.send_message(connect_db, **send)
     assert first == core_mutations.send_message(connect_db, **send)
     assert first["message_id"] == core_mutations.message_id_for(sender, send["event_id"])
