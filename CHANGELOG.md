@@ -1,26 +1,31 @@
 # Changelog
 
-## Unreleased
+## 0.10.1 — 2026-12-17
+
+### Fixed
+- **A release stored before `schema_version` keeps its vectors reusable, and conflicts say whether to retry**
+  ([#58](https://github.com/Keven1894/agentloom-runtime/pull/58)). `release_preview.manifest_schema_version` reads a
+  manifest without `schema_version` and `embedding_policy_fingerprint`, but with exactly the version-1 fields and row
+  layout, as version 1, so the preview and `publish_release` reuse its verified vectors instead of requiring every
+  row to be embedded again; each reused row is still checked against its content hash, and any other unversioned
+  layout stays unknown. `ReleaseConflict` takes `retryable` (default true); diverged history, a different registered
+  source and a revoked scope raise it with `retryable=False`, and `require_publishable` reports the source and state
+  cases separately.
+- **`agentloom-session-service --device-lane-agent AGENT`** (repeatable; `'*'` for every agent) opts agents into
+  device default lanes from the command line ([#56](https://github.com/Keven1894/agentloom-runtime/pull/56)). The
+  0.10.0 service supported `device_lane_agents` only when it was constructed in Python, so a deployment started from
+  the console script could not turn the feature on.
 
 ### Added
-- **A release stored before `schema_version` keeps its vectors reusable, and conflicts say whether to retry.**
-  `release_preview.manifest_schema_version` reads a manifest without `schema_version` and
-  `embedding_policy_fingerprint`, but with exactly the version-1 fields and row layout, as version 1, so the preview
-  and `publish_release` reuse its verified vectors instead of requiring every row to be embedded again; each reused
-  row is still checked against its content hash, and any other unversioned layout stays unknown. `ReleaseConflict`
-  takes `retryable` (default true); diverged history, a different registered source and a revoked scope raise it
-  with `retryable=False`, and `require_publishable` reports the source and state cases separately.
-- **Send messages, read a task's version and index existing rows through the business adapter.**
-  `core_mutations.send_message` creates a message under the same receipt, version and index-event transaction
-  as task updates and replies; the message ID is derived from the sender and event UUID (`message_id_for`), and a
-  retry recorded with the earlier request-body receipt is still recognised. `core_mutations.get_task` returns a
-  task with its managed version. `core_mutations.enqueue_existing` queues existing tasks and the actor's messages in
-  keyset batches so rows written before the adapter, or indexed under an earlier fingerprint, become searchable
-  again without being changed. With `AGENTLOOM_BUSINESS_READS=1`, `search_message_chunks_by_vector` skips messages
-  the adapter manages, so their vector copies cannot serve stale text.
-- **`agentloom-session-service --device-lane-agent AGENT`** (repeatable; `'*'` for every agent) opts agents into
-  device default lanes from the command line. The 0.10.0 service supported `device_lane_agents` only when it was
-  constructed in Python, so a deployment started from the console script could not turn the feature on.
+- **Send messages, read a task's version and index existing rows through the business adapter**
+  ([#57](https://github.com/Keven1894/agentloom-runtime/pull/57)). `core_mutations.send_message` creates a message
+  under the same receipt, version and index-event transaction as task updates and replies; the message ID is derived
+  from the sender and event UUID (`message_id_for`), and a retry recorded with the earlier request-body receipt is
+  still recognised. `core_mutations.get_task` returns a task with its managed version.
+  `core_mutations.enqueue_existing` queues existing tasks and the actor's messages in keyset batches so rows written
+  before the adapter, or indexed under an earlier fingerprint, become searchable again without being changed. With
+  `AGENTLOOM_BUSINESS_READS=1`, `search_message_chunks_by_vector` skips messages the adapter manages, so their vector
+  copies cannot serve stale text.
 
 ## 0.10.0 — 2026-12-15
 
