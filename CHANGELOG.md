@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Added
+- **`agentloom-session-service --device-lane-agent AGENT`** (repeatable; `'*'` for every agent) opts agents into
+  device default lanes from the command line. The 0.10.0 service supported `device_lane_agents` only when it was
+  constructed in Python, so a deployment started from the console script could not turn the feature on.
+
 ## 0.10.0 — 2026-12-15
 
 ### Added

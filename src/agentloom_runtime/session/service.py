@@ -407,6 +407,9 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--port", type=int, default=8791)
     parser.add_argument("--guarded-agent", action="append", default=[],
                         help="require guarded checkpoints for this agent (repeatable, '*' for all)")
+    parser.add_argument("--device-lane-agent", action="append", default=[],
+                        help="resolve an omitted lane to the device's own lane, dev/<device-id>, for this agent "
+                             "(repeatable, '*' for all)")
     args = parser.parse_args(argv)
     load_env()
     from agentloom_runtime.db import get_database_settings
@@ -416,8 +419,9 @@ def main(argv: Optional[list[str]] = None) -> int:
               "SQLite store is single-user. Set AGENTLOOM_DB_* (or DATABASE_URL=mysql://...).",
               file=sys.stderr)
         return 2
-    server = serve(SessionService(DbTokenStore(), DbAuditSink(), guarded_agents=frozenset(args.guarded_agent)),
-                   args.host, args.port)
+    service = SessionService(DbTokenStore(), DbAuditSink(), guarded_agents=frozenset(args.guarded_agent),
+                             device_lane_agents=frozenset(args.device_lane_agent))
+    server = serve(service, args.host, args.port)
     print(f"agentloom-session-service listening on http://{args.host}:{args.port}", file=sys.stderr)
     try:
         server.serve_forever()
