@@ -3,6 +3,13 @@
 ## Unreleased
 
 ### Added
+- **A release stored before `schema_version` keeps its vectors reusable, and conflicts say whether to retry.**
+  `release_preview.manifest_schema_version` reads a manifest without `schema_version` and
+  `embedding_policy_fingerprint`, but with exactly the version-1 fields and row layout, as version 1, so the preview
+  and `publish_release` reuse its verified vectors instead of requiring every row to be embedded again; each reused
+  row is still checked against its content hash, and any other unversioned layout stays unknown. `ReleaseConflict`
+  takes `retryable` (default true); diverged history, a different registered source and a revoked scope raise it
+  with `retryable=False`, and `require_publishable` reports the source and state cases separately.
 - **Send messages, read a task's version and index existing rows through the business adapter.**
   `core_mutations.send_message` creates a message under the same receipt, version and index-event transaction
   as task updates and replies; the message ID is derived from the sender and event UUID (`message_id_for`), and a

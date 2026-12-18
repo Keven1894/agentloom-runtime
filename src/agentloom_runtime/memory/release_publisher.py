@@ -17,7 +17,7 @@ from urllib.parse import urlsplit
 
 from agentloom_runtime.memory.embedding_sync import BATCH_SIZE
 from agentloom_runtime.memory.release_preview import (
-    COMMIT_ID, LAYERS, VECTOR_IDENTITY, ReleaseCandidate, build_release_candidate,
+    COMMIT_ID, LAYERS, VECTOR_IDENTITY, ReleaseCandidate, build_release_candidate, manifest_schema_version,
 )
 from agentloom_runtime.memory.release_store import ReleaseConflict, ReleaseRead, ReleaseState, ReleaseStore
 from agentloom_runtime.memory.release_validation import CandidateError, checked_release_vector
@@ -80,8 +80,9 @@ def _reusable_vectors(candidate: ReleaseCandidate, pinned: ReleaseRead,
                       previous: dict[str, Any] | None) -> dict[str, dict[str, list[float]]]:
     manifest = candidate.manifest
     reuse: dict[str, dict[str, list[float]]] = {layer: {} for layer in LAYERS}
-    identity = ("source", "schema_version", *VECTOR_IDENTITY)
-    if previous is None or any(previous.get(field) != manifest[field] for field in identity):
+    identity = ("source", *VECTOR_IDENTITY)
+    if (previous is None or manifest_schema_version(previous) != manifest["schema_version"]
+            or any(previous.get(field) != manifest[field] for field in identity)):
         return reuse
     for layer in LAYERS:
         inventory = {item["id"]: item for item in previous["rows"][layer]}
@@ -119,7 +120,7 @@ def publish_release(
         raise ReleaseConflict("The trusted source did not return a full commit ID")
     previous_commit = pinned.state.last_checked_commit
     if previous_commit is not None and previous_commit != commit and not _ancestor(repo, previous_commit, commit):
-        raise ReleaseConflict("Trusted source diverged from its previous release")
+        raise ReleaseConflict("Trusted source diverged from its previous release", retryable=False)
     previous = pinned.manifest()
     candidate = build_release_candidate(repo, commit, policy, previous)
     store.require_publishable(candidate, pinned.state)

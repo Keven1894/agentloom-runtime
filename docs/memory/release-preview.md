@@ -45,6 +45,11 @@ manifest exported by a trusted caller. Deletions require an explicit
 `required_rows` and `approved_deletions` use the keys `knowledge` and `plans`.
 A legacy manifest can supply an inventory. Reuse eligibility also requires a
 known schema version and matching model, dimensions, chunking and permissions.
+A manifest stored before `schema_version` and `embedding_policy_fingerprint`
+were recorded, with exactly the version-1 fields and row layout, counts as
+version 1 (`manifest_schema_version`), so an existing release keeps its vectors
+reusable after an upgrade; every reused row is still checked against its
+content hash.
 
 `reusable_if_valid` counts matching row identities and body hashes with
 compatible provenance. A publisher must still validate any stored vector
@@ -91,7 +96,11 @@ rehearsals, a `file://` URL can name a bare test repository.
   publisher checks all missing rows before calling the provider and checks
   the head, permission and generation again before each batch.
 
-The publisher reports its candidate commit, changes and vector counts. The
+The publisher reports its candidate commit, changes and vector counts. A
+`ReleaseConflict` carries `retryable`: it is false when another attempt cannot
+succeed without a person (the trusted history diverged, the registered source
+identity differs, or the permission scope was revoked) and true for a moved
+head or a concurrent publisher. The
 store reads the staged manifest and rows back before atomically switching the
 pointer. Repeating an unchanged publication uses the stored vectors. Tests
 and offline integrations can inject a trusted resolver and provider through
