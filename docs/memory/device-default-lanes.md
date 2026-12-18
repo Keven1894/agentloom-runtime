@@ -4,7 +4,8 @@ By default, omitting `--lane` (and `AGENTLOOM_SESSION_LANE`) resolves to the
 shared `"default"` lane so existing instances keep their historical continuity.
 
 An operator can opt specific agents into **device default lanes** on
-`SessionService` (`device_lane_agents={"my-agent"}`):
+`SessionService` (`device_lane_agents={"my-agent"}`), or on the command line with
+`agentloom-session-service --device-lane-agent my-agent` (repeatable; `'*'` opts in every agent):
 
 ## Resolution order
 

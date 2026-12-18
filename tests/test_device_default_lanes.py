@@ -221,3 +221,32 @@ def test_offline_replay_pins_device_lane_across_token_rotation_and_other_device(
     assert res_mac.checkpoint["next_action"] == "offline C1 on mac-1"
     # win-2 device lane remains completely separate (no session created there)
     assert RemoteStore(url, tok_b).resume("owner", "op", "example.invalid/repo", lane=None, peek=True) is None
+
+
+def test_service_command_line_opts_agents_into_device_lanes(monkeypatch):
+    from agentloom_runtime.session import service as service_mod
+
+    built = {}
+
+    class _Server:
+        def serve_forever(self):
+            raise KeyboardInterrupt
+
+        def server_close(self):
+            pass
+
+    def fake_serve(svc, host, port):
+        built["service"] = svc
+        return _Server()
+
+    monkeypatch.setattr("agentloom_runtime.config.load_env", lambda *a, **k: None)
+    monkeypatch.setattr("agentloom_runtime.db.get_database_settings", lambda: SimpleNamespace(driver="mysql"))
+    monkeypatch.setattr("agentloom_runtime.session.tokens.DbTokenStore", MemoryTokenStore)
+    monkeypatch.setattr("agentloom_runtime.session.tokens.DbAuditSink", MemoryAuditSink)
+    monkeypatch.setattr(service_mod, "serve", fake_serve)
+
+    assert service_mod.main(["--device-lane-agent", "Agent-A", "--device-lane-agent", "agent-b"]) == 0
+    assert built["service"].device_lane_agents == frozenset({"agent-a", "agent-b"})
+
+    assert service_mod.main([]) == 0
+    assert built["service"].device_lane_agents == frozenset()
