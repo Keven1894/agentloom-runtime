@@ -3,6 +3,14 @@
 ## Unreleased
 
 ### Added
+- **Send messages, read a task's version and index existing rows through the business adapter.**
+  `core_mutations.send_message` creates a message under the same receipt, version and index-event transaction
+  as task updates and replies; the message ID is derived from the sender and event UUID (`message_id_for`), and a
+  retry recorded with the earlier request-body receipt is still recognised. `core_mutations.get_task` returns a
+  task with its managed version. `core_mutations.enqueue_existing` queues existing tasks and the actor's messages in
+  keyset batches so rows written before the adapter, or indexed under an earlier fingerprint, become searchable
+  again without being changed. With `AGENTLOOM_BUSINESS_READS=1`, `search_message_chunks_by_vector` skips messages
+  the adapter manages, so their vector copies cannot serve stale text.
 - **`agentloom-session-service --device-lane-agent AGENT`** (repeatable; `'*'` for every agent) opts agents into
   device default lanes from the command line. The 0.10.0 service supported `device_lane_agents` only when it was
   constructed in Python, so a deployment started from the console script could not turn the feature on.

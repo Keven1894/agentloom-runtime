@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import uuid
 from collections.abc import Callable, Mapping
 from datetime import date, datetime
 from typing import Any
@@ -10,7 +11,7 @@ from typing import Any
 from agentloom_runtime.db import dialect
 from agentloom_runtime.memory import index_events
 from agentloom_runtime.memory.business_events import (
-    Mutation, MutationEffect, indexed_snapshot_is_current, run_mutation, snapshot_fingerprint,
+    Mutation, MutationEffect, indexed_snapshot_is_current, run_mutation, snapshot_fingerprint, source_version,
 )
 
 _TASK_FIELDS = frozenset({"name", "description", "status", "priority", "assigned_to_user_id", "project_id", "due_date"})
@@ -51,6 +52,12 @@ def _message_snapshot(conn: Any, source_id: str, *, suffix: str = "") -> dict[st
     replies = conn.execute("SELECT id, author, note FROM message_replies "
                            "WHERE message_id = ? AND COALESCE(draft, 0) = 0 ORDER BY id", [source_id]).fetchall()
     return {"message": message, "replies": [dict(row) for row in replies]}
+
+
+def get_task(conn: Any, task_id: str) -> dict[str, Any] | None:
+    """Return a task with its managed version, the value ``update_task`` expects next."""
+    task = _task(conn, task_id)
+    return None if task is None else dict(task, version=source_version(conn, "task", task_id))
 
 
 def update_task(
@@ -120,6 +127,54 @@ def reply_message(
                         authorize=authorize, apply=apply, legacy_body=data)
 
 
+def message_id_for(actor: str, event_id: str) -> str:
+    """Derive the message ID from the sender and event, so a retried send names the same message."""
+    return "msg_" + uuid.uuid5(uuid.NAMESPACE_URL, f"{actor}:{uuid.UUID(event_id)}").hex
+
+
+def send_message(
+    connect: Callable[[], Any], *, actor: str, event_id: str, recipient: str, title: str, body: str,
+    category: str = "team_message", severity: str = "normal", context: Mapping[str, Any] | None = None,
+    project_id: str | None = None,
+) -> dict[str, Any]:
+    """Create one message from ``actor`` and queue it for indexing, without any external delivery.
+
+    The caller authenticates ``actor`` and decides who may be a recipient. A retry with the same
+    event ID returns the first result, including a retry of a send recorded before this adapter.
+    """
+    if not isinstance(recipient, str) or not recipient.strip() or not title.strip() or not body.strip():
+        raise ValueError("Provide a recipient, a title and a message body")
+    if not all(isinstance(value, str) and value.strip() for value in (category, severity)):
+        raise ValueError("Message category and severity must be non-empty strings")
+    message_id = message_id_for(actor, event_id)
+    context = dict(context) if context is not None else None
+    data = {"recipient": recipient, "title": title, "body": body, "category": category, "severity": severity,
+            "context": context, "project_id": project_id}
+
+    def authorize(conn, event):
+        existing = _message(conn, event.source_id, suffix=_lock(conn))
+        if existing is not None and existing["reporter"] != event.actor:
+            raise PermissionError("The message ID belongs to another sender")
+
+    def apply(conn, event):
+        if _message(conn, event.source_id) is not None:
+            raise ValueError("The message already exists without a matching receipt")
+        now = dialect.now(dialect.of(conn))
+        conn.execute(
+            "INSERT INTO messages (id, reporter, recipient, title, description, category, severity, status, context, "
+            f"project_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, {now}, {now})",
+            [event.source_id, event.actor, recipient, title, body, category, severity,
+             None if context is None else json.dumps(context, ensure_ascii=False, sort_keys=True), project_id],
+        )
+        snapshot = _message_snapshot(conn, event.source_id)
+        if snapshot is None:
+            raise ValueError("Message disappeared during its creation")
+        return MutationEffect({"message_id": event.source_id, "status": "open"}, snapshot)
+
+    return run_mutation(connect, Mutation(actor, event_id, "message_send", "message", message_id, data),
+                        authorize=authorize, apply=apply, legacy_body=data)
+
+
 _READ_SOURCE = {"task": _task, "message": _message_snapshot}
 
 
@@ -156,6 +211,46 @@ def index_pending(connect: Callable[[], Any], *, limit: int = 20) -> list[dict[s
         return write
 
     return index_events.process({kind: prepare for kind in _READ_SOURCE}, limit=limit, connect_fn=connect)
+
+
+def enqueue_existing(
+    connect: Callable[[], Any], *, kind: str, actor: str, after_id: str = "", limit: int = 200,
+) -> dict[str, Any]:
+    """Queue one keyset batch of existing rows for indexing, without changing the rows.
+
+    Use it once after adopting this adapter, and after an upgrade that changes the snapshot
+    fingerprint, so rows written earlier become searchable again. Each row is registered at its
+    current managed version (zero if it never had a managed write). Message batches include only
+    the actor's sent and received messages; the caller authorizes task access.
+    """
+    if kind not in _READ_SOURCE or not isinstance(actor, str) or not actor:
+        raise ValueError("Provide a business kind and an authorized actor")
+    table = "tasks" if kind == "task" else "messages"
+    participant = " AND (reporter = ? OR recipient = ?)" if kind == "message" else ""
+    bound = min(1000, max(1, int(limit)))
+    with connect() as conn:
+        try:
+            backend = dialect.of(conn)
+            if backend == dialect.SQLITE:
+                conn.execute("BEGIN IMMEDIATE")
+            rows = conn.execute(f"SELECT id FROM {table} WHERE id > ?{participant} ORDER BY id LIMIT ?",
+                                [after_id, *([actor, actor] if kind == "message" else []), bound]).fetchall()
+            upsert = dialect.upsert(backend, ("source_kind", "source_id"),
+                                    {"source_id": dialect.incoming(backend, "source_id")})
+            queued = 0
+            for row in rows:
+                snapshot = _READ_SOURCE[kind](conn, row["id"], suffix=_lock(conn))
+                if snapshot is None:
+                    continue
+                conn.execute("INSERT INTO business_versions (source_kind, source_id, version) VALUES (?, ?, 0) "
+                             + upsert, [kind, row["id"]])
+                index_events.enqueue(conn, kind, row["id"], snapshot_fingerprint(conn, kind, row["id"], snapshot))
+                queued += 1
+            conn.commit()
+        except BaseException:
+            conn.rollback()
+            raise
+    return {"kind": kind, "queued": queued, "scanned": len(rows), "after_id": rows[-1]["id"] if rows else after_id}
 
 
 class IndexSourceChanged(ValueError):

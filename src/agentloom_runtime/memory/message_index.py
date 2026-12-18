@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import threading
 import time
 from typing import Any
@@ -196,6 +197,27 @@ def _ensure_matrix(model: str | None = None) -> tuple[np.ndarray, list[dict[str,
         return _matrix, _meta
 
 
+def _managed_message_ids(meta: list[dict[str, Any]]) -> set[str]:
+    """Messages that the business adapter manages; their vector copies may be stale.
+
+    Checked on every read, including a warm vector cache, so a managed message is served only by
+    the business reader (``core_mutations.search``), which checks permissions and freshness.
+    """
+    ids = list({row["message_id"] for row in meta})
+    managed: set[str] = set()
+    conn = connect()
+    try:
+        for start in range(0, len(ids), 500):
+            batch = ids[start:start + 500]
+            marks = ",".join("?" for _ in batch)
+            rows = conn.execute("SELECT source_id FROM business_versions WHERE source_kind = 'message' "
+                                f"AND source_id IN ({marks})", batch).fetchall()
+            managed.update(row["source_id"] for row in rows)
+    finally:
+        conn.close()
+    return managed
+
+
 def search_message_chunks_by_vector(
     query_vec: list[float],
     *,
@@ -210,6 +232,7 @@ def search_message_chunks_by_vector(
         return []
 
     filters = filters or {}
+    managed = _managed_message_ids(meta) if os.environ.get("AGENTLOOM_BUSINESS_READS") == "1" else set()
     q = np.array(query_vec, dtype=np.float32)
     q /= np.linalg.norm(q) + 1e-9
     scores = matrix @ q
@@ -222,6 +245,8 @@ def search_message_chunks_by_vector(
         if score < min_score:
             break
         row = meta[int(idx)]
+        if row["message_id"] in managed:
+            continue
         if not _matches_filters(row, filters):
             continue
         dedupe_key = (row["message_id"], row["chunk_type"], row["reply_id"])
