@@ -281,7 +281,15 @@ def test_the_tools_refuse_what_the_rules_or_the_ceiling_forbid(service):
                                        ("alice", ["b1"], "company", "not_your_item")):
         out = use(service, who, "space/assign", items=items, audience=audience, confirm=True)
         assert (out["success"], out["code"]) == (False, code)
+        assert use(service, who, "space/audit")["entries"][0] | {"at": None} == {
+            "at": None, "action": "share", "target": items[0], "outcome": "refused", "detail": {"code": code}}
     assert use(service, OWNER, "space/assign", items=["secret-tier"], audience="private")["success"]
+
+
+def test_a_preview_above_the_ceiling_is_refused_and_recorded(service):
+    out = use(service, OWNER, "space/assign", items=["secret-tier"], audience="company")
+    assert (out["success"], out["code"]) == (False, "above_ceiling")
+    assert [e["outcome"] for e in use(service, OWNER, "space/audit")["entries"]] == ["refused"]
 
 
 def test_the_older_sharing_tools_give_way(service):

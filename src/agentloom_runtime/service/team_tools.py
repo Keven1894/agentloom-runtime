@@ -243,19 +243,21 @@ def team_tools(
     def names(value: Any) -> list[str]:
         return [str(v) for v in (value if isinstance(value, (list, tuple)) else [value] if value else [])]
 
+    def under_ceiling(items: list[str]) -> None:
+        above = team.shares_above_ceiling(items, settings.partner_ceiling)
+        if above:
+            raise sharing.SharingRefused("above_ceiling", "classified above what this team may read: " + ", ".join(
+                f"{x['node_id']} ({x['tier']})" for x in above[:5]))
+
     def space_assign(args: dict, me: str) -> dict:
         kind, items = args.get("kind") or sharing.KG_NODE, names(args.get("items"))
         audience, remove = str(args.get("audience") or ""), bool(args.get("remove"))
         granting = not remove and audience.strip().lower() != sharing.PRIVATE
-        if granting and me == settings.owner_instance and kind == sharing.KG_NODE:
-            above = team.shares_above_ceiling(items, settings.partner_ceiling)
-            if above:
-                raise sharing.SharingRefused("above_ceiling", "classified above what this team may read: " + ", ".join(
-                    f"{x['node_id']} ({x['tier']})" for x in above[:5]))
         days = args.get("expires_days")
         return spaces.assign(me, items, audience, kind=kind, remove=remove, note=args.get("note"),
                              expires_days=int(days) if days is not None else None, confirm=bool(args.get("confirm")),
-                             known=own_items(me, kind) if granting and kind in sharing.KINDS else None)
+                             known=own_items(me, kind) if granting and kind in sharing.KINDS else None,
+                             check=under_ceiling if me == settings.owner_instance and kind == sharing.KG_NODE else None)
 
     search_effect = ("external" if owner_release_store is not None
                      and (release_query_embed is not None or embed_query is not None) else "read")

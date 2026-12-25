@@ -382,12 +382,14 @@ class Spaces:
 
     def assign(self, actor: str, items: Iterable[str], audience: str, *, kind: str = KG_NODE, remove: bool = False,
                expires_days: Optional[int] = None, note: Optional[str] = None, confirm: bool = False,
-               known: Optional[Mapping[str, str]] = None) -> dict[str, Any]:
+               known: Optional[Mapping[str, str]] = None,
+               check: Optional[Callable[[list[str]], None]] = None) -> dict[str, Any]:
         """Share the actor's own items with an audience, or take that audience away.
 
         ``private`` removes every audience. Taking away needs no confirmation. ``known`` maps the actor's
         existing item ids to titles; with it, an id that is not there is refused, and the preview names
-        each item.
+        each item. ``check`` sees the items of a grant last and raises ``SharingRefused`` to stop it, so its
+        refusal is recorded like the others.
         """
         wanted = list(dict.fromkeys(str(i or "").strip() for i in items))
 
@@ -425,6 +427,8 @@ class Spaces:
                 reason = self._refuse(actor, kind, item)
                 if reason:
                     raise SharingRefused("never_shared", reason)
+            if check is not None:
+                check(wanted)
             if expires_days is not None and int(expires_days) < 1:
                 raise SharingRefused("bad_expiry", "expires_days must be at least 1")
             expires = _stamp(self._now() + timedelta(days=int(expires_days))) if expires_days is not None else None
