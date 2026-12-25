@@ -7,7 +7,8 @@ service is the only process that holds database credentials. For every call:
    taken from the token, never from the request.
 2. **Authorize**: the operation's policy (:data:`POLICY`) decides what the
    principal may touch. Agents act only on their own sessions; admin acts on
-   any session and may run maintenance.
+   any session and may run maintenance. With ``private_sessions`` admin runs
+   maintenance only and otherwise acts as its own agent.
 3. **Execute** through the ordinary store functions.
 4. **Audit** the call.
 
@@ -115,6 +116,7 @@ class SessionService:
         guarded_agents: Collection[str] = frozenset(),
         device_lane_agents: Collection[str] = frozenset(),
         device_resolver: Optional[Callable[[Principal], Optional[str]]] = None,
+        private_sessions: bool = False,
     ):
         if store is None:
             from agentloom_runtime.session import store as default_store
@@ -127,6 +129,7 @@ class SessionService:
         self.guarded_agents = frozenset(agent.casefold() for agent in guarded_agents)
         self.device_lane_agents = frozenset(agent.casefold() for agent in device_lane_agents)
         self._device_resolver = device_resolver
+        self.private_sessions = private_sessions
 
     def _guarded(self, agent: str) -> bool:
         return "*" in self.guarded_agents or agent.casefold() in self.guarded_agents
@@ -217,7 +220,7 @@ class SessionService:
             fn = self._authorize(principal, op, call_args)
             if op == "checkpoint":
                 # Strict policy belongs to the target session, even for an admin caller.
-                owner = self._owner(session_id) if principal.is_admin else principal.agent_id
+                owner = self._owner(session_id) if self._acts_for_any(principal, op) else principal.agent_id
                 if owner and self._guarded(owner) and (
                     call_args.get("check_previous") is not True or not call_args.get("event_id")
                     or not call_args.get("occurred_at") or "expected_checkpoint_id" not in call_args
@@ -255,6 +258,10 @@ class SessionService:
 
     # -- authorization -----------------------------------------------------
 
+    def _acts_for_any(self, principal: Principal, op: str) -> bool:
+        """Admin, unless sessions are private: then only for maintenance, which returns no conversation."""
+        return principal.is_admin and (not self.private_sessions or POLICY[op] == "admin")
+
     def _owner(self, session_id: Optional[str]) -> Optional[str]:
         if not session_id:
             return None
@@ -272,7 +279,7 @@ class SessionService:
 
     def _authorize(self, principal: Principal, op: str, args: dict[str, Any]) -> Callable[..., Any]:
         if op == "checkpoint_capabilities":
-            if not principal.is_admin or not args.get("agent_id"):
+            if not self._acts_for_any(principal, op) or not args.get("agent_id"):
                 args["agent_id"] = principal.agent_id
             args["principal"] = principal
             return self._checkpoint_capabilities
@@ -282,11 +289,12 @@ class SessionService:
             if args.pop("server_embed", False) and not args.get("query_vec"):
                 args["query_vec"] = self.embed(str(args.get("query") or ""), args.get("model"))
         if op in ("open_session", "resume"):
-            target_agent = args.get("agent_id") if principal.is_admin and args.get("agent_id") else principal.agent_id
+            target_agent = (args.get("agent_id") if self._acts_for_any(principal, op) and args.get("agent_id")
+                            else principal.agent_id)
             lane_val = args.get("lane")
             if lane_val is None or (isinstance(lane_val, str) and not lane_val.strip()):
                 args["lane"] = self._resolve_default_lane(principal, target_agent)
-        if principal.is_admin:
+        if self._acts_for_any(principal, op):
             return fn
         kind = POLICY[op]
         if kind == "identity":
@@ -317,7 +325,7 @@ class SessionService:
 
     def _filter(self, principal: Principal, op: str, value: Any) -> Any:
         """Trim results that can mention other agents' sessions."""
-        if principal.is_admin:
+        if self._acts_for_any(principal, op):
             return value
         if op == "get_workspace_session_tree":
             return _prune_tree(value, principal.agent_id)
@@ -410,6 +418,8 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--device-lane-agent", action="append", default=[],
                         help="resolve an omitted lane to the device's own lane, dev/<device-id>, for this agent "
                              "(repeatable, '*' for all)")
+    parser.add_argument("--private-sessions", action="store_true",
+                        help="an admin token runs maintenance but cannot read or change another agent's sessions")
     args = parser.parse_args(argv)
     load_env()
     from agentloom_runtime.db import get_database_settings
@@ -420,7 +430,8 @@ def main(argv: Optional[list[str]] = None) -> int:
               file=sys.stderr)
         return 2
     service = SessionService(DbTokenStore(), DbAuditSink(), guarded_agents=frozenset(args.guarded_agent),
-                             device_lane_agents=frozenset(args.device_lane_agent))
+                             device_lane_agents=frozenset(args.device_lane_agent),
+                             private_sessions=args.private_sessions)
     server = serve(service, args.host, args.port)
     print(f"agentloom-session-service listening on http://{args.host}:{args.port}", file=sys.stderr)
     try:

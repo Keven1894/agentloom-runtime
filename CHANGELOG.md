@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.11.0 — 2026-12-25
+
+### Added
+- **Share an item with a person, a group or the company, under one rule for every instance**
+  ([#60](https://github.com/Keven1894/agentloom-runtime/pull/60)). `kg.spaces.Spaces` keeps audiences in the
+  database (migrations `030_sharing_spaces.sql` and `0008_sharing_spaces.sql`, group `team`). An item without a live
+  label is private to the instance that wrote it, also from the store's owner. `team_tools(spaces=...)` adds
+  `space/create`, `space/members`, `space/archive`, `space/assign`, `space/list` and `space/audit`; a grant shows what
+  it exposes and writes only with `confirm`, taking back is immediate, and every change and refusal is recorded.
+  `kg/search` names each hit's `audience` and finds the owner's published plan documents that were shared. Reading
+  fails closed. Without `spaces=` nothing changes. Details: `docs/memory/team-of-instances.md`.
+- **`"share": "local"` on a KG node keeps it on the machine**: `collect_partner_chunks` leaves it out, and the next sync
+  removes a copy sent earlier.
+- **`agentloom-session-service --private-sessions`**: an admin token runs maintenance but cannot read or change another
+  agent's sessions or transcripts.
+
 ## 0.10.1 — 2026-12-17
 
 ### Fixed

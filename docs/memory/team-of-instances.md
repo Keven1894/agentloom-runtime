@@ -18,7 +18,7 @@ keeps reading only the owner's knowledge; nothing changes for it.
 ## Install
 
 ```bash
-agentloom-session init --group team     # MySQL 025_team_kg.sql, SQLite 0003_team_kg.sql
+agentloom-session init --group team     # MySQL 025 and 030, SQLite 0003 and 0008
 ```
 
 Set the instance id once per checkout, in `.agentloom/instance.json` (`instance.id`) or
@@ -120,6 +120,51 @@ There are two ways to share, with three rules between them:
 Unclassified owner nodes count as `internal_ops` (the partition default fails closed), so under the
 default ceiling an owner must classify a node before sharing it serves anything.
 `kg/share_report` lists such shares under `above_ceiling`.
+
+## One rule for everyone (`spaces`)
+
+The view above has two gaps: the owner reads every partner's slice, and the owner's sharing list is
+mostly code or a KG field. `kg.spaces` replaces both with labels in the database and the same rules for
+every instance. It is off until a service passes `spaces=`.
+
+```python
+from agentloom_runtime.kg.spaces import Spaces
+
+spaces = Spaces(connect, team=lambda: active_instances(), refuse=my_never_shared_rule)
+tools = team_tools(settings, connect=connect, spaces=spaces, owner_release_store=releases,
+                   token_store=store, audience="my-service")
+```
+
+| Audience | Who reads the item besides its owner |
+|---|---|
+| none | nobody; an item without a live label is private, also from the store's owner |
+| `person:<instance>` | that instance |
+| `group:<name>` | the group's current members |
+| `company` | every instance of the team |
+
+- An item is a knowledge node (`kg_node`) or a plan document of the owner's published release
+  (`plan_doc`). Only its owner labels it, and the label follows the item id, not a version.
+- `space/assign` first returns the items and who will read them, and writes only with `confirm`. So does
+  adding a member with `space/members`, since the new member reads what the group already shares.
+- Only the creator of a group changes who is in it; a member can leave. Someone who leaves loses the
+  group's items, and the items they shared with it leave with them.
+- `refuse(owner, kind, item_id)` returns a reason for items a deployment never shares. It is asked when
+  sharing and again on every read. The partner ceiling still applies to the owner's nodes.
+- If the labels cannot be read, everyone falls back to their own items.
+- `kg/search` names each hit's `audience`. A reader sees the audiences that let it in, not who else reads
+  the item.
+- `space/list` and `space/audit` show the caller's own sharing. Every change and refusal is recorded.
+- The `admin` scope runs maintenance (`kg/team_remove`); it opens nobody's private items. `kg/share` and
+  `kg/share_report` are not offered: a temporary grant is `space/assign` with `expires_days`, and taking
+  back is immediate.
+
+Partners need no new token: writing uses `kg:sync`, reading uses `kg:read`.
+
+**Limits.** These rules decide what the service returns. Whoever administers the database can read its
+rows. A node that must not leave the machine carries `"share": "local"`; `collect_partner_chunks` leaves
+it out, and the next sync removes a copy sent earlier. To apply the same rule to conversations, start the
+session service with `--private-sessions`: an admin token then runs maintenance but cannot open another
+agent's sessions or transcripts.
 
 ## Protecting the owner's table
 
