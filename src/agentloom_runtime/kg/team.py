@@ -25,6 +25,10 @@ Reading (``search_team``)
     The owner sees its own knowledge and every partner's. A partner sees its own slice plus the
     owner nodes shared with it at or below the team's ceiling (never ``private_pii``), on the
     vector path only: the keyword fallback is off for partners. Every hit names its instance.
+
+    With ``spaces`` (``kg.spaces``) the rules are the same for everyone instead: each instance, the
+    owner included, sees its own items and what others shared with it, and every hit says with whom
+    it is shared.
 """
 
 from __future__ import annotations
@@ -38,7 +42,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any, Callable, Iterable, Iterator, Mapping, Optional, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Iterable, Iterator, Mapping, Optional, Sequence
 
 import numpy as np
 
@@ -46,11 +50,15 @@ from agentloom_runtime.db import dialect as sql_dialect
 from agentloom_runtime.memory import embedding_sync
 from agentloom_runtime.memory.partition import VISIBILITY_ORDER
 
+if TYPE_CHECKING:
+    from agentloom_runtime.kg.spaces import Spaces
+
 TEAM_TABLE = "team_kg_embeddings"
 STATE_TABLE = "team_kg_sync_state"
 SHARE_TABLE = "kg_share"
 ID_SEP = "::"
 EVERYONE = "*"
+LOCAL = "local"  # a node's ``share`` value for "never upload"
 
 DEFAULT_EMBED_MODEL = "text-embedding-3-small"
 DEFAULT_MAX_CHUNKS = 5000
@@ -399,14 +407,16 @@ def remove_instance(conn: Any, instance: str) -> dict[str, int]:
 
 def collect_partner_chunks(only: Optional[str] = None, *, verbose: bool = False) -> list[dict[str, Any]]:
     """The chunk set a partner sends: this instance's KG chunks without framework-managed files
-    (templates and pack content, identical in every instance) and without ``:root`` nodes."""
+    (templates and pack content, identical in every instance), without ``:root`` nodes and without
+    nodes marked ``"share": "local"``, which never leave the machine."""
     from agentloom_runtime.kg.paths import framework_managed_paths
-    from agentloom_runtime.kg.sync.rebuild import collect_chunks
+    from agentloom_runtime.kg.sync import rebuild
 
     managed = framework_managed_paths()
+    local = load_local_only(Path(rebuild.KG_DIR or rebuild.get_kg_dir()))
     out: list[dict[str, Any]] = []
-    for c in collect_chunks(only=only, verbose=verbose):
-        if (c.node_id or "").endswith(":root"):
+    for c in rebuild.collect_chunks(only=only, verbose=verbose):
+        if (c.node_id or "").endswith(":root") or c.node_id in local:
             continue
         if c.md_path and c.md_path.replace("\\", "/") in managed:
             continue
@@ -418,7 +428,34 @@ def collect_partner_chunks(only: Optional[str] = None, *, verbose: bool = False)
 # --- sharing -------------------------------------------------------------------------------------
 
 
+def _graph_nodes(kg_dir: Path) -> Iterator[dict[str, Any]]:
+    """Every object with an ``id`` in the graphs under ``kg_dir``; an unreadable file is skipped."""
+    def walk(obj: Any) -> Iterator[dict[str, Any]]:
+        if isinstance(obj, dict):
+            if isinstance(obj.get("id"), str):
+                yield obj
+            for value in obj.values():
+                yield from walk(value)
+        elif isinstance(obj, list):
+            for item in obj:
+                yield from walk(item)
+
+    for path in sorted(Path(kg_dir).glob("*.json")):
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        yield from walk(data)
+
+
+def load_local_only(kg_dir: Path) -> set[str]:
+    """Nodes marked ``"share": "local"``: they stay on the machine and in its repository."""
+    return {node["id"] for node in _graph_nodes(kg_dir) if node.get("share") == LOCAL}
+
+
 def _audiences(value: Any) -> frozenset[str]:
+    if value == LOCAL:
+        return frozenset()
     if value is True or value in ("team", EVERYONE):
         return frozenset({EVERYONE})
     if isinstance(value, str) and value.strip():
@@ -434,26 +471,10 @@ def _audiences(value: Any) -> frozenset[str]:
 def load_share_fields(kg_dir: Path) -> dict[str, frozenset[str]]:
     """``{node_id: audiences}`` from every node with a ``share`` field in the graphs under ``kg_dir``."""
     out: dict[str, set[str]] = {}
-
-    def walk(obj: Any) -> None:
-        if isinstance(obj, dict):
-            node_id = obj.get("id")
-            if isinstance(node_id, str) and "share" in obj:
-                aud = _audiences(obj["share"])
-                if aud:
-                    out.setdefault(node_id, set()).update(aud)
-            for value in obj.values():
-                if isinstance(value, (dict, list)):
-                    walk(value)
-        elif isinstance(obj, list):
-            for item in obj:
-                walk(item)
-
-    for path in sorted(Path(kg_dir).glob("*.json")):
-        try:
-            walk(json.loads(path.read_text(encoding="utf-8")))
-        except (OSError, ValueError):
-            continue
+    for node in _graph_nodes(kg_dir):
+        aud = _audiences(node.get("share"))
+        if aud:
+            out.setdefault(node["id"], set()).update(aud)
     return {k: frozenset(v) for k, v in out.items()}
 
 
@@ -635,8 +656,9 @@ class TeamIndex:
         self._matrix, self._meta, self._watermark = matrix, meta, watermark
 
     def search(self, query_vec: Sequence[float], *, instances: Optional[Iterable[str]] = None,
-               limit: int = 10) -> list[dict[str, Any]]:
-        """Rows ranked by cosine score; ``instances`` limits to those slices (an empty set: none)."""
+               allow: Optional[Callable[[Mapping[str, Any]], bool]] = None, limit: int = 10) -> list[dict[str, Any]]:
+        """Rows ranked by cosine score; ``instances`` limits to those slices (an empty set: none), and
+        ``allow`` decides row by row before the ``limit`` cut."""
         allowed = set(instances) if instances is not None else None
         if allowed is not None and not allowed:
             return []
@@ -656,7 +678,7 @@ class TeamIndex:
         out = []
         for idx in order:
             m = meta[int(idx)]
-            if allowed is not None and m["instance_id"] not in allowed:
+            if (allowed is not None and m["instance_id"] not in allowed) or (allow is not None and not allow(m)):
                 continue
             out.append({**m, "score": float(scores[int(idx)]), "store": "l1.team", "search_mode": "vector-index"})
             if len(out) >= limit:
@@ -666,7 +688,7 @@ class TeamIndex:
 
 @dataclass(frozen=True)
 class TeamView:
-    """Who is asking: the owner (sees everything) or one partner instance."""
+    """Who is asking: the owner (sees everything, unless ``spaces`` rules apply) or one partner."""
 
     instance: str
     owner: bool
@@ -683,8 +705,15 @@ def search_team(
     min_score: float = 0.3,
     embed: Optional[Callable[[str], Optional[list[float]]]] = None,
     owner_search: Optional[Callable[..., list[dict[str, Any]]]] = None,
+    spaces: Optional["Spaces"] = None,
+    plan_rows: Optional[Callable[[], Iterable[Mapping[str, Any]]]] = None,
 ) -> list[dict[str, Any]]:
-    """Ranked hits for ``view``, each carrying ``instance_id`` and ``store``; identity is (instance, id)."""
+    """Ranked hits for ``view``, each carrying ``instance_id`` and ``store``; identity is (instance, id).
+
+    ``spaces`` replaces ``shares`` and the owner's view of every slice. ``plan_rows`` yields the owner's
+    published plan chunks (``path``, ``title``, ``content``, ``embedding``), searched for the documents
+    shared with a partner.
+    """
     if not query or not query.strip():
         return []
     if embed is None:
@@ -696,13 +725,25 @@ def search_team(
         from agentloom_runtime.kg.retrieval import search_kg as owner_search
 
     vec = embed(query.strip())
-    team_hits = index.search(vec, instances=None if view.owner else {view.instance}, limit=top_k) if vec else []
+    visible: Mapping[tuple[str, str, str], tuple[str, ...]] = {}
+    if spaces is not None:
+        visible = spaces.visible_to(view.instance)
+        team_hits = index.search(vec, limit=top_k, allow=lambda m: m["instance_id"] == view.instance or (
+            m["instance_id"], "kg_node", m["node_id"]) in visible) if vec else []
+    else:
+        team_hits = index.search(vec, instances=None if view.owner else {view.instance}, limit=top_k) if vec else []
     if view.owner:
         owner_hits = owner_search(query, top_k=top_k, min_score=min_score)
     else:
-        shared = shares.shared_with(view.instance) if shares is not None else set()
+        if spaces is not None:
+            shared = {item for owner, kind, item in visible if owner == settings.owner_instance and kind == "kg_node"}
+        else:
+            shared = shares.shared_with(view.instance) if shares is not None else set()
         owner_hits = owner_search(query, top_k=top_k, min_score=min_score, max_visibility=settings.partner_ceiling,
                                   node_ids=shared, lexical=False) if shared else []
+        if spaces is not None and plan_rows is not None and vec:
+            paths = {item for owner, kind, item in visible if owner == settings.owner_instance and kind == "plan_doc"}
+            team_hits = team_hits + _plan_hits(vec, plan_rows() if paths else (), paths, settings.owner_instance, top_k)
     merged: dict[tuple[str, str], dict[str, Any]] = {}
     for hit in owner_hits:
         item = {**hit, "instance_id": settings.owner_instance, "store": "l1.kg"}
@@ -711,14 +752,39 @@ def search_team(
         if hit["score"] < min_score:
             continue
         merged[(hit["instance_id"], str(hit["id"]))] = hit
-    ranked = sorted(merged.values(), key=lambda h: h.get("score") or 0.0, reverse=True)
-    return ranked[:top_k]
+    ranked = sorted(merged.values(), key=lambda h: h.get("score") or 0.0, reverse=True)[:top_k]
+    if spaces is not None:
+        mine = spaces.audiences_of(view.instance) if any(h["instance_id"] == view.instance for h in ranked) else {}
+        for hit in ranked:
+            kind = "plan_doc" if hit["store"] == "l1.plan" else "kg_node"
+            item = (hit["instance_id"], kind, hit.get("node_id"))
+            source = mine if hit["instance_id"] == view.instance else visible
+            hit["audience"] = list(source.get(item, ())) or ["private"]
+    return ranked
+
+
+def _plan_hits(vec: Sequence[float], rows: Iterable[Mapping[str, Any]], paths: set[str], owner: str,
+               limit: int) -> list[dict[str, Any]]:
+    """The owner's plan chunks from the shared documents only, ranked by cosine score."""
+    q = np.array(vec, dtype=np.float32)
+    q /= np.linalg.norm(q) + 1e-9
+    out = []
+    for row in rows:
+        if row.get("path") not in paths or not row.get("embedding"):
+            continue
+        v = np.array(row["embedding"], dtype=np.float32)
+        if v.shape != q.shape:
+            continue
+        out.append({"id": row.get("id"), "instance_id": owner, "store": "l1.plan", "node_id": row["path"],
+                    "node_type": "plan", "topic": row.get("title"), "content": row.get("content"),
+                    "score": float(v @ q / (np.linalg.norm(v) + 1e-9)), "search_mode": "vector-index"})
+    return sorted(out, key=lambda h: h["score"], reverse=True)[:limit]
 
 
 __all__ = [
-    "DEFAULT_GRANT_DAYS", "EVERYONE", "ID_SEP", "PARTNER_CEILINGS", "SECRET_PATTERNS", "SHARE_TABLE", "STATE_TABLE",
+    "DEFAULT_GRANT_DAYS", "EVERYONE", "ID_SEP", "LOCAL", "PARTNER_CEILINGS", "SECRET_PATTERNS", "SHARE_TABLE", "STATE_TABLE",
     "TEAM_TABLE", "SharePolicy", "ShareRow", "TeamChunk", "TeamIndex", "TeamSettings", "TeamSyncRefused",
     "TeamSyncResult", "TeamView", "add_share", "check_instance_id", "collect_partner_chunks", "effective_shares",
-    "find_secrets", "load_share_fields", "load_share_rows", "parse_chunks", "remove_instance", "search_team",
+    "find_secrets", "load_local_only", "load_share_fields", "load_share_rows", "parse_chunks", "remove_instance", "search_team",
     "share_drift", "shares_above_ceiling", "sync_instance", "sync_status", "team_spec",
 ]

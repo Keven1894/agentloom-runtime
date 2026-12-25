@@ -67,7 +67,8 @@ Session memory is advisory to the agent's work; authorization is not.
 | archive worker | `index_pending_transcripts` | Admin only. Consumes committed lexical index jobs without any embedding calls. |
 | admin | `add_workspace_alias`, `index_workspace`, `compact_embeddings`, `backfill_content_cjk` | Admin only. |
 
-An `admin` token may act on every session. Give it to the deployment operator,
+An `admin` token may act on every session, unless the service runs with `--private-sessions`: then it runs
+maintenance and otherwise acts as its own agent only. Give it to the deployment operator,
 not to agents.
 
 ## Archive search without an embedding key

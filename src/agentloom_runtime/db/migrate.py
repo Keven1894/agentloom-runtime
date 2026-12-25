@@ -104,6 +104,7 @@ MIGRATIONS: tuple[Migration, ...] = (
     Migration("027_memory_index_events.sql", "events", "durable index work with version and lease fencing"),
     Migration("028_business_mutations.sql", "business", "optional business versions and mutation receipts"),
     Migration("029_owner_releases.sql", "owner", "versioned releases, active pointer and permission revocations"),
+    Migration("030_sharing_spaces.sql", "team", "who may read which item: people, groups, company"),
 )
 
 # The local SQLite store: the current session-core schema in one file (SQLite
@@ -116,6 +117,7 @@ SQLITE_MIGRATIONS: tuple[Migration, ...] = (
     Migration("0005_memory_index_events.sql", "events", "durable index work with version and lease fencing"),
     Migration("0006_business_mutations.sql", "business", "optional business versions and mutation receipts"),
     Migration("0007_owner_releases.sql", "owner", "versioned releases, active pointer and permission revocations"),
+    Migration("0008_sharing_spaces.sql", "team", "who may read which item: people, groups, company"),
 )
 
 

@@ -280,6 +280,19 @@ def test_a_failed_service_embedding_falls_back_to_lexical(world):
     assert status == 200 and world.store.calls[-1][1]["query_vec"] is None
 
 
+def test_private_sessions_leave_admin_maintenance_only(world):
+    world.service.private_sessions = True
+    for op, args in (("get_session", {"session_id": "s-bob"}), ("list_checkpoints", {"session_id": "s-bob"}),
+                     ("get_transcript_record", {"transcript_id": "t-bob"}), ("checkpoint", {"session_id": "s-bob"})):
+        assert world.service.handle(world.admin, op, args)[0] == 403, op
+    for op in ("search_sessions", "list_transcripts", "resume"):
+        args = {"agent_id": "bob", **({"operator_id": "o", "workspace_key": "w"} if op == "resume" else {})}
+        assert world.service.handle(world.admin, op, args)[0] == 200, op
+        assert _last(world, op)["agent_id"] == "keeper", op
+    assert world.service.handle(world.admin, "index_workspace", {"workspace_key": "w", "model": "m"})[0] == 200
+    assert world.service.handle(world.bob, "get_session", {"session_id": "s-bob"})[0] == 200
+
+
 def test_maintenance_is_admin_only(world):
     assert world.service.handle(world.alice, "index_workspace", {"workspace_key": "w", "model": "m"})[1]["error"]["code"] == "admin_only"
     assert world.service.handle(world.admin, "index_workspace", {"workspace_key": "w", "model": "m"})[0] == 200
