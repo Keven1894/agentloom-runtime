@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.11.1 — 2026-12-25
+
+### Fixed
+- **A share refused by the visibility ceiling is recorded**. `space/assign` checked the ceiling before the sharing rules,
+  so that refusal left no row in `sharing_audit`, and it hid the more useful reasons: an item that is not the caller's,
+  or one the deployment's `refuse` rule holds back. The ceiling is now checked last, inside the recorded change
+  (`Spaces.assign(check=...)`). What is refused does not change.
+
 ## 0.11.0 — 2026-12-25
 
 ### Added
