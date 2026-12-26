@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.12.0 — 2026-12-26
 
 ### Added
 - **`agentloom_runtime.workflow`: workflows in which code decides and models of different vendors judge.** One `Engine`
