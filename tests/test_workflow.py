@@ -459,6 +459,7 @@ def test_package_code_runs_without_keys_network_or_the_home_folder(tmp_path, mon
     if done.returncode and ("sandbox_apply" in done.stderr or "No permissions to create" in done.stderr):
         pytest.skip("this test itself runs in a sandbox that allows no other")
     assert done.stdout.split("\n")[:5] == ["nokey", "nonet", "nohome", "wrote", "kept in"], done.stderr
+    assert (work / "made.txt").exists() and not (tmp_path / "escaped.txt").exists()
 
 
 def test_without_a_sandbox_the_code_does_not_run(tmp_path, monkeypatch):

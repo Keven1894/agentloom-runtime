@@ -47,7 +47,10 @@ def run_isolated(command: Sequence[str], work: Path | str, *, timeout: int = 300
             full = ["bwrap", "--unshare-all", "--die-with-parent", "--proc", "/proc", "--dev", "/dev"]
             for path in keep:
                 full += ["--ro-bind-try", path, path]
-            full += ["--bind", str(work), str(work), "--bind", str(tmp), str(tmp), "--chdir", str(work), *command]
+            # The sandbox's root is a throwaway tmpfs. Read-only, so that a write outside the two folders fails, as
+            # it does on macOS, and is not lost in silence. The remount does not reach the bind mounts below it.
+            full += ["--bind", str(work), str(work), "--bind", str(tmp), str(tmp), "--remount-ro", "/",
+                     "--chdir", str(work), *command]
         else:
             raise SandboxUnavailable(f"no sandbox-exec or bwrap on this {sys.platform} machine")
         return subprocess.run(full, cwd=work, env=env, capture_output=True, text=True, timeout=timeout,
