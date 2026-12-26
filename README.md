@@ -389,6 +389,8 @@ retrieval pipeline that serves them.
 | [`docs/memory/adr-001-kg-as-engine.md`](docs/memory/adr-001-kg-as-engine.md) | Architecture decision: the knowledge graph is the runtime *engine* via one graph-first pipeline, not a documentation-only artifact. |
 | [`docs/memory/kg-sync-and-maintenance.md`](docs/memory/kg-sync-and-maintenance.md) | The one-way file → database sync contract that keeps authored knowledge and runtime behavior in agreement. |
 | [`docs/memory/team-of-instances.md`](docs/memory/team-of-instances.md) | **A team of instances**: partners sync their curated knowledge into the owner's store with a token, search their own slice plus what the owner shares, and cannot touch the owner's table. |
+| [`docs/memory/team-command.md`](docs/memory/team-command.md) | **`agentloom-team`**: a person's messages and shares on their team's server, and the server tools it needs. |
+| [`docs/workflow/workflow-engine.md`](docs/workflow/workflow-engine.md) | **Workflows with several models**: code decides, one vendor's model works, another's reviews; money limits, a leak check, replayable records, and why the second run is cheaper than the first. |
 | [`docs/agents/operational-agent-productization-playbook.md`](docs/agents/operational-agent-productization-playbook.md) | An 8-step process for turning a manual workflow into a governed, token-protected, dispatchable MCP agent. |
 
 ## Relationship to the ecosystem

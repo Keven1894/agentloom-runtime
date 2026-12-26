@@ -1,5 +1,21 @@
 # Changelog
 
+## Unreleased
+
+### Added
+- **`agentloom_runtime.workflow`: workflows in which code decides and models of different vendors judge.** One `Engine`
+  asks a role for JSON in a fixed shape. It refuses a worker and a reviewer of the same model family, runs a leak check
+  on every text before it is sent, writes each request before sending it, reuses an answer it already paid for, and
+  stops before a call that could pass the limit per run or per month. `BlockMemory` keeps accepted results per block of
+  text so that code repeats them; `work_and_review` runs the rework loop and never turns "undecided" into "passed";
+  `require_approval` ties a named person's yes to exactly the content they saw; `run_isolated` runs a package's tests
+  without keys, network or the user's files. Command: `agentloom-workflow check|spent|show|approve`. New optional
+  extra `workflow` (the three vendor SDKs). Details: `docs/workflow/workflow-engine.md`.
+- **`agentloom-team`: messages and shares on a team's server, from any instance**, without a model: `check` (everything
+  new, in any status, and who waits on whom), `seen`, `inbox`, `directory`, `send`, `reply`, `notify` (email, then the
+  same text to the person's agent), and `share list|give|take|private|domain|group-*|log`. A share is shown first and
+  written only with `--yes`. Details: `docs/memory/team-command.md`.
+
 ## 0.11.1 — 2026-12-25
 
 ### Fixed

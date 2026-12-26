@@ -43,8 +43,16 @@ readers-openai = [
 readers-anthropic = [
     "anthropic>=0.100",
 ]
+# Model vendors for agentloom_runtime.workflow (imported only when a call is made).
+workflow = [
+    "anthropic>=1",
+    "google-genai>=3",
+    "openai>=1.66",
+]
 
 [project.scripts]
+agentloom-team = "agentloom_runtime.service.team_cli:main"
+agentloom-workflow = "agentloom_runtime.workflow.cli:main"
 agentloom-session = "agentloom_runtime.session.cli:main"
 agentloom-session-mcp = "agentloom_runtime.session.mcp:main"
 agentloom-session-service = "agentloom_runtime.session.service:main"

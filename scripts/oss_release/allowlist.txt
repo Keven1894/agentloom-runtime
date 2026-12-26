@@ -56,3 +56,10 @@ secret = "hunter2-do-not-print"
 assert "someone@127.0.0.1:1/nope" in out.out
 path C:\projects\widget and \env file
 workspace_path_hint=r"C:\projects\widget",
+
+# --- Team command and leak-guard test fixtures --------------------------------
+# Fictional people at the reserved domain example.com (RFC 2606), used in
+# tests/test_team_cli.py and tests/test_workflow.py.
+ada@example.com
+bo@example.com
+me@example.com
