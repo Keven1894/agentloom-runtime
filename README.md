@@ -14,12 +14,12 @@ keeps its knowledge faithful to what was authored. Extracted from production
 research data lifecycle agent deployments (EnviStor); this repo ships
 framework-neutral library code only.
 
-> **Status:** v0.11.1 (December 2026). Installable modules: `db` (MySQL, or a zero-config
+> **Status:** v0.12.0 (December 2026). Installable modules: `db` (MySQL, or a zero-config
 > local SQLite store), `session` (Layer 0 working-session memory, its service, and
 > `migrate-store`), `hostrules`, `execution` (effect gating), `memory`, `retrieval`
 > (federated and deep retrieval across an instance's stores), `service` (authenticated
-> callers, tool policy, MCP over HTTP), `kg`, `fair`, `quality`, plus the migrations for
-> both stores. See [CHANGELOG.md](CHANGELOG.md).
+> callers, tool policy, MCP over HTTP), `workflow` (code decides, models of different vendors
+> judge), `kg`, `fair`, `quality`, plus the migrations for both stores. See [CHANGELOG.md](CHANGELOG.md).
 
 ## Quickstart
 
@@ -389,6 +389,8 @@ retrieval pipeline that serves them.
 | [`docs/memory/adr-001-kg-as-engine.md`](docs/memory/adr-001-kg-as-engine.md) | Architecture decision: the knowledge graph is the runtime *engine* via one graph-first pipeline, not a documentation-only artifact. |
 | [`docs/memory/kg-sync-and-maintenance.md`](docs/memory/kg-sync-and-maintenance.md) | The one-way file → database sync contract that keeps authored knowledge and runtime behavior in agreement. |
 | [`docs/memory/team-of-instances.md`](docs/memory/team-of-instances.md) | **A team of instances**: partners sync their curated knowledge into the owner's store with a token, search their own slice plus what the owner shares, and cannot touch the owner's table. |
+| [`docs/memory/team-command.md`](docs/memory/team-command.md) | **`agentloom-team`**: a person's messages and shares on their team's server, and the server tools it needs. |
+| [`docs/workflow/workflow-engine.md`](docs/workflow/workflow-engine.md) | **Workflows with several models**: code decides, one vendor's model works, another's reviews; money limits, a leak check, replayable records, and why the second run is cheaper than the first. |
 | [`docs/agents/operational-agent-productization-playbook.md`](docs/agents/operational-agent-productization-playbook.md) | An 8-step process for turning a manual workflow into a governed, token-protected, dispatchable MCP agent. |
 
 ## Relationship to the ecosystem
@@ -398,8 +400,8 @@ Four roles across the AgentLoom family — split by *what they are* and by *agen
 | Repo | Role | Lifecycle phase | Current release |
 |------|------|-----------------|-----------------|
 | [**co-agenticOS**](https://github.com/Keven1894/co-agenticOS) | Governance **spec** — culture, five governance principles every field inherits, and per-field domain packs | sets the rules | [v1.2.0](https://github.com/Keven1894/co-agenticOS/releases/tag/v1.2.0) |
-| [**AgentLoom**](https://github.com/Keven1894/AgentLoom) | Build **framework** — knowledge-graph governance, validators, propose-review-accept, the skill contract (`agentloom-skills`), a general skill set, and the specification of the execution mechanisms that enforce the principles | **authoring time** (build & govern the agent) | [v3.9.1](https://github.com/Keven1894/AgentLoom/releases/tag/v3.9.1) |
-| **AgentLoom Runtime** (this repo) | Runtime **library** — four-tier memory including cross-machine working-session memory, federated and deep retrieval, file→DB sync, effect gating, and authenticated callers | **run time** (the deployed agent remembers, retrieves and acts within its boundaries) | [v0.11.1](https://github.com/Keven1894/agentloom-runtime/releases/tag/v0.11.1) |
+| [**AgentLoom**](https://github.com/Keven1894/AgentLoom) | Build **framework** — knowledge-graph governance, validators, propose-review-accept, the skill contract (`agentloom-skills`), a general skill set, and the specification of the execution mechanisms that enforce the principles | **authoring time** (build & govern the agent) | [v3.10.0](https://github.com/Keven1894/AgentLoom/releases/tag/v3.10.0) |
+| **AgentLoom Runtime** (this repo) | Runtime **library** — four-tier memory including cross-machine working-session memory, federated and deep retrieval, file→DB sync, effect gating, and authenticated callers | **run time** (the deployed agent remembers, retrieves and acts within its boundaries) | [v0.12.0](https://github.com/Keven1894/agentloom-runtime/releases/tag/v0.12.0) |
 | [**agentloom-reference-instance**](https://github.com/Keven1894/agentloom-reference-instance) | A minimal, working **instance** made by `agentloom init`, with a 15-minute quick start that CI runs on three operating systems | start here: from clone to the first checkpoint | — |
 | [**ucgis-agentloom-2026-workshop**](https://github.com/Keven1894/ucgis-agentloom-2026-workshop) | A frozen teaching **instance** — a worked, forkable example from the UCGIS 2026 workshop | a snapshot of an earlier release | — |
 
