@@ -40,7 +40,7 @@ def send(config: TeamConfig, to: str, subject: str, body: str) -> None:
         with smtp:
             if mail.security == "starttls":
                 smtp.starttls(context=context)
-            if password:
+            if password and mail.security != "none":  # a relay on this machine takes no login, and none is sent in the clear
                 smtp.login(mail.account, password)
             smtp.send_message(message)
     except (OSError, smtplib.SMTPException) as exc:

@@ -65,17 +65,25 @@ class Codes:
                     or count("member = ? AND created_at > ?", [name, now - 3600]) >= PER_MEMBER):
                 raise CodeError("too many codes were asked for; wait an hour and try again")
             code_id, code = secrets.token_hex(16), f"{secrets.randbelow(10 ** 8):08d}"
-            conn.execute(f"DELETE FROM {TABLE} WHERE created_at < ?", [now - KEEP_SECONDS])
             conn.execute(f"INSERT INTO {TABLE} (code_id, kind, member, subject, code_sha256, network, mailed, "
                          "attempts, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?)",
                          [code_id, kind, name, subject, _digest(code_id, code), network, int(known), now, now + SECONDS])
             conn.commit()
+            self._prune(conn, now)
             return code_id, code
         except BaseException:
             conn.rollback()
             raise
         finally:
             conn.close()
+
+    def _prune(self, conn: Any, now: int) -> None:
+        """On its own: in one transaction with the insert, two people asking at once deadlock on MySQL."""
+        try:
+            conn.execute(f"DELETE FROM {TABLE} WHERE created_at < ?", [now - KEEP_SECONDS])
+            conn.commit()
+        except Exception:  # noqa: BLE001 - old rows can wait for the next request; the code must not
+            conn.rollback()
 
     def finish(self, kind: str, code_id: str, code: str, subject: Optional[str] = None) -> tuple[str, str]:
         """``(member, subject)`` for the right code, which is then used up."""

@@ -530,3 +530,32 @@ def test_an_id_is_not_quietly_given_to_somebody_else(acme, path, monkeypatch, ca
     assert Live(path)().member("cai") is None
     assert cli.main([*add, "--same-person"]) == 0
     assert cli.main(["member", "add", "dee", "--name", "Dee", "--email", "dee@example.com"]) == 0
+
+
+def test_everybody_at_once(acme, db):  # noqa: F811
+    """On the first morning the whole team registers, writes and shares in the same minute."""
+    import uuid
+    from concurrent.futures import ThreadPoolExecutor
+
+    from agentloom_runtime.teamserver import codes
+
+    if acme.connect().dialect != "mysql":
+        pytest.skip("SQLite takes one writer at a time")
+    codes_were = codes.PER_NETWORK, codes.PER_MEMBER_NETWORK, codes.PER_MEMBER
+    codes.PER_NETWORK = codes.PER_MEMBER_NETWORK = codes.PER_MEMBER = 1000
+    people = ("ana", "ben", "cai")
+    try:
+        def morning(n):
+            who, device = people[n % 3], f"pc-{n}"
+            started = ok(acme, "device/enroll_start", {"agent_id": who, "device": device})
+            sent = next(m for m in list(acme.box) if f'"{device}"' in m[2] and "code" in m[1])
+            token = ok(acme, "device/enroll_finish", {"enroll_id": started["enroll_id"], "code": code_in(sent)})["mcp_token"]
+            ok(acme, "messages/send", {"to": people[(n + 1) % 3], "body": f"hello {n}", "idempotency_key": str(uuid.uuid4())}, token)
+            assert ok(acme, "space/create", {"name": f"group-{n}", "members": [people[(n + 1) % 3]]}, token)["success"]
+            return ok(acme, "messages/check", {}, token)
+
+        with ThreadPoolExecutor(12) as pool:
+            assert len(list(pool.map(morning, range(36)))) == 36
+    finally:
+        codes.PER_NETWORK, codes.PER_MEMBER_NETWORK, codes.PER_MEMBER = codes_were
+    assert sum(len(acme.devices.of(p)) for p in people) == 36

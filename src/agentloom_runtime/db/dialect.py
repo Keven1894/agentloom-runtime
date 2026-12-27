@@ -13,7 +13,9 @@ same. A SQLite store is single-host by construction, so its one clock is the
 
 from __future__ import annotations
 
-from typing import Any, Mapping, Sequence
+import random
+import time
+from typing import Any, Callable, Mapping, Sequence, TypeVar
 
 MYSQL = "mysql"
 SQLITE = "sqlite"
@@ -86,3 +88,22 @@ def table_exists(conn: Any, table: str) -> bool:
             [table],
         ).fetchone()
     return bool(row and int(row["n"]))
+
+
+T = TypeVar("T")
+
+
+def retry_deadlock(run: Callable[[], T], tries: int = 6) -> T:
+    """Run a whole transaction again when MySQL ended it to break a deadlock (error 1213).
+
+    MySQL rolls the victim back and expects the caller to repeat it. ``run`` must open, commit and roll back
+    its own transaction, and have no effect outside it.
+    """
+    for left in range(tries - 1, -1, -1):
+        try:
+            return run()
+        except Exception as exc:
+            if not left or not exc.args or exc.args[0] != 1213:
+                raise
+            time.sleep(random.uniform(0.01, 0.05) * (tries - left))
+    raise AssertionError("unreachable")

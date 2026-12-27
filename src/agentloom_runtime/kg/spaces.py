@@ -254,6 +254,9 @@ class Spaces:
     def _change(self, actor: str, action: str, target: str, run: Callable[[Any, _State], Any]) -> Any:
         """Run one change against fresh labels and commit it with its audit row; record a refusal."""
         check_instance_id(actor)
+        return sql_dialect.retry_deadlock(lambda: self._change_once(actor, action, target, run))
+
+    def _change_once(self, actor: str, action: str, target: str, run: Callable[[Any, _State], Any]) -> Any:
         conn = self._connect()
         try:
             try:
