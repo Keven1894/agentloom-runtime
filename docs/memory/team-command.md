@@ -33,5 +33,5 @@ whom, and write only with `--yes`. `share take` and `share private` act at once.
 |---|---|---|
 | `share list`, `give`, `take`, `private`, `group-*`, `log` | `space/create`, `members`, `archive`, `assign`, `list`, `audit` | yes: `team_tools(spaces=...)` |
 | `share domain` | `space/domain` | no; only for servers that classify an owner's items |
-| `check`, `seen`, `inbox`, `send`, `reply`, `notify` | `messages/check`, `mark_seen`, `inbox`, `send`, `reply` | no; the deployment brings its own |
-| `directory`, and the name in `notify --to` | `directory/list` | no; the deployment brings its own |
+| `check`, `seen`, `inbox`, `send`, `reply`, `notify` | `messages/check`, `mark_seen`, `inbox`, `send`, `reply` | yes: `teamserver.messages`, on a server installed with [`agentloom-team-server`](../service/team-server.md) |
+| `directory`, and the name in `notify --to` | `directory/list` | yes: the same |

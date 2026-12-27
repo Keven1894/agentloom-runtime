@@ -1,5 +1,38 @@
 # Changelog
 
+## 0.13.0 — 2026-12-27
+
+### Added
+- **`agentloom-team-server`: a team's server on an empty Ubuntu 24.04 machine**, new package `agentloom_runtime.teamserver`,
+  new extra `server`. One settings file (`team.toml`) names the team, the domain, the mailbox and the members; `install` adds
+  MySQL and Caddy, creates the database, starts the tool service, the session service and the web page behind HTTPS, and
+  schedules backups and an hourly check. Run it again and it changes only what differs. `check` lists what works and what
+  does not; `upgrade VERSION` backs up first and goes back if the new version does not answer; `member add | remove | revoke`,
+  `backup | restore-test | restore`, `reindex`. Details: `docs/service/team-server.md`; the guide for people is in the
+  AgentLoom manual.
+- **Members register their own computers** (`device/enroll_start`, `enroll_finish`, `list`, `revoke`): a code goes to their
+  email address, and each computer gets its own tokens. The answer is the same for a name that does not exist. A member is
+  told about each new computer, and two weeks before its access ends.
+- **The server half of `agentloom-team`**: `messages/check`, `mark_seen`, `inbox`, `send`, `reply` and `directory/list`. 0.12
+  had only the command.
+- **A web page for the phone**: sign in with an emailed code; search, messages, sharing, computers. No script, nothing loaded
+  from elsewhere.
+- **Search by words** (`embedding_model = "keywords"`): a team store that needs no provider and sends no text out.
+  `kg.team.reindex` changes between words and an embedding model.
+- Migrations `031_team_server.sql` and `0009_team_server.sql`, group `server`.
+- `service.mcp_http.client_address`: the caller's address behind a proxy on the same machine.
+- `db.dialect.retry_deadlock`: run a transaction again when MySQL ended it to break a deadlock.
+
+### Changed
+- **`agentloom-session resume` in an empty lane names the lanes where the same person worked in this repository**, with the
+  next action of the newest and the command that continues it. With one lane per computer, a new computer used to say "No
+  previous session found". The MCP tool `session_get_checkpoint` does the same. `--json` still prints `null`.
+- `agentloom-team` and `agentloom-session` say what to do when a computer's access was stopped or is over.
+
+### Fixed
+- **Two people who write at the same moment no longer get "Deadlock found".** `run_mutation` (messages, tasks) and `Spaces`
+  (shares, groups) repeat the transaction, as MySQL asks callers to.
+
 ## 0.12.0 — 2026-12-26
 
 ### Added
