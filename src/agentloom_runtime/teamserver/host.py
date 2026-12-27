@@ -420,6 +420,8 @@ def upgrade(version: str, source: Optional[str], backup: Callable[[], Any], say:
     folder = OPT / "versions" / version
     if folder.exists():
         shutil.rmtree(folder)  # left by an attempt that did not finish: it is newer than what runs
+    if source and Path(source).is_file():
+        source = Path(source).resolve().as_uri()  # pip takes an address here, not a path
     say(f"fetching {version} ...")
     run(sys.executable, "-m", "venv", str(folder))
     try:

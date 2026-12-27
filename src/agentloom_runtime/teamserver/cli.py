@@ -87,6 +87,7 @@ def cmd_install(a: argparse.Namespace) -> int:
 
 def cmd_check(a: argparse.Namespace) -> int:
     config = settings.load()
+    host.use_env()
     found = host.check(config, lambda: _team(config).devices.strangers())
     for f in found:
         print(f"[{f.state:<4}] {f.label:<24} {f.text}")
@@ -117,8 +118,9 @@ def cmd_member(a: argparse.Namespace) -> int:
         return 0
     if a.what == "add":
         _replace(path, settings.with_member(path.read_text(encoding="utf-8"), Member(a.id, a.name.strip(), a.email.strip())))
-        print(f"{a.id} is a member now. On {a.name}'s computer, in their AgentLoom folder:\n"
-              f"  python3 scripts/enroll_device.py --server {config.url} --member {a.id} --device <a short name>")
+        print(f"{a.id} is a member now and can sign in at {config.url}. On {a.name}'s computer:\n"
+              f"  1. no agent there yet? agentloom init . --name {a.id} --team-of {config.id} --service-url {config.url}\n"
+              f"  2. in the agent's folder: python3 scripts/enroll_device.py --device <a short name for the computer>")
         return 0
     if a.what == "revoke":
         n = _team(config).devices.revoke(a.id, a.device)
@@ -227,7 +229,7 @@ def parser() -> argparse.ArgumentParser:
     p.set_defaults(fn=cmd_restore)
     p = sub.add_parser("upgrade")
     p.add_argument("version")
-    p.add_argument("--source", help="where to fetch the package (default: its release on GitHub)")
+    p.add_argument("--source", help="a file or address to take the package from (default: its release on GitHub)")
     p.set_defaults(fn=cmd_upgrade)
     member = sub.add_parser("member")
     member.set_defaults(fn=cmd_member)
