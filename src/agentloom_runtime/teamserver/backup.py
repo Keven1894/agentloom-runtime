@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 from agentloom_runtime.teamserver.app import BACKUP_STATUS, read_json
-from agentloom_runtime.teamserver.config import TeamConfig
+from agentloom_runtime.teamserver.config import TeamConfig, config_path
 
 DIRECTORY = Path("/var/backups/agentloom-team")
 DATABASE = "agentloom_team"
@@ -61,6 +61,26 @@ def counts(database: str) -> dict[str, int]:
         " UNION ALL ".join(f"SELECT '{t}', COUNT(*) FROM `{t}`" for t in tables), database)}
 
 
+TOKEN_TABLES = ("service_tokens", "session_service_tokens")
+
+
+def ended_tokens(database: str) -> dict[str, list[str]]:
+    """Every token somebody ended, by table. An older backup would bring them back to life."""
+    return {table: [i for (i,) in mysql(f"SELECT token_id FROM {table} WHERE revoked_at IS NOT NULL", database)]
+            for table in TOKEN_TABLES}
+
+
+def end_tokens(database: str, ended: dict[str, list[str]]) -> None:
+    """End these tokens again after a restore, and sign every browser out."""
+    sql = [f"UPDATE team_web_sessions SET revoked_at = {int(time.time())} WHERE revoked_at IS NULL"]
+    for table, ids in ended.items():
+        assert table in TOKEN_TABLES and all(re.fullmatch(r"[A-Za-z0-9_-]+", i) for i in ids)
+        if ids:
+            sql.append(f"UPDATE {table} SET revoked_at = CURRENT_TIMESTAMP WHERE revoked_at IS NULL AND token_id IN ("
+                       + ", ".join(f"'{i}'" for i in ids) + ")")
+    mysql("; ".join(sql), database)
+
+
 def _digest(path: Path) -> str:
     sha = hashlib.sha256()
     with path.open("rb") as fh:
@@ -90,9 +110,12 @@ def files(directory: Path) -> list[Path]:
 
 
 def to_keep(names: list[str], daily: int, weekly: int, monthly: int) -> set[str]:
-    """The newest file of each of the last days, weeks and months that have one."""
-    keep: set[str] = set()
+    """The ten newest files, and the newest of each of the last days, weeks and months that have one.
+
+    The ten matter on a busy day: the backup made before an upgrade must outlive the next one.
+    """
     newest = sorted(names, reverse=True)
+    keep = set(newest[:10])
     for size, period in ((daily, lambda d: d.isoformat()), (weekly, lambda d: d.isocalendar()[:2]),
                          (monthly, lambda d: (d.year, d.month))):
         seen: set[Any] = set()
@@ -173,9 +196,11 @@ class Backups:
         return gone
 
     def copy_away(self, path: Path) -> None:
-        if self.config.backup.copy_command:
-            _run([word.replace("{file}", str(path)) for word in self.config.backup.copy_command],
-                 stdout=subprocess.DEVNULL, stdin=subprocess.DEVNULL, timeout=3600)
+        """The backup and the settings file: together they rebuild the server on another machine."""
+        for file in (path, config_path()):
+            if self.config.backup.copy_command and file.is_file():
+                _run([word.replace("{file}", str(file)) for word in self.config.backup.copy_command],
+                     stdout=subprocess.DEVNULL, stdin=subprocess.DEVNULL, timeout=3600)
 
     def restore_test(self, path: Optional[Path] = None) -> dict[str, int]:
         """Load a backup into a scratch database and compare it with what was counted around the dump."""

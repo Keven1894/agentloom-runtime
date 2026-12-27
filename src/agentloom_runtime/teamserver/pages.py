@@ -47,12 +47,14 @@ def esc(value: Any) -> str:
 
 
 def when(value: Any, zone: Any) -> str:
-    """An epoch number in the team's zone, or the text of a database time as it is."""
+    """In the team's zone: an epoch number, or a database time, which is in this machine's zone."""
     if not value:
         return "never"
     if isinstance(value, (int, float)):
-        return datetime.fromtimestamp(value, zone).strftime("%b %d, %Y %H:%M")
-    return esc(str(value)[:16].replace("T", " "))
+        moment = datetime.fromtimestamp(value, zone)
+    else:
+        moment = datetime.fromisoformat(str(value)[:19]).astimezone(zone)  # no zone in the text means local
+    return moment.strftime("%b %d, %Y %H:%M")
 
 
 def page(title: str, body: str, *, team: str, who: Optional[str] = None, tab: Optional[str] = None) -> str:
@@ -96,19 +98,19 @@ def search_box(query: str = "") -> str:
             f"<input id=\"q\" name=\"q\" type=\"search\" value=\"{esc(query)}\" required><button>Search</button></form>")
 
 
-def thread_card(t: dict[str, Any], label: str = "") -> str:
+def thread_card(t: dict[str, Any], zone: Any, label: str = "") -> str:
     lead = f"<strong>{esc(label)}</strong> · " if label else ""
     return (f"<div class=\"card\"><p>{lead}<a href=\"/thread?{urlencode({'id': t['message_id']})}\">{esc(t['title'])}</a></p>"
-            f"<p class=\"soft\">with {esc(t['with'])} · {esc(t['status'])} · {esc(t.get('last_at') or t.get('created_at'))}</p></div>")
+            f"<p class=\"soft\">with {esc(t['with'])} · {esc(t['status'])} · {when(t.get('last_at') or t.get('created_at'), zone)}</p></div>")
 
 
 def home(check: dict[str, Any], status: dict[str, Any], zone: Any) -> str:
     out = [f"<div class=\"note\">{esc(n)}</div>" for n in check["notices"]] + [search_box()]
     out.append(f"<h2>New for you ({len(check['new']) + check['new_not_shown']})</h2>")
-    out += [thread_card(t) for t in check["new"]] or ["<p class=\"soft\">Nothing new.</p>"]
+    out += [thread_card(t, zone) for t in check["new"]] or ["<p class=\"soft\">Nothing new.</p>"]
     if check["waiting_on_me"]:
         out.append("<h2>Waiting for your answer</h2>")
-        out += [thread_card(t) for t in check["waiting_on_me"]]
+        out += [thread_card(t, zone) for t in check["waiting_on_me"]]
     backup = status["backup"]
     look = "" if backup["state"] == "ok" else ' class="bad"'
     state = {"ok": "", None: " (none yet)"}.get(backup["state"], " (the latest try did not succeed)")
@@ -131,13 +133,13 @@ def results(query: str, hits: list[dict[str, Any]], me: str) -> str:
     return "".join(out)
 
 
-def messages(check: dict[str, Any], members: list[Any], me: str, problem: Optional[str] = None,
+def messages(check: dict[str, Any], members: list[Any], me: str, zone: Any, problem: Optional[str] = None,
              draft: Optional[dict[str, str]] = None) -> str:
     draft = draft or {}
     out = [error(problem)]
     for key, label in (("new", "New"), ("waiting_on_me", "Waiting for you"), ("waiting_on_them", "Waiting for them")):
         out.append(f"<h2>{label}</h2>")
-        out += [thread_card(t) for t in check[key]] or ["<p class=\"soft\">None.</p>"]
+        out += [thread_card(t, zone) for t in check[key]] or ["<p class=\"soft\">None.</p>"]
     people = "".join(f"<option value=\"{esc(m.id)}\"{' selected' if m.id == draft.get('to') else ''}>{esc(m.name)}</option>"
                      for m in members if m.id != me)
     out.append("<h2>Write</h2><form method=\"post\" action=\"/send\"><label for=\"to\">To</label>"
@@ -148,11 +150,11 @@ def messages(check: dict[str, Any], members: list[Any], me: str, problem: Option
     return "".join(out)
 
 
-def thread(t: dict[str, Any], key: str, problem: Optional[str] = None) -> str:
+def thread(t: dict[str, Any], key: str, zone: Any, problem: Optional[str] = None) -> str:
     out = [error(problem), f"<div class=\"card\"><p class=\"soft\">{esc(t['reporter'])} to {esc(t['recipient'])} · "
-           f"{when(t['created_at'], None)}</p><p class=\"text\">{esc(t['description'])}</p></div>"]
+           f"{when(t['created_at'], zone)}</p><p class=\"text\">{esc(t['description'])}</p></div>"]
     for r in t["replies"]:
-        out.append(f"<div class=\"card\"><p class=\"soft\">{esc(r['author'])} · {when(r['created_at'], None)}</p>"
+        out.append(f"<div class=\"card\"><p class=\"soft\">{esc(r['author'])} · {when(r['created_at'], zone)}</p>"
                    f"<p class=\"text\">{esc(r['note'])}</p></div>")
     out.append(f"<p class=\"soft\">Status: {esc(t['status'])}</p><form method=\"post\" action=\"/reply\">"
                f"<input type=\"hidden\" name=\"id\" value=\"{esc(t['id'])}\"><input type=\"hidden\" name=\"key\" value=\"{esc(key)}\">"

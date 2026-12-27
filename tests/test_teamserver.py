@@ -11,6 +11,7 @@ import re
 import threading
 import urllib.error
 import urllib.request
+from datetime import datetime
 
 import pytest
 
@@ -490,6 +491,16 @@ def test_mail_errors_do_not_quote_the_login(monkeypatch):
     with pytest.raises(mail.MailError) as exc:
         mail.send(config, "ana@example.com", "s", "b")
     assert "hunter2" not in str(exc.value) and "535" in str(exc.value)
+
+
+def test_every_time_on_the_page_is_in_the_teams_zone():
+    from zoneinfo import ZoneInfo
+
+    from agentloom_runtime.teamserver import pages
+
+    moment, zone = datetime(2026, 7, 1, 23, 30), ZoneInfo("Asia/Tokyo")  # what a database gives: this machine's zone
+    assert pages.when(moment, zone) == pages.when(str(moment), zone) == pages.when(moment.timestamp(), zone)
+    assert pages.when(None, zone) == "never"
 
 
 def test_every_value_on_a_page_is_escaped():

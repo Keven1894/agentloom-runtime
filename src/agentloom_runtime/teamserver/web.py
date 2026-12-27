@@ -204,14 +204,14 @@ class Web:
             return "Search", "/", pages.results(text, hits, member.id)
         if path == "/messages":
             return "Messages", "/messages", pages.messages(self.call(member, sha, "messages/check"), list(config.members),
-                                                           member.id, draft={"key": str(uuid.uuid4())})
+                                                           member.id, zone, draft={"key": str(uuid.uuid4())})
         if path == "/thread":
             thread = self.team.messages.thread(member.id, query.get("id", ""))
             if thread is None:
                 raise self._missing(member)
             last = max((int(r["id"]) for r in thread["replies"]), default=0)
             self.call(member, sha, "messages/mark_seen", seen_keys=[f"{thread['id']}:{last}"])
-            return str(thread["title"]), "/messages", pages.thread(thread, str(uuid.uuid4()))
+            return str(thread["title"]), "/messages", pages.thread(thread, str(uuid.uuid4()), zone)
         if path == "/sharing":
             return "Sharing", "/sharing", pages.sharing(self.call(member, sha, "space/list"), self.own_items(member),
                                                         list(config.members), member.id)
@@ -232,6 +232,7 @@ class Web:
 
     def _act(self, member: Member, sha: str, path: str, form: Mapping[str, str]) -> Reply:
         config = self.team.config()
+        zone = ZoneInfo(config.timezone)
         if path == "/logout":
             where, value = ("member = ?", member.id) if form.get("all") == "1" else ("session_sha256 = ?", sha)
             self._run(f"UPDATE {TABLE} SET revoked_at = ? WHERE {where} AND revoked_at IS NULL", [int(self.now()), value])
@@ -243,7 +244,7 @@ class Web:
                           idempotency_key=draft["key"])
             except (ValueError, PermissionError) as exc:
                 return self._problem(member, "Messages", "/messages", pages.messages(
-                    self.call(member, sha, "messages/check"), list(config.members), member.id, str(exc), draft))
+                    self.call(member, sha, "messages/check"), list(config.members), member.id, zone, str(exc), draft))
             return go("/messages")
         if path == "/reply":
             thread = self.team.messages.thread(member.id, form.get("id", ""))
@@ -254,7 +255,7 @@ class Web:
                           status="resolved" if form.get("done") == "1" else "", idempotency_key=form.get("key", ""))
             except (ValueError, PermissionError) as exc:
                 return self._problem(member, str(thread["title"]), "/messages",
-                                     pages.thread(thread, form.get("key", ""), str(exc)))
+                                     pages.thread(thread, form.get("key", ""), zone, str(exc)))
             return go(pages.link("/thread", id=thread["id"]))
         if path in ("/share", "/unshare"):
             item, audience = form.get("item", ""), form.get("audience", "")

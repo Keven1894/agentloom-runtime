@@ -400,8 +400,8 @@ def install(config: TeamConfig, say: Callable[[str], None] = print) -> None:
         run("caddy", "validate", "--config", str(CADDYFILE), "--adapter", "caddyfile")
         run("systemctl", "enable", "-q", "caddy")
         run("systemctl", "reload-or-restart", "caddy")
-    say(f"{'installed' if first else 'up to date'}: version {VERSION}, "
-        + (f"{len(changed)} file(s) written" if changed else "nothing had changed"))
+    done = "installed" if first else "switched to" if switched else "up to date:"
+    say(f"{done} version {VERSION}" + (f", {len(changed)} file(s) written" if changed else "" if switched else ", nothing had changed"))
 
 
 # --- upgrading --------------------------------------------------------------------------------------------------------------------

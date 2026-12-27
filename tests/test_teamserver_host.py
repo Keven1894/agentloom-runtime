@@ -118,6 +118,18 @@ def test_a_restore_that_loses_rows_and_a_failed_copy_are_told(work, box):
     assert other.status()["state"] == "copy_failed" and other.status()["last_good"] and len(work.sent) == 1
 
 
+def test_the_copy_elsewhere_can_rebuild_the_server(work, box, monkeypatch):
+    settings_file, away = box / "team.toml", box / "away"
+    settings_file.write_text(TOML)
+    away.mkdir()
+    monkeypatch.setenv(settings.PATH_ENV, str(settings_file))
+    config = parse(TOML + f'\n[backup]\ncopy_command = ["cp", "{{file}}", "{away}"]\n')
+    other = backup.Backups(config, lambda *m: None, directory=box / "b2", status_file=box / "b2.json", now=work.now)
+    other.run()
+    assert {p.suffix for p in away.iterdir()} == {".gz", ".toml"}
+    backup.verify(next(away.glob("*.gz")))
+
+
 def test_a_mail_failure_does_not_hide_the_backup_failure(work, box):
     def broken(*_):
         raise RuntimeError("no mail")
@@ -235,7 +247,7 @@ def test_members_from_the_command_line(tmp_path, monkeypatch, capsys):
     path.chmod(0o640)
     monkeypatch.setenv(settings.PATH_ENV, str(path))
     assert cli.main(["member", "add", "dee", "--name", "Dee Example", "--email", "dee@example.com"]) == 0
-    assert "--member dee" in capsys.readouterr().out and settings.load(path).member("dee")
+    assert "--name dee --team-of" in capsys.readouterr().out and settings.load(path).member("dee")
     assert path.stat().st_mode & 0o777 == 0o640
     before = path.read_text()
     assert cli.main(["member", "add", "eli", "--name", "Eli", "--email", "not-an-address"]) == 2

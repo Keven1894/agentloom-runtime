@@ -167,20 +167,27 @@ def cmd_restore(a: argparse.Namespace) -> int:
         raise backups.BackupError(f"no such file; there are: {', '.join(p.name for p in backups.files(work.directory)) or 'none'}")
     backups.verify(path)
     if not a.yes:
-        print(f"This replaces everything on the server with {path.name}. A backup of the present state is made first. "
-              "Nothing has changed yet; run it again with --yes.")
+        print(f"This replaces everything on the server with {path.name}. "
+              + ("The present state is NOT kept. " if a.discard_present else "A backup of the present state is made first. ")
+              + "Nothing has changed yet; run it again with --yes.")
         return 1
     names = host.services(config)
     host.run("systemctl", "stop", *names)
     try:
-        kept = work.dump()
-        backups.mysql(f"DROP DATABASE {work.database}; CREATE DATABASE {work.database} "
+        ended, kept = ({}, None) if a.discard_present else (backups.ended_tokens(work.database), work.dump())
+        backups.mysql(f"DROP DATABASE IF EXISTS {work.database}; CREATE DATABASE {work.database} "
                       "CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci")
         backups.load(path, work.database)
         host.apply_pending()  # the file may be from an earlier version
+        backups.end_tokens(work.database, ended)
     finally:
         host.run("systemctl", "start", *names)
-    print(f"restored {path.name}; the state before is in {kept.name}")
+    print(f"restored {path.name}; "
+          + (f"the state before is in {kept.name}\nComputers stopped since then stay stopped." if kept else
+             "the state before was not kept.\nCOMPUTERS STOPPED SINCE THEN WORK AGAIN: look at `member list` and stop them "
+             "with `member revoke ID DEVICE`.")
+          + " Everyone signs in to the web page again. Knowledge, messages and shares are as they were then: a share "
+            "taken back later is live again until its owner takes it back.")
     return 0 if all(host.answers(config).values()) else 1
 
 
@@ -226,6 +233,7 @@ def parser() -> argparse.ArgumentParser:
     p = sub.add_parser("restore")
     p.add_argument("file")
     p.add_argument("--yes", action="store_true")
+    p.add_argument("--discard-present", action="store_true", help="when the present database cannot be read any more")
     p.set_defaults(fn=cmd_restore)
     p = sub.add_parser("upgrade")
     p.add_argument("version")

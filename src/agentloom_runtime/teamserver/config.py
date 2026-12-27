@@ -287,7 +287,8 @@ port = 587
 # embedding_model = "text-embedding-3-small"   # by meaning; needs OPENAI_API_KEY and sends text to OpenAI
 
 [backup]
-# Each night's file stays on this machine unless you copy it elsewhere, for example:
+# Each night's file stays on this machine unless you copy it elsewhere. It holds everyone's knowledge and
+# messages, so the other place must be private. This file is copied with it. For example:
 # copy_command = ["rclone", "copy", "{file}", "remote:acme-backups"]
 
 [[member]]
