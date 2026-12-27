@@ -250,3 +250,32 @@ def test_service_command_line_opts_agents_into_device_lanes(monkeypatch):
 
     assert service_mod.main([]) == 0
     assert built["service"].device_lane_agents == frozenset()
+
+
+def test_a_new_computer_is_told_where_the_work_stopped(env_service, monkeypatch, capsys, tmp_path):
+    """An empty device lane must not read as "no history" when the person worked on another computer."""
+    from agentloom_runtime.session import mcp
+
+    first, _ = env_service.tokens.issue("owner", note="device:laptop")
+    second, _ = env_service.tokens.issue("owner", note="device:desktop")
+    monkeypatch.setenv("AGENTLOOM_SESSION_URL", env_service.url)
+    who = ["--agent", "owner", "--operator", "op", "--workspace", "example.invalid/repo", "--path", str(tmp_path)]
+
+    monkeypatch.setenv("AGENTLOOM_SESSION_TOKEN", first)
+    assert cli.main(["resume", *who]) == 0
+    assert "No previous session found" in capsys.readouterr().out
+    assert cli.main(["checkpoint", *who, "--next", "Order the adapter", "--no-archive", "--no-vcs"]) == 0
+
+    monkeypatch.setenv("AGENTLOOM_SESSION_TOKEN", second)
+    capsys.readouterr()
+    assert cli.main(["resume", *who]) == 0
+    said = capsys.readouterr().out
+    assert "dev/laptop" in said and "Order the adapter" in said and "resume --lane dev/laptop" in said
+    told = mcp.tool_session_get_checkpoint({"agent_id": "owner", "operator_id": "op",
+                                            "workspace_key": "example.invalid/repo"})
+    assert "resume --lane dev/laptop" in told
+    assert cli.main(["resume", *who, "--json"]) == 0
+    assert json.loads(capsys.readouterr().out) is None
+
+    assert cli.main(["resume", *who, "--lane", "dev/laptop"]) == 0
+    assert "Order the adapter" in capsys.readouterr().out

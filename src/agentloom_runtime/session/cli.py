@@ -20,6 +20,7 @@ from agentloom_runtime.config import load_env
 from agentloom_runtime.db.migrate import GROUPS as MIGRATION_GROUPS
 from agentloom_runtime.session.backend import RemoteUnsupported, store
 from agentloom_runtime.session.codec import CheckpointCompatibilityError, RemoteAuthError, RemoteError, RemoteUnavailable
+from agentloom_runtime.session.elsewhere import render_elsewhere
 from agentloom_runtime.session.remote import Spool, checkpoint_event, checkpoint_receipt
 from agentloom_runtime.session import mode as session_modes
 from agentloom_runtime.session.identity import (
@@ -186,11 +187,10 @@ def cmd_resume(args: argparse.Namespace) -> int:
                 omitted_ident = {**_checkpoint_identity(args, lane=pack.session.lane), "lane": None}
                 spool.remember(dest, omitted_ident, pack.session, cp_id)
 
-    _emit(
-        payload,
-        store.render_resume_pack(pack, current_host=host.host_hint),
-        args.json,
-    )
+    text = store.render_resume_pack(pack, current_host=host.host_hint)
+    if pack is None and not args.json:
+        text = render_elsewhere(store, agent_id, operator_id, workspace_key) or text
+    _emit(payload, text, args.json)
     return 0
 
 
