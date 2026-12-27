@@ -26,6 +26,7 @@ import importlib
 import json
 import sys
 import traceback
+from contextvars import ContextVar
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Iterable, Optional
 
@@ -33,6 +34,8 @@ from agentloom_runtime.service.auth import ANONYMOUS, Principal, TokenStore, aut
 from agentloom_runtime.service.policy import Decision, ServicePolicy, Tool
 
 PROTOCOL_VERSION = "2025-06-18"
+#: The address the current HTTP request came from, for tools that limit anonymous callers; "" outside a request.
+CLIENT_ADDRESS: ContextVar[str] = ContextVar("agentloom_client_address", default="")
 MAX_BODY = 4 * 1024 * 1024
 
 
@@ -138,6 +141,14 @@ def _tool_error(text: str) -> dict:
 # --- HTTP --------------------------------------------------------------------------------------
 
 
+def client_address(peer: str, forwarded: Optional[str]) -> str:
+    """The caller's address. The last ``X-Forwarded-For`` entry is believed only from a proxy on this machine:
+    it is the one that proxy added; a caller can write the earlier ones itself."""
+    if peer in ("127.0.0.1", "::1") and forwarded:
+        return forwarded.split(",")[-1].strip()
+    return peer
+
+
 def make_handler(service: ToolService):
     class Handler(BaseHTTPRequestHandler):
         server_version = "agentloom-server"
@@ -178,6 +189,7 @@ def make_handler(service: ToolService):
                 return
             auth = self.headers.get("Authorization") or ""
             bearer = auth[7:].strip() if auth[:7].lower() == "bearer " else None
+            CLIENT_ADDRESS.set(client_address(self.client_address[0], self.headers.get("X-Forwarded-For")))
             try:
                 response = service.handle(request, bearer)
             except Unauthorized:

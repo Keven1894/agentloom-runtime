@@ -29,6 +29,10 @@ Reading (``search_team``)
     With ``spaces`` (``kg.spaces``) the rules are the same for everyone instead: each instance, the
     owner included, sees its own items and what others shared with it, and every hit says with whom
     it is shared.
+
+    A team without an embedding provider sets ``embedding_model`` to ``KEYWORDS``: rows are stored
+    without vectors and matched by their words. With ``spaces``, words also stand in for one search
+    whose query could not be embedded, so a provider outage does not look like "nothing found".
 """
 
 from __future__ import annotations
@@ -61,6 +65,7 @@ EVERYONE = "*"
 LOCAL = "local"  # a node's ``share`` value for "never upload"
 
 DEFAULT_EMBED_MODEL = "text-embedding-3-small"
+KEYWORDS = "keywords"  # an ``embedding_model`` that means: no vectors, match words
 DEFAULT_MAX_CHUNKS = 5000
 DEFAULT_MAX_CONTENT_CHARS = 6000
 DEFAULT_GRANT_DAYS = 30
@@ -371,7 +376,7 @@ def _apply_sync(
         return result
 
     to_embed = [*diff.to_insert, *diff.to_update]
-    vectors = embedding_sync.embed_chunks(to_embed, no_embed=False, model=model, embed=embed, log=log) \
+    vectors = embedding_sync.embed_chunks(to_embed, no_embed=model == KEYWORDS, model=model, embed=embed, log=log) \
         if to_embed else {}
     embedding_sync.apply_diff(conn, spec, diff, vectors, model, mysql=mysql, scope=scope, commit=False)
     try:
@@ -390,6 +395,33 @@ def _apply_sync(
         raise
     result.committed = True
     return result
+
+
+def reindex(conn: Any, model: str, *, embed: Optional[Callable[..., list[list[float]]]] = None) -> int:
+    """Move every stored row to another ``embedding_model`` (``KEYWORDS``: no vectors), all or nothing.
+
+    ``sync_instance`` refuses to mix models in one table; this is how a team changes its mind. Returns the
+    number of rows changed. With a model, their text is sent to the embedding provider.
+    """
+    rows = conn.execute(f"SELECT id, content FROM {TEAM_TABLE} WHERE embedding_model <> ? ORDER BY id", [model]).fetchall()
+    vectors: list[Any] = [None] * len(rows)
+    if rows and model != KEYWORDS:
+        if embed is None:
+            from agentloom_runtime.memory.embedding_provider import embed_texts as embed
+        vectors = [json.dumps(v) for v in embed([r["content"] for r in rows], model=model)]
+        if len(vectors) != len(rows):
+            raise RuntimeError(f"the embedding provider returned {len(vectors)} vectors for {len(rows)} rows")
+    now = datetime.now().isoformat()
+    try:
+        for row, vector in zip(rows, vectors):
+            conn.execute(f"UPDATE {TEAM_TABLE} SET embedding = ?, embedding_model = ?, updated_at = ? WHERE id = ?",
+                         [vector, model, now, row["id"]])
+        conn.execute(f"UPDATE {STATE_TABLE} SET embedding_model = ?", [model])
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    return len(rows)
 
 
 def remove_instance(conn: Any, instance: str) -> dict[str, int]:
@@ -630,6 +662,7 @@ class TeamIndex:
         self._watermark: Any = None
         self._matrix = np.zeros((0, 0), dtype=np.float32)
         self._meta: list[dict[str, Any]] = []
+        self._rows: list[dict[str, Any]] = []  # every row, also those without a vector
 
     def _load(self, conn: Any) -> None:
         mark = conn.execute(f"SELECT COUNT(*) AS n, MAX(updated_at) AS m FROM {TEAM_TABLE}").fetchone()
@@ -637,23 +670,24 @@ class TeamIndex:
         if watermark == self._watermark:
             return
         rows = conn.execute(f"SELECT id, instance_id, chunk_id, source_file, node_id, node_type, topic, content, "
-                            f"embedding FROM {TEAM_TABLE} WHERE embedding IS NOT NULL").fetchall()
-        vectors, meta = [], []
+                            f"embedding FROM {TEAM_TABLE}").fetchall()
+        vectors, meta, every = [], [], []
         for r in rows:
+            item = {k: r[k] for k in ("id", "instance_id", "chunk_id", "source_file", "node_id", "node_type",
+                                      "topic", "content")}
+            every.append(item)
             vec = r["embedding"]
             if isinstance(vec, (str, bytes)):
                 vec = json.loads(vec)
-            if not vec:
-                continue
-            vectors.append(vec)
-            meta.append({k: r[k] for k in ("id", "instance_id", "chunk_id", "source_file", "node_id", "node_type",
-                                           "topic", "content")})
+            if vec:
+                vectors.append(vec)
+                meta.append(item)
         if vectors:
             matrix = np.array(vectors, dtype=np.float32)
             matrix /= np.linalg.norm(matrix, axis=1, keepdims=True) + 1e-9
         else:
             matrix = np.zeros((0, 0), dtype=np.float32)
-        self._matrix, self._meta, self._watermark = matrix, meta, watermark
+        self._matrix, self._meta, self._rows, self._watermark = matrix, meta, every, watermark
 
     def search(self, query_vec: Sequence[float], *, instances: Optional[Iterable[str]] = None,
                allow: Optional[Callable[[Mapping[str, Any]], bool]] = None, limit: int = 10) -> list[dict[str, Any]]:
@@ -684,6 +718,24 @@ class TeamIndex:
             if len(out) >= limit:
                 break
         return out
+
+    def search_words(self, query: str, *, allow: Callable[[Mapping[str, Any]], bool],
+                     limit: int = 10) -> list[dict[str, Any]]:
+        """Rows that contain the query's words; the score is the share of its words found. No text leaves
+        the process."""
+        from agentloom_runtime.session.index import lexical_rank
+
+        with self._lock:
+            conn = self._connect()
+            try:
+                self._load(conn)
+            finally:
+                conn.close()
+            rows = {str(m["id"]): m for m in self._rows}
+        ranked = lexical_rank(query, [(key, f"{m['topic'] or ''}\n{m['content'] or ''}") for key, m in rows.items()
+                                      if allow(m)])
+        return [{**rows[key], "score": score, "store": "l1.team", "search_mode": "keyword"}
+                for key, score in ranked[:limit]]
 
 
 @dataclass(frozen=True)
@@ -716,6 +768,9 @@ def search_team(
     """
     if not query or not query.strip():
         return []
+    if settings.embedding_model == KEYWORDS:
+        def embed(text: str) -> Optional[list[float]]:
+            return None
     if embed is None:
         from agentloom_runtime.memory.embedding_provider import embed_query, get_embedding_model
 
@@ -728,8 +783,12 @@ def search_team(
     visible: Mapping[tuple[str, str, str], tuple[str, ...]] = {}
     if spaces is not None:
         visible = spaces.visible_to(view.instance)
-        team_hits = index.search(vec, limit=top_k, allow=lambda m: m["instance_id"] == view.instance or (
-            m["instance_id"], "kg_node", m["node_id"]) in visible) if vec else []
+
+        def allow(m: Mapping[str, Any]) -> bool:
+            return m["instance_id"] == view.instance or (m["instance_id"], "kg_node", m["node_id"]) in visible
+
+        team_hits = (index.search(vec, limit=top_k, allow=allow) if vec
+                     else index.search_words(query, limit=top_k, allow=allow))
     else:
         team_hits = index.search(vec, instances=None if view.owner else {view.instance}, limit=top_k) if vec else []
     if view.owner:
@@ -785,6 +844,6 @@ __all__ = [
     "DEFAULT_GRANT_DAYS", "EVERYONE", "ID_SEP", "LOCAL", "PARTNER_CEILINGS", "SECRET_PATTERNS", "SHARE_TABLE", "STATE_TABLE",
     "TEAM_TABLE", "SharePolicy", "ShareRow", "TeamChunk", "TeamIndex", "TeamSettings", "TeamSyncRefused",
     "TeamSyncResult", "TeamView", "add_share", "check_instance_id", "collect_partner_chunks", "effective_shares",
-    "find_secrets", "load_local_only", "load_share_fields", "load_share_rows", "parse_chunks", "remove_instance", "search_team",
+    "find_secrets", "KEYWORDS", "reindex", "load_local_only", "load_share_fields", "load_share_rows", "parse_chunks", "remove_instance", "search_team",
     "share_drift", "shares_above_ceiling", "sync_instance", "sync_status", "team_spec",
 ]

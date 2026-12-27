@@ -1,0 +1,235 @@
+"""The nightly backup: dump, verify, keep, copy away, test a restore, and tell someone when it fails.
+
+Runs as root on the server (``agentloom-team-server backup``), where MySQL lets root in without a password.
+A backup nobody has restored is a guess, so every week the newest file is loaded into a scratch database and
+its rows are compared with what the live database held around the dump. Every outcome is written to
+``backup.json``, which the web page shows, and every failure is mailed to the team's contact.
+"""
+
+from __future__ import annotations
+
+import gzip
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import time
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Callable, Optional
+
+from agentloom_runtime.teamserver.app import BACKUP_STATUS, read_json
+from agentloom_runtime.teamserver.config import TeamConfig
+
+DIRECTORY = Path("/var/backups/agentloom-team")
+DATABASE = "agentloom_team"
+SCRATCH = "agentloom_team_restore_test"
+TEST_EVERY = 7 * 86400
+END = b"-- Dump completed"
+_FILE = re.compile(r"^(?P<team>[a-z][a-z0-9-]*)-(?P<day>\d{4}-\d{2}-\d{2})-\d{6}\.sql\.gz$")
+
+
+class BackupError(RuntimeError):
+    """Shown to the administrator and mailed; it names a step, never data."""
+
+
+def _run(command: list[str], **kw: Any) -> subprocess.CompletedProcess:
+    try:
+        done = subprocess.run(command, stderr=subprocess.PIPE, **kw)
+    except FileNotFoundError:
+        raise BackupError(f"{command[0]} is not installed") from None
+    if done.returncode != 0:
+        raise BackupError(f"{command[0]} failed ({done.returncode}): {done.stderr.decode('utf-8', 'replace').strip()[-300:]}")
+    return done
+
+
+def mysql(sql: str, database: Optional[str] = None) -> list[list[str]]:
+    done = _run(["mysql", "-u", "root", "-N", "-B", *([database] if database else [])],
+                input=sql.encode(), stdout=subprocess.PIPE)
+    return [line.split("\t") for line in done.stdout.decode("utf-8").splitlines()]
+
+
+def counts(database: str) -> dict[str, int]:
+    """Rows of every table, counted (the server's own estimate is too rough to compare)."""
+    tables = [r[0] for r in mysql("SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_TYPE = 'BASE TABLE' "
+                                  f"AND TABLE_SCHEMA = '{database}' ORDER BY 1")]
+    if not tables:
+        return {}
+    return {name: int(n) for name, n in mysql(
+        " UNION ALL ".join(f"SELECT '{t}', COUNT(*) FROM `{t}`" for t in tables), database)}
+
+
+def _digest(path: Path) -> str:
+    sha = hashlib.sha256()
+    with path.open("rb") as fh:
+        for block in iter(lambda: fh.read(1 << 20), b""):
+            sha.update(block)
+    return sha.hexdigest()
+
+
+def verify(path: Path) -> None:
+    """The file unpacks, reaches mysqldump's last line, and still has the checksum it was stored with."""
+    tail = b""
+    try:
+        with gzip.open(path, "rb") as fh:
+            for block in iter(lambda: fh.read(1 << 20), b""):
+                tail = (tail + block)[-400:]
+    except (OSError, EOFError):
+        raise BackupError(f"{path.name} cannot be unpacked") from None
+    if END not in tail:
+        raise BackupError(f"{path.name} is not complete")
+    note = Path(f"{path}.json")
+    if note.is_file() and (read_json(note) or {}).get("sha256") != _digest(path):
+        raise BackupError(f"{path.name} has changed since it was stored")
+
+
+def files(directory: Path) -> list[Path]:
+    return sorted(p for p in directory.glob("*.sql.gz") if _FILE.match(p.name)) if directory.is_dir() else []
+
+
+def to_keep(names: list[str], daily: int, weekly: int, monthly: int) -> set[str]:
+    """The newest file of each of the last days, weeks and months that have one."""
+    keep: set[str] = set()
+    newest = sorted(names, reverse=True)
+    for size, period in ((daily, lambda d: d.isoformat()), (weekly, lambda d: d.isocalendar()[:2]),
+                         (monthly, lambda d: (d.year, d.month))):
+        seen: set[Any] = set()
+        for name in newest:
+            key = period(datetime.strptime(_FILE.match(name)["day"], "%Y-%m-%d").date())
+            if key not in seen and len(seen) < size:
+                seen.add(key)
+                keep.add(name)
+    return keep
+
+
+class Backups:
+    def __init__(self, config: TeamConfig, send: Callable[[str, str, str], None], *, directory: Path = DIRECTORY,
+                 status_file: Path = BACKUP_STATUS, database: str = DATABASE, now: Callable[[], float] = time.time):
+        self.config, self.send, self.directory, self.status_file = config, send, directory, status_file
+        self.database, self.now = database, now
+
+    def status(self) -> dict[str, Any]:
+        return read_json(self.status_file) or {}
+
+    def _write(self, **changes: Any) -> dict[str, Any]:
+        status = {**self.status(), **changes}
+        self.status_file.parent.mkdir(parents=True, exist_ok=True)
+        new = self.status_file.with_suffix(".new")
+        new.write_text(json.dumps(status, indent=1) + "\n", encoding="utf-8")
+        new.chmod(0o644)  # times, sizes and error text; the web page reads it
+        new.replace(self.status_file)
+        return status
+
+    def _failed(self, state: str, exc: Exception) -> None:
+        status = self._write(state=state, at=int(self.now()), error=str(exc)[:500])
+        good = status.get("last_good")
+        when = datetime.fromtimestamp(good).strftime("%Y-%m-%d %H:%M") if good else "never"
+        try:
+            self.send(self.config.contact_member.email, f"{self.config.name}: the server's backup needs attention",
+                      f"What happened: {exc}\n\nLast good backup: {when}\n\nOn the server, run:\n"
+                      "    sudo agentloom-team-server check\n    sudo agentloom-team-server backup\n")
+        except Exception as mail_exc:  # noqa: BLE001 - the status file and the exit code still say it
+            print(f"the warning could not be mailed: {mail_exc}", flush=True)
+
+    def dump(self) -> Path:
+        self.directory.mkdir(parents=True, exist_ok=True)
+        self.directory.chmod(0o700)
+        for left in self.directory.glob("*.part"):
+            left.unlink()
+        stamp = datetime.fromtimestamp(self.now()).strftime("%Y-%m-%d-%H%M%S")
+        final = self.directory / f"{self.config.id}-{stamp}.sql.gz"
+        part = final.with_suffix(".part")
+        before = counts(self.database)
+        if not before:
+            raise BackupError(f"the database {self.database} has no tables")
+        with os.fdopen(os.open(part, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as raw:
+            with gzip.GzipFile(fileobj=raw, mode="wb", mtime=0) as out:
+                proc = subprocess.Popen(["mysqldump", "-u", "root", "--single-transaction", "--quick", "--hex-blob",
+                                         "--routines", "--triggers", "--no-tablespaces", self.database],
+                                        stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                shutil.copyfileobj(proc.stdout, out, 1 << 20)
+                error = proc.stderr.read().decode("utf-8", "replace").strip()
+                if proc.wait() != 0:
+                    part.unlink()
+                    raise BackupError(f"mysqldump failed: {error[-300:]}")
+        verify(part)
+        note = Path(f"{final}.json")
+        note.write_text(json.dumps({"sha256": _digest(part), "rows_before": before, "rows_after": counts(self.database)},
+                                   sort_keys=True) + "\n", encoding="utf-8")
+        note.chmod(0o600)
+        part.replace(final)
+        return final
+
+    def prune(self) -> list[str]:
+        """Only files this program named, of this team; anything else in the directory is left alone."""
+        mine = [p.name for p in files(self.directory) if _FILE.match(p.name)["team"] == self.config.id]
+        b = self.config.backup
+        gone = sorted(set(mine) - to_keep(mine, b.keep_daily, b.keep_weekly, b.keep_monthly))
+        for name in gone:
+            (self.directory / name).unlink()
+            (self.directory / f"{name}.json").unlink(missing_ok=True)
+        return gone
+
+    def copy_away(self, path: Path) -> None:
+        if self.config.backup.copy_command:
+            _run([word.replace("{file}", str(path)) for word in self.config.backup.copy_command],
+                 stdout=subprocess.DEVNULL, stdin=subprocess.DEVNULL, timeout=3600)
+
+    def restore_test(self, path: Optional[Path] = None) -> dict[str, int]:
+        """Load a backup into a scratch database and compare it with what was counted around the dump."""
+        path = path or next(reversed(files(self.directory)), None)
+        if path is None:
+            raise BackupError("there is no backup to test")
+        verify(path)
+        note = read_json(Path(f"{path}.json")) or {}
+        try:
+            mysql(f"DROP DATABASE IF EXISTS {SCRATCH}; CREATE DATABASE {SCRATCH} CHARACTER SET utf8mb4")
+            load(path, SCRATCH)
+            got = counts(SCRATCH)
+        finally:
+            mysql(f"DROP DATABASE IF EXISTS {SCRATCH}")
+        before, after = note.get("rows_before", {}), note.get("rows_after", {})
+        for table in before.keys() | got.keys():
+            low, high = sorted((before.get(table, -1), after.get(table, -1)))
+            if not low <= got.get(table, -2) <= high:
+                raise BackupError(f"the restored table {table} has {got.get(table, 'no')} rows; the live one had {low} to {high}")
+        self._write(last_restore_test=int(self.now()), restore_tested_file=path.name)
+        return got
+
+    def run(self) -> dict[str, Any]:
+        """The nightly job. Raises after writing the status and mailing the contact."""
+        try:
+            path = self.dump()
+        except Exception as exc:
+            self._failed("failed", exc)
+            raise
+        self._write(state="ok", at=int(self.now()), last_good=int(self.now()), file=path.name, bytes=path.stat().st_size,
+                    error=None)
+        for state, step in (("copy_failed", lambda: self.copy_away(path)), ("restore_test_failed", self._test_if_due),
+                            ("prune_failed", self.prune)):
+            try:
+                step()
+            except Exception as exc:
+                self._failed(state, exc)
+                raise
+        return self.status()
+
+    def _test_if_due(self) -> None:
+        if self.now() - (self.status().get("last_restore_test") or 0) >= TEST_EVERY - 3600:
+            self.restore_test()
+
+
+def load(path: Path, database: str) -> None:
+    """Load a dump into ``database``."""
+    proc = subprocess.Popen(["mysql", "-u", "root", database], stdin=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        with gzip.open(path, "rb") as fh:
+            shutil.copyfileobj(fh, proc.stdin, 1 << 20)
+        proc.stdin.close()
+    except BrokenPipeError:
+        pass
+    error = proc.stderr.read().decode("utf-8", "replace").strip()
+    if proc.wait() != 0:
+        raise BackupError(f"loading {path.name} failed: {error[-300:]}")

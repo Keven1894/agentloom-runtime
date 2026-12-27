@@ -1,0 +1,499 @@
+"""The team server (agentloom_runtime.teamserver): settings, registration by email, messages, the web page.
+
+The people are invented. Runs on SQLite, and on MySQL when AGENTLOOM_TEST_MYSQL_URL names a disposable
+database.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import threading
+import urllib.error
+import urllib.request
+
+import pytest
+
+from agentloom_runtime.db.migrate import apply_migrations
+from agentloom_runtime.service.auth import MemoryAuditSink
+from agentloom_runtime.service.mcp_http import client_address, serve
+from agentloom_runtime.session.tokens import MemoryTokenStore as MemorySessionTokens
+from agentloom_runtime.teamserver import config as settings
+from agentloom_runtime.teamserver import mail, pages
+from agentloom_runtime.teamserver.app import Team
+from agentloom_runtime.teamserver.codes import CodeError, network_of
+from agentloom_runtime.teamserver.config import ConfigError, Live, Member, parse
+from agentloom_runtime.teamserver.web import COOKIE, PENDING, Web, make_handler
+from test_team_kg import C1, chunks, conn, db  # noqa: F401 - fixtures
+
+TOML = """
+[team]
+id = "acme"
+name = "Acme <Services>"
+contact = "ana"
+
+[server]
+domain = "team.example.com"
+
+[mail]
+account = "robot@example.com"
+
+[[member]]
+id = "ana"
+name = "Ana Example"
+email = "ana@example.com"
+
+[[member]]  # the second
+id = "ben"
+name = "Ben Example"
+email = "Ben@example.com"
+
+[[member]]
+id = "cai"
+name = "Cai Example"
+email = "cai@example.com"
+"""
+HOME, CAFE = "203.0.113.7", "198.51.100.9"
+
+
+class Clock:
+    t = 1_800_000_000.0
+
+    def __call__(self):
+        return self.t
+
+
+@pytest.fixture
+def path(tmp_path):
+    p = tmp_path / "team.toml"
+    p.write_text(TOML)
+    return p
+
+
+@pytest.fixture
+def acme(db, conn, path, tmp_path, monkeypatch):  # noqa: F811
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    for group in ("service", "team", "events", "business", "server"):
+        apply_migrations(group, conn=conn)
+    mysql = conn.dialect == "mysql"
+    if mysql:
+        apply_migrations("core", conn=conn)
+        apply_migrations("session", conn=conn)
+        conn.execute("DELETE FROM session_service_tokens")
+    for table in ("messages", "message_replies", "message_reads", "team_codes", "team_web_sessions", "service_tokens",
+                  "sharing_label", "sharing_member", "sharing_space", "business_mutations", "business_versions"):
+        conn.execute(f"DELETE FROM {table}")
+    conn.commit()
+    box = []
+    team = Team(Live(path), connect=db, send=lambda to, subject, body: box.append((to, subject, body)),
+                session_tokens=None if mysql else MemorySessionTokens(), audit=MemoryAuditSink(), backup_status=tmp_path / "backup.json")
+    team.box = box
+    team.clock = Clock()
+    team.codes._now = team.clock
+    return team
+
+
+def rpc(team, tool, arguments, token=None):
+    return team.service.handle({"id": 1, "method": "tools/call", "params": {"name": tool, "arguments": arguments}}, token)["result"]
+
+
+def ok(team, tool, arguments, token=None):
+    result = rpc(team, tool, arguments, token)
+    assert not result["isError"], result
+    return json.loads(result["content"][0]["text"])
+
+
+def code_in(message):
+    return re.search(r"\n    (\d{8})\n", message[2]).group(1)
+
+
+def register(team, who, device="laptop"):
+    """The two steps a new computer takes; returns its tool token."""
+    started = ok(team, "device/enroll_start", {"agent_id": who, "device": device})
+    out = ok(team, "device/enroll_finish", {"enroll_id": started["enroll_id"], "code": code_in(team.box[-1])})
+    return out["mcp_token"]
+
+
+# --- the settings file ------------------------------------------------------------------------------------------
+
+
+def test_the_sample_is_valid():
+    config = parse(settings.SAMPLE)
+    assert (config.id, config.contact, config.embedding_model) == ("acme", "ana", "keywords")
+    assert config.contact_member.email == "ana@example.com"
+
+
+@pytest.mark.parametrize("old,new,says", [
+    ('contact = "ana"', 'contact = "zoe"', "must be the id of a member"),
+    ('contact = "ana"', 'contact = "ana"\ncolour = "red"', "no setting 'colour'"),
+    ('id = "ben"', 'id = "ana"', "same id"),
+    ("Ben@example.com", "ANA@example.com", "same email"),
+    ('id = "ben"', 'id = "acme"', "also a member's id"),
+    ('id = "ben"', 'id = "Ben"', "lower-case"),
+    ("team.example.com", "https://team.example.com/", "not a host name"),
+    ('account = "robot@example.com"', 'security = "none"', "only for a relay on this machine"),
+    ('account = "robot@example.com"', 'port = "587"', "must be int"),
+    ("[mail]", "[mial]", "unknown section"),
+    ('contact = "ana"', 'contact = "ana"\ntimezone = "Miami"', "not a zone name"),
+])
+def test_a_mistake_in_the_settings_is_named(old, new, says):
+    assert old in TOML
+    with pytest.raises(ConfigError, match=re.escape(says)):
+        parse(TOML.replace(old, new, 1))
+
+
+def test_members_are_added_and_removed_without_touching_the_rest():
+    added = settings.with_member(TOML, Member("dee", 'Dee "D" Example', "dee@example.com"))
+    assert parse(added).member("dee").name == 'Dee "D" Example'
+    assert settings.without_member(added, "dee").strip() == TOML.strip()
+    left = settings.without_member(TOML, "ben")
+    assert [m.id for m in parse(left).members] == ["ana", "cai"] and "[server]" in left
+    for bad in ("ana", "zoe"):  # the contact, and nobody
+        with pytest.raises(ConfigError):
+            settings.without_member(TOML, bad)
+    with pytest.raises(ConfigError):
+        settings.with_member(TOML, Member("x\n[server]", "x", "x@example.com"))
+
+
+def test_a_new_member_needs_no_restart_and_a_broken_file_keeps_the_last_good_one(path):
+    live = Live(path)
+    path.write_text(settings.with_member(TOML, Member("dee", "Dee", "dee@example.com")))
+    assert live().member("dee")
+    path.write_text("[team\n")
+    assert live().member("dee")
+
+
+# --- registering a computer ----------------------------------------------------------------------------------------
+
+
+def test_a_computer_is_registered_with_the_emailed_code(acme):
+    started = ok(acme, "device/enroll_start", {"agent_id": "ben", "device": "Work-Laptop"})
+    assert [m[0] for m in acme.box] == ["Ben@example.com"]
+    out = ok(acme, "device/enroll_finish", {"enroll_id": started["enroll_id"], "code": code_in(acme.box[0])})
+    assert (out["agent_id"], out["device"]) == ("ben", "work-laptop")
+    assert (out["mcp_url"], out["session_url"]) == ("https://team.example.com/mcp", "https://team.example.com/session")
+    assert acme.devices._session.list("ben")[0].note == "device:work-laptop"
+    assert {m[0] for m in acme.box[1:]} == {"ana@example.com", "Ben@example.com"}  # both are told
+    assert not any(out[k] in str(acme.box) for k in ("mcp_token", "session_token"))
+    listed = ok(acme, "device/list", {}, out["mcp_token"])
+    assert listed["agent_id"] == "ben" and listed["devices"][0]["this_computer"] is True
+
+
+def test_an_unknown_name_gets_the_same_answer_and_no_mail(acme):
+    known = ok(acme, "device/enroll_start", {"agent_id": "ben", "device": "a1"})
+    unknown = ok(acme, "device/enroll_start", {"agent_id": "zoe", "device": "a1"})
+    assert known["message"].replace("ben", "zoe") == unknown["message"] and known.keys() == unknown.keys()
+    assert len(acme.box) == 1
+    for _ in range(5):
+        assert rpc(acme, "device/enroll_finish", {"enroll_id": unknown["enroll_id"], "code": "00000000"})["isError"]
+
+
+def test_a_code_works_once_for_fifteen_minutes_and_five_tries(acme):
+    def start():
+        out = acme.devices.start("ben@example.com", "x1", CAFE)
+        return out["enroll_id"], code_in(acme.box[-1])
+
+    eid, code = start()
+    acme.devices.finish(eid, f" {code[:4]} {code[4:]} ")
+    with pytest.raises(CodeError, match="used"):
+        acme.devices.finish(eid, code)
+    eid, code = start()
+    acme.clock.t += 15 * 60
+    with pytest.raises(CodeError, match="expired"):
+        acme.devices.finish(eid, code)
+    eid, code = start()
+    wrong = "0" * 8 if code != "0" * 8 else "1" * 8
+    for left in (4, 3, 2, 1):
+        with pytest.raises(CodeError, match=f"{left} attempt"):
+            acme.devices.finish(eid, wrong)
+    with pytest.raises(CodeError):
+        acme.devices.finish(eid, wrong)
+    with pytest.raises(CodeError):
+        acme.devices.finish(eid, code)
+
+
+def test_requests_are_limited_per_network_and_a_stranger_cannot_lock_a_member_out(acme):
+    for n in range(4):
+        acme.devices.start("ben", f"x{n}", CAFE)
+    with pytest.raises(CodeError, match="too many"):
+        acme.devices.start("ben", "x9", CAFE)
+    acme.devices.start("ben", "x9", HOME)
+    for n in range(6):
+        acme.devices.start(f"nobody{n}", "x1", CAFE)
+    with pytest.raises(CodeError, match="too many"):
+        acme.devices.start("cai", "x1", CAFE)
+
+
+def test_registering_a_name_again_replaces_its_tokens(acme):
+    first, other = register(acme, "ben"), register(acme, "ben", "desktop")
+    second = register(acme, "ben")
+    with pytest.raises(Exception):
+        ok(acme, "device/list", {}, first)
+    assert [d["device"] for d in ok(acme, "device/list", {}, second)["devices"]] == ["desktop", "laptop"]
+    assert ok(acme, "device/revoke", {"device": "laptop"}, other)["revoked"] == 2
+    with pytest.raises(Exception):
+        ok(acme, "device/list", {}, second)
+
+
+def test_without_a_token_only_registration_is_open(acme):
+    for name in acme.service.tools:
+        if name.startswith("device/enroll"):
+            continue
+        result = rpc(acme, name, {})
+        assert result["isError"] and "PermissionDenied" in result["content"][0]["text"], name
+    assert not any(t.scopes & {"admin"} for t in acme.service.tools.values())
+
+
+def test_leaving_the_settings_file_ends_access_at_once(acme, path):
+    token = register(acme, "ben")
+    ok(acme, "messages/check", {}, token)
+    path.write_text(settings.without_member(TOML, "ben"))
+    with pytest.raises(Exception) as exc:
+        ok(acme, "messages/check", {}, token)
+    assert type(exc.value).__name__ == "Unauthorized"
+    assert acme.devices.strangers() == {"ben": 2}
+
+
+def test_a_computer_is_told_before_its_access_ends(acme, path):
+    path.write_text(TOML.replace('domain = "team.example.com"', 'domain = "team.example.com"\ndevice_days = 10'))
+    token = register(acme, "ben")
+    notice = ok(acme, "messages/check", {}, token)["notices"]
+    assert len(notice) == 1 and "--device laptop" in notice[0]
+
+
+# --- messages ------------------------------------------------------------------------------------------------------------
+
+
+def test_a_message_is_new_until_seen_and_an_answer_that_closes_the_thread_is_not_lost(acme):
+    ana, ben, cai = (register(acme, who) for who in ("ana", "ben", "cai"))
+    sent = ok(acme, "messages/send", {"to": "Ben Example", "title": "Friday", "body": "Can you cover Friday?"}, ana)
+    got = ok(acme, "messages/check", {}, ben)
+    assert got["new"][0]["body"] == "Can you cover Friday?" and len(got["waiting_on_me"]) == 1
+    ok(acme, "messages/mark_seen", {"seen_keys": [got["new"][0]["seen_key"]]}, ben)
+    assert ok(acme, "messages/check", {}, ben)["new"] == []
+    ok(acme, "messages/reply", {"message_id": sent["message_id"], "body": "Yes.", "status": "resolved"}, ben)
+    assert ok(acme, "messages/inbox", {"box": "all"}, ana)["not_shown"]["other_status"] == {"resolved": 1}
+    back = ok(acme, "messages/check", {}, ana)
+    assert back["new"][0]["replies"][0]["body"] == "Yes." and back["waiting_on_me"] == back["waiting_on_them"] == []
+    ok(acme, "messages/mark_seen", {"seen_keys": [back["new"][0]["seen_key"]]}, ana)
+    ok(acme, "messages/mark_seen", {"seen_keys": [f"{sent['message_id']}:0"]}, ana)  # a mark never moves back
+    assert ok(acme, "messages/check", {}, ana)["new"] == []
+
+    assert ok(acme, "messages/check", {}, cai)["counts"]["threads"] == 0
+    for tool, args in (("messages/reply", {"message_id": sent["message_id"], "body": "hi"}),
+                       ("messages/mark_seen", {"seen_keys": [f"{sent['message_id']}:0"]})):
+        assert rpc(acme, tool, args, cai)["isError"]
+
+
+def test_a_repeated_send_is_one_message_and_a_credential_is_refused(acme):
+    ana = register(acme, "ana")
+    args = {"to": "ben", "body": "once", "idempotency_key": "6f1c1f0a-3f0e-4c57-8f4e-0a3f4f6a9b10"}
+    assert ok(acme, "messages/send", args, ana)["message_id"] == ok(acme, "messages/send", args, ana)["message_id"]
+    assert ok(acme, "messages/inbox", {"box": "sent"}, ana)["count"] == 1
+    secret = "sk-" + "a1B2" * 8
+    refused = rpc(acme, "messages/send", {"to": "ben", "body": f"key: {secret}"}, ana)
+    assert refused["isError"] and secret not in refused["content"][0]["text"]
+    assert rpc(acme, "messages/send", {"to": "example", "body": "hi"}, ana)["isError"]  # fits three people
+
+
+# --- knowledge ------------------------------------------------------------------------------------------------------------
+
+
+def sync(acme, token, *ids, body="the pump at the north dock"):
+    return ok(acme, "kg/sync", {"chunks": chunks(*ids, body=body), "commit_sha": C1}, token)
+
+
+def found(acme, token, query="north dock pump"):
+    return {(r["instance_id"], r["node_id"]) for r in ok(acme, "kg/search", {"query": query, "top_k": 20}, token)["results"]}
+
+
+def test_search_works_by_words_without_a_provider_and_shows_only_what_may_be_read(acme):
+    ana, ben, cai = (register(acme, who) for who in ("ana", "ben", "cai"))
+    assert sync(acme, ana, "a1", "a2")["success"]
+    sync(acme, ben, "b1", body="价格表在共享盘里")
+    assert found(acme, ana) == {("ana", "a1"), ("ana", "a2")}
+    assert found(acme, ben) == found(acme, cai) == set()
+    assert found(acme, ben, "共享盘 价格表") == {("ben", "b1")}
+    give = {"items": ["a1"], "audience": "person:ben"}
+    assert ok(acme, "space/assign", give, ana)["preview"] is True and found(acme, ben) == set()
+    ok(acme, "space/assign", {**give, "confirm": True}, ana)
+    assert found(acme, ben) == {("ana", "a1")} and found(acme, cai) == set()
+    ok(acme, "space/assign", {"items": ["a1"], "audience": "private"}, ana)
+    assert found(acme, ben) == set()
+    assert not ok(acme, "space/assign", {"items": ["b1"], "audience": "company", "confirm": True}, ana)["success"]
+    status = ok(acme, "team/status", {}, ana)
+    assert status["search"] == "words" and status["last_sync"] and status["backup"]["state"] is None
+
+
+# --- the web page ------------------------------------------------------------------------------------------------------------
+
+
+class Browser:
+    def __init__(self, acme, address=HOME):
+        self.web, self.jar, self.address, self.acme = Web(acme, now=acme.clock), {}, address, acme
+
+    def __call__(self, method, url, **form):
+        path, _, query = url.partition("?")
+        from agentloom_runtime.teamserver.web import first_values
+        reply = self.web.handle(method, path, first_values(query), form, dict(self.jar), self.address, "Mobile iPhone")
+        for one in reply.cookies:
+            assert "Secure; HttpOnly; SameSite=Strict" in one and "Path=/" in one
+            name, _, value = one.partition(";")[0].partition("=")
+            self.jar[name] = value
+            if "Max-Age=0" in one:
+                self.jar.pop(name)
+        return reply
+
+    def sign_in(self, email, stay=""):
+        assert self("POST", "/login", email=email, stay=stay).to == "/code"
+        assert self("POST", "/code", code=code_in(self.acme.box[-1])).to == "/"
+        return self
+
+
+def test_signing_in_needs_the_code_in_the_browser_that_asked(acme):
+    one, two = Browser(acme), Browser(acme, CAFE)
+    assert one("GET", "/").to == "/login"
+    one("POST", "/login", email="ana@example.com")
+    code = code_in(acme.box[-1])
+    two("POST", "/login", email="nobody@example.com")
+    assert len(acme.box) == 1
+    assert two("POST", "/code", code=code).status == 400
+    pending = one.jar[PENDING].split(".")
+    two.jar[PENDING] = ".".join([pending[0], "guess", "1"])  # the code's id is not enough
+    assert two("POST", "/code", code=code).status == 400
+    assert one("POST", "/code", code=code).to == "/"
+    home = one("GET", "/")
+    assert "Ana Example" in home.body and "Acme &lt;Services&gt;" in home.body and "<Services>" not in home.body
+
+
+def test_a_browser_session_ends_by_time_by_sign_out_and_by_leaving(acme, path):
+    shared, phone = Browser(acme).sign_in("ben@example.com"), Browser(acme).sign_in("ben@example.com", stay="1")
+    acme.clock.t += 2 * 3600 + 1
+    assert shared("GET", "/").to == "/login" and phone("GET", "/").status == 200
+    acme.clock.t += 20 * 86400
+    assert phone("GET", "/").status == 200
+    third = Browser(acme).sign_in("ben@example.com")
+    phone("POST", "/logout", all="1")
+    assert third("GET", "/").to == "/login"
+    fourth = Browser(acme).sign_in("ben@example.com")
+    path.write_text(settings.without_member(TOML, "ben"))
+    assert fourth("GET", "/").to == "/login"
+
+
+def test_two_people_see_only_their_own_things(acme):
+    token = register(acme, "ana")
+    sync(acme, token, "a1")
+    ana, ben, cai = (Browser(acme).sign_in(f"{who}@example.com") for who in ("ana", "ben", "cai"))
+    assert "north dock" in ana("GET", "/search?q=north+dock").body
+    assert "Nothing found" in ben("GET", "/search?q=north+dock").body
+    preview = ana("POST", "/share", item="a1", audience="person:ben")
+    assert "Ben Example" in preview.body and "north dock" in preview.body
+    assert "Nothing found" in ben("GET", "/search?q=north+dock").body
+    assert ana("POST", "/share", item="a1", audience="person:ben", yes="1").to == "/sharing"
+    ben.web.team.spaces.invalidate()
+    assert "from ana" in ben("GET", "/search?q=north+dock").body
+    assert "Nothing found" in cai("GET", "/search?q=north+dock").body
+    assert ben("POST", "/share", item="a1", audience="company", yes="1").status == 400  # not Ben's to pass on
+
+    assert ana("POST", "/send", to="ben", title="<b>Friday</b>", body="Cover?", key="").to == "/messages"
+    listed = ben("GET", "/messages").body
+    assert "&lt;b&gt;Friday" in listed and "<b>Friday" not in listed
+    url = re.search(r'href="(/thread\?id=[^"]+)"', listed).group(1)
+    assert "Cover?" in ben("GET", url).body and cai("GET", url).status == 404
+    mid = url.partition("=")[2]
+    assert cai("POST", "/reply", id=mid, body="me too").status == 404
+    assert ben("POST", "/reply", id=mid, body="Yes", done="1", key="").status == 303
+    assert "Friday" in ana("GET", "/").body
+    assert "laptop" in ana("GET", "/computers").body and "laptop" not in ben("GET", "/computers").body
+    ben("POST", "/revoke", device="laptop")
+    assert ok(acme, "device/list", {}, token)["devices"]  # Ben cannot stop Ana's computer
+    ana("POST", "/revoke", device="laptop")
+    with pytest.raises(Exception):
+        ok(acme, "device/list", {}, token)
+
+
+def test_a_change_from_another_site_is_refused_and_the_headers_are_strict(acme):
+    from http.server import ThreadingHTTPServer
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(Web(acme, now=acme.clock)))
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{server.server_port}"
+
+    class Stay(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, *a):
+            return None
+
+    opener = urllib.request.build_opener(Stay)
+
+    def post(origin):
+        request = urllib.request.Request(base + "/login", data=b"email=ana%40example.com",
+                                         headers={"Origin": origin} if origin else {})
+        try:
+            return opener.open(request).status
+        except urllib.error.HTTPError as exc:
+            return exc.code
+
+    try:
+        assert [post("https://evil.example"), post(None), post("https://team.example.com")] == [403, 403, 303]
+        assert len(acme.box) == 1
+        answer = opener.open(base + "/login")
+        assert "default-src 'none'" in answer.headers["Content-Security-Policy"]
+        assert answer.headers["Cache-Control"] == "no-store" and "<script" not in answer.read().decode()
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+# --- the network, and mail ----------------------------------------------------------------------------------------------------
+
+
+def test_the_callers_network_comes_from_our_own_proxy_only():
+    assert client_address("127.0.0.1", "1.2.3.4, 203.0.113.7") == HOME
+    assert client_address("198.51.100.9", "203.0.113.7") == CAFE
+    assert network_of("203.0.113.7") == "203.0.113.0/24" == network_of("::ffff:203.0.113.200")
+    assert network_of("2001:db8:1:2::1") == "2001:db8:1::/48" and network_of("nonsense") == "unknown"
+
+
+def test_the_tool_service_passes_the_network_on(acme):
+    server = serve(acme.service, port=0)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    body = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "device/enroll_start", "arguments": {"agent_id": "ben", "device": "x1"}}}
+    try:
+        for n in range(5):
+            request = urllib.request.Request(f"http://127.0.0.1:{server.server_port}/mcp", json.dumps(body).encode(),
+                                             {"Content-Type": "application/json", "X-Forwarded-For": f"1.1.1.{n}, {CAFE}"})
+            answer = json.loads(urllib.request.urlopen(request).read())["result"]
+            assert answer["isError"] is (n == 4)  # a made-up first entry does not help
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_mail_errors_do_not_quote_the_login(monkeypatch):
+    import smtplib
+
+    class Fake:
+        def __init__(self, *a, **k): ...
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+        def starttls(self, context): ...
+        def login(self, user, password):
+            raise smtplib.SMTPAuthenticationError(535, f"bad {user} {password}".encode())
+
+    monkeypatch.setattr(smtplib, "SMTP", Fake)
+    config = parse(TOML)
+    monkeypatch.delenv(mail.PASSWORD_ENV, raising=False)
+    with pytest.raises(mail.MailError, match="set-secret"):
+        mail.send(config, "ana@example.com", "s", "b")
+    monkeypatch.setenv(mail.PASSWORD_ENV, "hunter2-hunter2")
+    with pytest.raises(mail.MailError) as exc:
+        mail.send(config, "ana@example.com", "s", "b")
+    assert "hunter2" not in str(exc.value) and "535" in str(exc.value)
+
+
+def test_every_value_on_a_page_is_escaped():
+    evil = "<img src=x onerror=1>\"'"
+    text = pages.results(evil, [{"instance_id": evil, "topic": evil, "node_id": evil, "audience": [evil], "excerpt": evil}], "me")
+    assert "<img" not in text and "&lt;img" in text
+    assert "<img" not in pages.page(evil, "", team=evil, who=evil)
