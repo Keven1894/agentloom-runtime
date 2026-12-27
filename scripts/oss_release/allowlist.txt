@@ -63,3 +63,6 @@ workspace_path_hint=r"C:\projects\widget",
 ada@example.com
 bo@example.com
 me@example.com
+
+# Addresses under example.com, which is reserved for examples (RFC 2606): the team server sample and its tests.
+@example.com
