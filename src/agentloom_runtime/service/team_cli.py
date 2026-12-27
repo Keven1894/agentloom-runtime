@@ -91,6 +91,9 @@ class Client:
             with urllib.request.urlopen(request, timeout=30) as response:
                 rpc = json.loads(response.read().decode("utf-8"))
         except urllib.error.HTTPError as exc:
+            if exc.code == 401:
+                raise SystemExit("error: this computer's access is wrong, stopped or over (HTTP 401). On a team server, "
+                                 "register it again: python3 scripts/enroll_device.py --device <a short name>" + hint) from None
             raise SystemExit(f"error: HTTP {exc.code}: {exc.read().decode('utf-8', 'replace')[:300]}{hint}") from None
         except json.JSONDecodeError:
             raise SystemExit(f"error: the server's answer cannot be read{hint}") from None

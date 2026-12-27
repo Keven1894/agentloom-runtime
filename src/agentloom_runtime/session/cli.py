@@ -1425,6 +1425,9 @@ def main(argv: Optional[list[str]] = None) -> int:
     except RemoteAuthError as exc:
         # An authority failure is not an outage; it must stop, not be ignored.
         print(f"error: session service refused the request: {exc}", file=sys.stderr)
+        if "invalid_token" in str(exc):
+            print("This computer's access is wrong, stopped or over. On a team server, register it again: "
+                  "python3 scripts/enroll_device.py --device <a short name>", file=sys.stderr)
         return 1
     except RemoteUnsupported as exc:
         print(f"error: {exc}", file=sys.stderr)

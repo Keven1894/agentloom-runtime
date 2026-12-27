@@ -107,6 +107,16 @@ def cmd_test_mail(a: argparse.Namespace) -> int:
     return 0
 
 
+def _left_behind(config: TeamConfig, member_id: str) -> bool:
+    conn = _team(config).connect()
+    try:
+        return any(conn.execute(sql, [member_id] * sql.count("?")).fetchone() for sql in (
+            "SELECT id FROM messages WHERE reporter = ? OR recipient = ? LIMIT 1",
+            "SELECT session_id FROM agent_sessions WHERE agent_id = ? LIMIT 1"))
+    finally:
+        conn.close()
+
+
 def cmd_member(a: argparse.Namespace) -> int:
     path = settings.config_path()
     config = settings.load(path)
@@ -117,6 +127,10 @@ def cmd_member(a: argparse.Namespace) -> int:
             print(f"{m.id:<20} {m.name:<28} {m.email:<36} {names}")
         return 0
     if a.what == "add":
+        if not a.same_person and config.member(a.id) is None and host.installed_version() and _left_behind(config, a.id):
+            raise ConfigError(f"{a.id} was a member before, and their messages and work sessions are still here; whoever has "
+                              "this id can read them. The same person coming back? Add --same-person. Somebody else? "
+                              "Choose another id")
         _replace(path, settings.with_member(path.read_text(encoding="utf-8"), Member(a.id, a.name.strip(), a.email.strip())))
         print(f"{a.id} is a member now and can sign in at {config.url}. On {a.name}'s computer:\n"
               f"  1. no agent there yet? agentloom init . --name {a.id} --team-of {config.id} --service-url {config.url}\n"
@@ -247,6 +261,7 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("id")
     p.add_argument("--name", required=True)
     p.add_argument("--email", required=True)
+    p.add_argument("--same-person", action="store_true", help="the id was used before, by this person")
     what.add_parser("remove").add_argument("id")
     p = what.add_parser("revoke")
     p.add_argument("id")
@@ -256,6 +271,8 @@ def parser() -> argparse.ArgumentParser:
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     a = parser().parse_args(argv)
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(line_buffering=True)  # in order with what the programs it starts print, also in a pipe
     try:
         return a.fn(a)
     except (ConfigError, host.HostError, backups.BackupError, mail.MailError) as exc:

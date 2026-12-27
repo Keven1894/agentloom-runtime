@@ -17,7 +17,7 @@ import pytest
 
 from agentloom_runtime.db.migrate import apply_migrations
 from agentloom_runtime.service.auth import MemoryAuditSink
-from agentloom_runtime.service.mcp_http import client_address, serve
+from agentloom_runtime.service.mcp_http import Unauthorized, client_address, serve
 from agentloom_runtime.session.tokens import MemoryTokenStore as MemorySessionTokens
 from agentloom_runtime.teamserver import config as settings
 from agentloom_runtime.teamserver import mail, pages
@@ -508,3 +508,25 @@ def test_every_value_on_a_page_is_escaped():
     text = pages.results(evil, [{"instance_id": evil, "topic": evil, "node_id": evil, "audience": [evil], "excerpt": evil}], "me")
     assert "<img" not in text and "&lt;img" in text
     assert "<img" not in pages.page(evil, "", team=evil, who=evil)
+
+
+def test_an_id_is_not_quietly_given_to_somebody_else(acme, path, monkeypatch, capsys):
+    """Messages and work sessions stay after a member leaves; whoever has the id later could read them."""
+    from agentloom_runtime.teamserver import cli, host
+
+    conn = acme.connect()
+    apply_migrations("session", conn=conn)
+    conn.close()
+    monkeypatch.setenv(settings.PATH_ENV, str(path))
+    monkeypatch.setattr(cli, "_team", lambda config: acme)
+    monkeypatch.setattr(host, "installed_version", lambda: "0.13.0")
+    ana, cai = register(acme, "ana"), register(acme, "cai")
+    ok(acme, "messages/send", {"to": "cai", "body": "hello", "idempotency_key": "6f1b1c1e-0000-4000-8000-000000000001"}, ana)
+    assert cli.main(["member", "remove", "cai"]) == 0
+    with pytest.raises(Unauthorized):
+        rpc(acme, "messages/check", {}, cai)
+    add = ["member", "add", "cai", "--name", "Cara Other", "--email", "cara@example.com"]
+    assert cli.main(add) == 2 and "Choose another id" in capsys.readouterr().err
+    assert Live(path)().member("cai") is None
+    assert cli.main([*add, "--same-person"]) == 0
+    assert cli.main(["member", "add", "dee", "--name", "Dee", "--email", "dee@example.com"]) == 0
