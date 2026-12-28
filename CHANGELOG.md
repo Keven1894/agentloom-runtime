@@ -56,7 +56,8 @@
   encoding and shows `?` for what it does not have. What Git prints (branch and file names) is read as UTF-8 too. So a folder without a remote whose name is not plain
   ASCII gets another key there. Work saved before is under the old one, which `resume` printed as `workspace:`; pass it with
   `--workspace` to see that work. Commands that the runtime prints say `py -3` there, not `python3`.
-- `agentloom-team` says why it cannot reach the server; it named only the kind of error.
+- `agentloom-team` says why it cannot reach the server; it named only the kind of error. When the server is out of order it
+  says that, instead of printing the server's page.
 - **`agentloom-session doctor` on a computer that uses a session service asks the service.** It looked for a database, which
   such a computer does not have, and called that the cause. It is the command that rule files name for a `resume` that fails.
 - **A checkpoint is kept on the computer in every kind of outage.** Only a refused connection counted. When the session

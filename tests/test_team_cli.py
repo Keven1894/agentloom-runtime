@@ -94,6 +94,13 @@ def test_an_unreachable_server_is_told_with_its_reason(server, raised, says):
         team_cli.main(["check"])
 
 
+def test_a_server_that_is_out_of_order_is_told_as_that(server):
+    server.answers["messages/reply"] = urllib.error.HTTPError("", 502, "", None, io.BytesIO(b"<html>"))
+    with pytest.raises(SystemExit, match=r"not working right now \(HTTP 502\)\. Try again .*--idempotency-key") as stop:
+        team_cli.main(["reply", "msg_1", "--body", "done"])
+    assert "<html>" not in str(stop.value)
+
+
 def test_inbox_says_what_it_leaves_out(server, capsys):
     server.answers["messages/inbox"] = {"messages": [], "not_shown": {"other_status": {"resolved": 2}}}
     team_cli.main(["inbox"])

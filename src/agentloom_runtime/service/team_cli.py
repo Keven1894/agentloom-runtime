@@ -100,6 +100,9 @@ class Client:
             if exc.code == 401:
                 raise SystemExit("error: this computer's access is wrong, stopped or over (HTTP 401). On a team server, "
                                  f"register it again: {PYTHON} scripts/enroll_device.py --device <a short name>{hint}") from None
+            if exc.code >= 500:  # it is restarting, stopped, or without its database
+                raise SystemExit(f"error: the server is not working right now (HTTP {exc.code}). "
+                                 f"Try again in a few minutes{hint}") from None
             raise SystemExit(f"error: HTTP {exc.code}: {exc.read().decode('utf-8', 'replace')[:300]}{hint}") from None
         except json.JSONDecodeError:
             raise SystemExit(f"error: the server's answer cannot be read{hint}") from None
