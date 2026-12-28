@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import argparse
 import getpass
-import os
 import sys
 from pathlib import Path
 from typing import Any, Optional, Sequence
@@ -45,20 +44,17 @@ def _backups(config: TeamConfig) -> backups.Backups:
 
 
 def _replace(path: Path, text: str) -> None:
-    """Change the settings file in one step, keeping its owner and mode; the services read it at any time."""
-    st = path.stat()
-    new = path.with_name(path.name + ".new")
-    new.write_text(text, encoding="utf-8")
-    if os.geteuid() == 0:
-        os.chown(new, st.st_uid, st.st_gid)
-    new.chmod(st.st_mode & 0o777)
-    new.replace(path)
+    settings.write(path, text, like=path)
+    settings.keep_good(path)  # at once: somebody who was removed must not come back with the older copy
 
 
 def cmd_init(a: argparse.Namespace) -> int:
     path = settings.config_path()
     if path.exists():
         raise ConfigError(f"{path} exists already; edit it")
+    if settings.last_good(path).is_file():
+        raise ConfigError(f"{path} is gone, but this server had settings. Put them back: "
+                          f"cp -p {settings.last_good(path)} {path}")
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(settings.SAMPLE, encoding="utf-8")
     print(f"Wrote {path}. Put in your company, domain and people, then run:\n"
@@ -80,6 +76,7 @@ def cmd_set_secret(a: argparse.Namespace) -> int:
 def cmd_install(a: argparse.Namespace) -> int:
     config = settings.load()
     host.install(config)
+    settings.keep_good()
     if not (host.STATE_DIR / "backup.json").exists():
         print("making the first backup ...")
         _backups(config).run()
@@ -205,8 +202,11 @@ def _sign_out(server: Any, member_id: str) -> int:
 
 
 def cmd_backup(a: argparse.Namespace) -> int:
-    status = _backups(settings.load()).run()
+    config, problem = settings.load_or_last_good()
+    status = _backups(config).run()
     print(f"backup ok: {status['file']}, {status['bytes'] // 1024} KB")
+    if problem:
+        raise ConfigError(f"{problem}. The backup was made with the last good settings")
     return 0
 
 
@@ -260,9 +260,11 @@ def cmd_upgrade(a: argparse.Namespace) -> int:
 
 
 def cmd_watch(a: argparse.Namespace) -> int:
-    config = settings.load()
+    config, problem = settings.load_or_last_good()
+    if problem is None:
+        settings.keep_good()
     host.use_env()
-    bad = host.watch(config, lambda to, subject, body: mail.send(config, to, subject, body))
+    bad = host.watch(config, lambda to, subject, body: mail.send(config, to, subject, body), settings_problem=problem)
     for f in bad:
         print(f"{f.label}: {f.text}")
     return 1 if bad else 0

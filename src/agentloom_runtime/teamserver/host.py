@@ -642,13 +642,17 @@ def backup_findings(config: TeamConfig, now: Optional[float] = None) -> list[Fin
 
 
 def watch(config: TeamConfig, send: Callable[[str, str, str], None], *, memory: Path = STATE_DIR / "watch.json",
-          look: Optional[Callable[[], Iterable[Finding]]] = None, now: Callable[[], float] = time.time) -> list[Finding]:
+          look: Optional[Callable[[], Iterable[Finding]]] = None, now: Callable[[], float] = time.time,
+          settings_problem: Optional[Exception] = None) -> list[Finding]:
     """The hourly look. A problem seen twice in a row is mailed to the contact, at most once a day each."""
     if look is None:
         def look() -> Iterable[Finding]:
             return [Finding("ok" if good else "FAIL", name, "" if good else "does not answer")
                     for name, good in answers(config, seconds=20).items()] + backup_findings(config)
     bad = {f.label: f for f in look() if f.state == "FAIL"}
+    if settings_problem:
+        bad["settings"] = Finding("FAIL", "settings", f"{settings_problem}. The server goes on with the last good ones, "
+                                  "and nothing that was changed since then applies")
     known = read_json(memory) or {}
     fresh = {label: known.get(label) or {"seen": 0, "mailed": 0} for label in bad}
     due = []

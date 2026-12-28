@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 from agentloom_runtime.teamserver.app import BACKUP_STATUS, read_json
-from agentloom_runtime.teamserver.config import TeamConfig, config_path
+from agentloom_runtime.teamserver.config import TeamConfig, good_file
 
 DIRECTORY = Path("/var/backups/agentloom-team")
 DATABASE = "agentloom_team"
@@ -203,7 +203,7 @@ class Backups:
 
     def copy_away(self, path: Path) -> None:
         """The backup and the settings file: together they rebuild the server on another machine."""
-        for file in (path, config_path()):
+        for file in (path, good_file()):  # a broken settings file must not replace the good one there
             if self.config.backup.copy_command and file.is_file():
                 _run([word.replace("{file}", str(file)) for word in self.config.backup.copy_command],
                      stdout=subprocess.DEVNULL, stdin=subprocess.DEVNULL, timeout=3600)

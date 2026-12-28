@@ -196,21 +196,73 @@ def load(path: Optional[os.PathLike | str] = None) -> TeamConfig:
         return parse(where.read_text(encoding="utf-8"))
     except FileNotFoundError:
         raise ConfigError(f"{where} does not exist; make one with: agentloom-team-server init") from None
+    except UnicodeDecodeError:
+        raise ConfigError(f"{where} is not saved as UTF-8") from None
     except ConfigError as exc:
         raise ConfigError(f"{where}: {exc}") from None
+
+
+def last_good(path: Optional[os.PathLike | str] = None) -> Path:
+    where = config_path(path)
+    return where.parent / "last-good" / where.name
+
+
+def load_or_last_good(path: Optional[os.PathLike | str] = None) -> tuple[TeamConfig, Optional[Exception]]:
+    """For everything that runs unattended: the settings or, while they cannot be read, the last ones that could,
+    and what is wrong. A slip of the pen must not stop the backups, or the services at the next reboot."""
+    try:
+        return load(path), None
+    except (OSError, ConfigError) as exc:
+        try:
+            return load(last_good(path)), exc
+        except (OSError, ConfigError):
+            raise exc from None
+
+
+def good_file(path: Optional[os.PathLike | str] = None) -> Path:
+    """The settings file or, while it cannot be read, its last good copy."""
+    try:
+        load(path)
+    except (OSError, ConfigError):
+        return last_good(path)
+    return config_path(path)
+
+
+def write(path: Path, text: str, like: Path) -> None:
+    """In one step and with the owner and mode of ``like``; the services read these files at any time."""
+    st = like.stat()
+    new = path.with_name(path.name + ".new")
+    new.write_text(text, encoding="utf-8")
+    if os.geteuid() == 0:
+        os.chown(new, st.st_uid, st.st_gid)
+    new.chmod(st.st_mode & 0o777)
+    new.replace(path)
+
+
+def keep_good(path: Optional[os.PathLike | str] = None) -> None:
+    """Keep a copy of settings that can be read. The commands that root runs do this, by hand and by timer."""
+    where, copy = config_path(path), last_good(path)
+    text = where.read_text(encoding="utf-8")
+    parse(text)
+    if not copy.is_file() or copy.read_text(encoding="utf-8") != text:
+        copy.parent.mkdir(exist_ok=True)
+        copy.parent.chmod(0o755)
+        write(copy, text, like=where)
 
 
 class Live:
     """The settings as they are now: read again when the file changes, so a new member needs no restart.
 
-    A file that has become invalid keeps the last good settings for the services (and ``check`` reports it).
+    A file that has become invalid keeps the last good settings for the services; the hourly check tells the contact.
     """
 
     def __init__(self, path: Optional[os.PathLike | str] = None):
         self.path = config_path(path)
         self._lock = threading.Lock()
         self._stamp: Any = None
-        self._config = load(self.path)
+        self._config, problem = load_or_last_good(self.path)
+        if problem:
+            print(f"[team-server] starting with the last good settings: {problem}", flush=True)
 
     def __call__(self) -> TeamConfig:
         with self._lock:

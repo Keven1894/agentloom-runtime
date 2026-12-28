@@ -166,6 +166,19 @@ def test_a_new_member_needs_no_restart_and_a_broken_file_keeps_the_last_good_one
     assert live().member("dee")
 
 
+@pytest.mark.parametrize("broken", [b"[team\n", TOML.replace("Ana", "Jos\xe9").encode("latin-1"), None],
+                         ids=["slip", "not UTF-8", "gone"])
+def test_a_service_starts_with_the_last_good_settings_when_the_file_is_broken(path, broken, capsys):
+    settings.keep_good(path)
+    path.write_bytes(broken) if broken else path.unlink()
+    assert Live(path)().member("ben") and "starting with the last good settings" in capsys.readouterr().out
+    config, problem = settings.load_or_last_good(path)
+    assert config.member("ben") and str(path) in str(problem) and settings.good_file(path) == settings.last_good(path)
+    settings.last_good(path).unlink()
+    with pytest.raises(ConfigError, match=str(path)):  # never installed: say what is wrong with the file itself
+        Live(path)
+
+
 # --- registering a computer ----------------------------------------------------------------------------------------
 
 

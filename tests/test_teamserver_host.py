@@ -140,6 +140,11 @@ def test_the_copy_elsewhere_can_rebuild_the_server(work, box, monkeypatch):
     other.run()
     assert {p.suffix for p in away.iterdir()} == {".gz", ".toml"}
     backup.verify(next(away.glob("*.gz")))
+    settings.keep_good()
+    settings_file.write_text(TOML.replace("[team]", "[team"))
+    other.now.t += 86400
+    other.run()
+    assert (away / "team.toml").read_text() == TOML  # a slip in the file does not replace the good copy
 
 
 def test_a_mail_failure_does_not_hide_the_backup_failure(work, box):
@@ -150,6 +155,27 @@ def test_a_mail_failure_does_not_hide_the_backup_failure(work, box):
     with pytest.raises(backup.BackupError, match="Lost connection"):
         work.run()
     assert work.status()["state"] == "failed"
+
+
+def test_a_slip_in_the_settings_file_stops_no_backup_and_the_contact_hears_of_it(tmp_path, monkeypatch, capsys):
+    path, ran, sent, clock = tmp_path / "team.toml", [], [], Clock()
+    path.write_text(TOML)
+    monkeypatch.setenv(settings.PATH_ENV, str(path))
+    monkeypatch.setattr(host, "use_env", lambda: None)
+    monkeypatch.setattr(backup.Backups, "run", lambda self: ran.append(self.config) or {"file": "acme.sql.gz", "bytes": 2048})
+    real = host.watch
+    monkeypatch.setattr(host, "watch", lambda config, send, settings_problem: real(
+        config, lambda *m: sent.append(m), memory=tmp_path / "watch.json", look=lambda: [], now=clock, settings_problem=settings_problem))
+    assert cli.main(["watch"]) == 0 and cli.main(["backup"]) == 0 and sent == []
+    path.write_text(TOML + '\n[backup]\ncopy_command = ["rclone", "copy"]\n')
+    assert cli.main(["backup"]) == 2
+    said = capsys.readouterr()
+    assert "backup ok" in said.out and "one of them with {file}. The backup was made with the last good settings" in said.err
+    assert ran[-1] == parse(TOML)
+    assert [cli.main(["watch"]), cli.main(["watch"])] == [1, 1] and len(sent) == 1
+    assert sent[0][0] == "ana@example.com" and "- settings: " in sent[0][2] and "one of them with {file}" in sent[0][2]
+    path.write_text(TOML)
+    assert cli.main(["watch"]) == 0 and cli.main(["backup"]) == 0 and len(sent) == 1
 
 
 def test_what_is_kept(work):
@@ -529,10 +555,13 @@ def test_members_from_the_command_line(tmp_path, monkeypatch, capsys):
     said = capsys.readouterr().out  # goes to the new member as it is: where to read, and everything they must type
     assert f"--name dee --team-of {settings.load(path).id} --service-url {settings.load(path).url} --pack general" in said
     assert "Send this to Dee Example" in said and "dee@example.com" in said and "#2-join-a-team" in said
-    assert settings.load(path).member("dee")
+    assert settings.load(path).member("dee") and settings.load(settings.last_good(path)).member("dee")
+    assert settings.last_good(path).stat().st_mode & 0o777 == 0o640
     assert path.stat().st_mode & 0o777 == 0o640
     before = path.read_text()
     assert cli.main(["member", "add", "eli", "--name", "Eli", "--email", "not-an-address"]) == 2
     assert cli.main(["member", "remove", "ana"]) == 2  # the contact
     assert "contact" in capsys.readouterr().err and path.read_text() == before
     assert cli.main(["init"]) == 2 and path.read_text() == before
+    path.unlink()  # on a server that has settings an example must not take their place
+    assert cli.main(["init"]) == 2 and not path.exists() and f"cp -p {settings.last_good(path)} {path}" in capsys.readouterr().err
