@@ -689,20 +689,20 @@ def test_parts_joined_are_the_page_again(body):
 
 
 def test_a_credential_is_found_where_a_cut_goes_through_it_and_not_sent(own_pages, tmp_path):
-    token = "glpat-" + "Ab3" * 9
-    page = "x" * 5929 + '"' + token + '"' + "y" * 5000  # one line without a space: cut anywhere
+    made_up = "glpat-" + "Ab3" * 9
+    page = "x" * 5929 + '"' + made_up + '"' + "y" * 5000  # one line without a space: cut anywhere
     heading = "Concept: Guest wifi"
     split = [{"chunk_id": f"w{suffix}", "source_file": "g.json", "node_id": "w", "content": f"{heading}\n\n{part}"}
              for suffix, part in (("", page[:5945]), ("#0001", page[5945:]))]
     assert not any(team.find_secrets(c["content"]) for c in split)
     with pytest.raises(team.TeamSyncRefused, match="GitLab token") as refused:
         team.parse_chunks(split, "alice", SETTINGS)
-    assert refused.value.code == "credential" and token not in str(refused.value)
+    assert refused.value.code == "credential" and made_up not in str(refused.value)
 
     (tmp_path / "ana" / "wifi.md").write_text(page, encoding="utf-8")
     with pytest.raises(team.TeamSyncRefused, match=r"knowledge:domain:wifi \(GitLab token\)") as refused:
         team.collect_partner_chunks()
-    assert token not in str(refused.value)
+    assert made_up not in str(refused.value)
 
 
 def test_a_long_id_leaves_room_for_the_numbers_of_the_parts(own_pages, tmp_path):
