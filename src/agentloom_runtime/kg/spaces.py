@@ -227,7 +227,7 @@ class Spaces:
                        for sid, s in sorted(state.spaces.items(), key=lambda kv: str(kv[1]["name"]))
                        if not s["archived_at"] and reader in state.members.get(sid, ())],
             "shared_by_me": [{"kind": x["item_kind"], "item_id": x["item_id"], "audience": self._audience(state, x),
-                              "expires_at": str(x["expires_at"]) if x["expires_at"] else None, "note": x["note"]}
+                              "audience_id": x["audience_id"], "expires_at": str(x["expires_at"]) if x["expires_at"] else None, "note": x["note"]}
                              for x in sorted(labels, key=lambda x: (x["item_id"], x["audience_kind"]))],
             "shared_with_me": [{"owner": o, "kind": k, "item_id": i, "audience": list(names)}
                                for (o, k, i), names in sorted(self.visible_to(reader).items())],

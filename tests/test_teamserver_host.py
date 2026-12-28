@@ -27,9 +27,14 @@ input="$(cat)"
 case "$input" in
   *information_schema*) name="$(sed -n "s/.*TABLE_SCHEMA = '\\([a-z_]*\\)'.*/\\1/p" <<<"$input")"; [ -f "$here/$name" ] && cut -d' ' -f1 "$here/$name" ;;
   *"UNION ALL"*|"SELECT '"*) tr ' ' '\\t' < "$here/$db" ;;
+  "DROP DATABASE IF EXISTS agentloom_team;"*) : > "$here/agentloom_team" ;;
   "DROP DATABASE IF EXISTS"*CREATE*) : > "$here/agentloom_team_restore_test" ;;
   "DROP DATABASE IF EXISTS"*) rm -f "$here/agentloom_team_restore_test" ;;
-  *) grep -v '^--' <<<"$input" > "$here/$db" ;;
+  "SELECT token_id"*) ;;
+  UPDATE*) echo "$input" >> "$here/updates" ;;
+  *) if [ "$db" = agentloom_team ] && [ -f "$here/../load_fails" ] && grep -qF "$(cat "$here/../load_fails")" <<<"$input"; then
+       echo "ERROR 1114: The table is full" >&2; exit 1; fi
+     grep -v '^--' <<<"$input" > "$here/$db" ;;
 esac
 exit 0
 """
@@ -113,9 +118,16 @@ def test_a_restore_that_loses_rows_and_a_failed_copy_are_told(work, box):
     config = parse(TOML + '\n[backup]\ncopy_command = ["cp", "{file}", "' + str(box / "nowhere/x") + '"]\n')
     other = backup.Backups(config, lambda *m: work.sent.append(m), directory=box / "b2", status_file=box / "b2.json",
                            now=work.now)
+    (box / "b2").mkdir()
+    old = [f"acme-20{y}-01-01-000000.sql.gz" for y in range(10, 25)]
+    for name in [*old, "zeta-2099-01-01-000000.sql.gz"]:  # another team's file, newer than ours, is not a backup of ours
+        (box / "b2" / name).write_text("")
     with pytest.raises(backup.BackupError, match="cp failed"):
         other.run()
     assert other.status()["state"] == "copy_failed" and other.status()["last_good"] and len(work.sent) == 1
+    # the copy failed, and the rest was still done
+    assert other.status()["restore_tested_file"] == other.status()["file"] and len(other.mine()) < len(old)
+    assert other.restore_test() == {"messages": 4, "team_codes": 2}
 
 
 def test_the_copy_elsewhere_can_rebuild_the_server(work, box, monkeypatch):
@@ -236,9 +248,203 @@ def test_changing_the_search_mode_moves_every_row(conn):  # noqa: F811
     words = knowledge.TeamSettings(owner_instance="owner-inst", embedding_model=knowledge.KEYWORDS)
     again = knowledge.sync_instance(conn, "ben", chunks("b1", "b2"), settings=words, commit_sha=C1, expected_last_commit=C1)
     assert again.summary["unchanged"] == 2
-    with pytest.raises(RuntimeError, match="1 vectors for 2 rows"):
+    with pytest.raises(RuntimeError, match="1 vectors for 2 texts"):
         knowledge.reindex(conn, "m", embed=lambda texts, model: [[1.0]])
     assert knowledge.reindex(conn, "m", embed=fake_embed) == 2
+
+
+def test_reindexing_keeps_what_a_sync_changes_meanwhile(conn, db):  # noqa: F811
+    words = knowledge.TeamSettings(owner_instance="owner-inst", embedding_model=knowledge.KEYWORDS)
+    knowledge.sync_instance(conn, "ben", chunks("b1", "b2"), settings=words, commit_sha=C1)
+    asked = []
+
+    def embed(texts, model):
+        asked.append(list(texts))
+        if len(asked) == 1:  # while the provider works, Ben's computer sends a changed text
+            other = db()
+            knowledge.sync_instance(other, "ben", chunks("b1", "b2", body="the new text"), settings=words, commit_sha=C1,
+                                    expected_last_commit=C1)
+            other.close()
+        return [[float(len(x))] for x in texts]
+
+    assert knowledge.reindex(conn, "m", embed=embed) == 2
+    rows = conn.execute(f"SELECT content, embedding, embedding_model FROM {knowledge.TEAM_TABLE}").fetchall()
+    assert all("the new text" in r["content"] and r["embedding_model"] == "m" for r in rows) and len(asked) == 2
+    assert all(json.loads(r["embedding"]) == [float(len(r["content"]))] for r in rows)
+
+
+# --- restoring --------------------------------------------------------------------------------------------------------------
+
+
+def test_a_restore_that_breaks_off_puts_the_state_before_back(work, box):
+    live, old = box / "dbs/agentloom_team", work.dump()
+    live.write_text("messages 9\n")
+    work.now.t += 60
+    kept = work.dump()
+    (box / "load_fails").write_text("messages 4")  # the old file loads on its own, and then not into the real place
+    assert backup.try_load(old) == {"messages": 4, "team_codes": 2}
+    with pytest.raises(backup.BackupError, match="table is full.*state before is back") as told:
+        backup.replace("agentloom_team", old, lambda: None, {}, kept)
+    assert live.read_text() == "messages 9\n" and not isinstance(told.value, backup.HalfRestored)
+    (box / "load_fails").write_text("no such text")
+
+    def migrate():
+        raise RuntimeError("no such column")
+    with pytest.raises(backup.BackupError, match="no such column.*state before is back"):
+        backup.replace("agentloom_team", old, migrate, {}, kept)
+    assert live.read_text() == "messages 9\n"
+    (box / "load_fails").write_text("messages")
+    with pytest.raises(backup.HalfRestored, match=f"restore {kept.name} --yes --discard-present"):
+        backup.replace("agentloom_team", old, lambda: None, {}, kept)
+    (box / "load_fails").write_text("no such text")
+    backup.replace("agentloom_team", old, lambda: None, {"service_tokens": ["abc"]}, kept)
+    assert "messages 4" in live.read_text() and "'abc'" in (box / "dbs/updates").read_text()
+
+
+def test_the_services_stay_stopped_only_over_half_a_database(work, box, tmp_path, monkeypatch, capsys):
+    path, ran = tmp_path / "team.toml", []
+    path.write_text(TOML)
+    monkeypatch.setenv(settings.PATH_ENV, str(path))
+    monkeypatch.setattr(cli, "_backups", lambda config: work)
+    monkeypatch.setattr(host, "run", lambda *command, **kw: ran.append(command[1]))
+    monkeypatch.setattr(host, "apply_pending", lambda: None)
+    monkeypatch.setattr(host, "answers", lambda config: {"all": True})
+    file = work.dump()
+    work.now.t += 60
+    restore = ["restore", file.name, "--yes"]
+    assert cli.main(restore[:2]) == 1 and "Nothing has changed yet" in capsys.readouterr().out and not ran
+    assert cli.main(restore) == 0 and ran == ["stop", "start"]
+    broken = work.directory / "acme-2020-01-01-000000.sql.gz"
+    broken.write_bytes(gzip.compress(b"-- MySQL dump\n-- Dump completed"))
+    ran.clear()
+    assert cli.main(["restore", broken.name, "--yes"]) == 2 and not ran  # found out before anything was stopped
+    assert "holds no tables" in capsys.readouterr().err
+    (box / "load_fails").write_text("messages")
+    work.now.t += 60
+    assert cli.main(restore) == 2 and ran == ["stop"]
+    assert "services stay stopped" in capsys.readouterr().err
+
+
+# --- installing, on a machine made of folders -----------------------------------------------------------------------------------
+
+
+@pytest.fixture
+def machine(tmp_path, monkeypatch):
+    """``host`` with every path under tmp_path; ``ran`` holds the restarts and reloads."""
+    class Machine:
+        ran, good, caddy = [], True, True
+
+        def use(self, version):
+            home = tmp_path / "opt/versions" / version
+            (home / "bin").mkdir(parents=True, exist_ok=True)
+            (home / "bin/python").touch()
+            monkeypatch.setattr(host.sys, "prefix", str(home))
+            monkeypatch.setattr(host, "VERSION", version)
+
+        def install(self, config):
+            self.ran.clear()
+            said = []
+            host.install(config, said.append)
+            return said[-1]
+
+        def restarted(self):
+            return {name.removeprefix("agentloom-team-") for _, *names in self.ran for name in names}
+
+    m = Machine()
+
+    def run(*command, check=True, **kw):
+        if command[:2] == ("caddy", "validate") and not m.caddy:
+            raise host.HostError("caddy validate failed: line 3")
+        if command[0] == "systemctl" and command[1] in ("restart", "reload-or-restart"):
+            m.ran.append(command[1:])
+        text = "install ok installed" if command[0] == "dpkg-query" else "0.0.1" if command[-1].startswith("import") else ""
+        return host.subprocess.CompletedProcess(command, 0, text, "")
+
+    for name, where in (("ETC", "etc"), ("ENV_FILE", "etc/server.env"), ("DEFAULT_PATH", "etc/team.toml"), ("OPT", "opt"),
+                        ("CURRENT", "opt/current"), ("COMMAND", "bin/agentloom-team-server"), ("CADDYFILE", "caddy/Caddyfile"),
+                        ("CADDY_SITE", "caddy/agentloom-team.caddy"), ("UNITS", "units"), ("STATE_DIR", "state"),
+                        ("APPLIED", "state/applied.json")):
+        monkeypatch.setattr(host, name, tmp_path / where)
+    for folder in ("etc", "opt", "bin", "caddy", "units"):
+        (tmp_path / folder).mkdir()
+    (tmp_path / "etc/team.toml").write_text(TOML)
+    (tmp_path / "caddy/Caddyfile").write_text("other.example.com {\n}\n")
+    for name, stand_in in (("run", run), ("preflight", lambda c: None), ("_swap", lambda say: None), ("_database", lambda p: None),
+                           ("apply_pending", list), ("answers", lambda c, seconds=40: {n: m.good for n in host.services(c)})):
+        monkeypatch.setattr(host, name, stand_in)
+    monkeypatch.setattr(host.os, "chown", lambda *a: None)
+    monkeypatch.setattr(host.pwd, "getpwnam", lambda name: type("User", (), {"pw_gid": 0}))
+    for key in host.database_env(""):
+        monkeypatch.setenv(key, "")  # install sets them in this process; undone after the test
+    m.use("0.13.0")
+    return m
+
+
+ALL = {"mcp", "session", "web"}
+
+
+def test_what_was_set_after_the_first_install_reaches_the_services(machine):
+    config = parse(TOML)
+    assert machine.install(config).startswith("installed") and machine.restarted() == ALL | {"caddy"}
+    assert "nothing had changed" in machine.install(config) and not machine.ran
+    host.write_env({**host.read_env(), "EMAIL_APP_PASSWORD": "abcd"})  # what set-secret does
+    assert "3 service(s) restarted" in machine.install(config) and machine.restarted() == ALL
+    assert "nothing had changed" in machine.install(config) and not machine.ran
+    machine.install(parse(TOML.replace("team.example.com", "team2.example.com")))
+    assert "caddy" in machine.restarted()
+
+
+def test_an_install_that_broke_off_is_finished_by_the_next_one(machine):
+    config = parse(TOML)
+    machine.good = False
+    with pytest.raises(host.HostError, match="did not answer"):
+        machine.install(config)
+    assert "caddy" not in machine.restarted()
+    machine.good = True
+    machine.install(config)
+    assert machine.restarted() == ALL | {"caddy"}  # every file was written the first time, and nothing is taken for granted
+    machine.good = False
+    with pytest.raises(host.HostError):
+        machine.install(parse(TOML.replace('domain = "team.example.com"', 'domain = "team.example.com"\nport_base = 9100')))
+    machine.good = True
+    machine.install(config)  # the old settings again: what runs is not what was last noted
+    assert machine.restarted() >= ALL
+
+
+def test_a_version_that_does_not_answer_leaves_its_files_nowhere(machine, monkeypatch):
+    config = parse(TOML)
+    machine.install(config)
+    before = {p: p.read_text() for p in (*host.rendered(config), host.CADDYFILE, host.ENV_FILE)}
+    machine.use("0.14.0")
+    real = host.rendered
+    monkeypatch.setattr(host, "rendered", lambda c: {p: text + "# new in 0.14\n" for p, text in real(c).items()})
+    machine.good = False
+    with pytest.raises(host.HostError, match="back on the version before"):
+        machine.install(config)
+    assert host.CURRENT.resolve().name == "0.13.0" and {p: p.read_text() for p in before} == before
+    assert machine.restarted() >= ALL and "caddy" not in machine.restarted()
+    machine.use("0.13.0")
+    monkeypatch.setattr(host, "rendered", real)
+    machine.good = True
+    assert "nothing had changed" in machine.install(config)
+
+
+def test_settings_the_web_server_refuses_change_nothing(machine):
+    config = parse(TOML)
+    machine.install(config)
+    machine.caddy = False
+    before = host.CADDY_SITE.read_text()
+    with pytest.raises(host.HostError, match="web server does not accept"):
+        machine.install(parse(TOML.replace("team.example.com", "team2.example.com")))
+    assert host.CADDY_SITE.read_text() == before and not machine.ran
+
+
+def test_searching_by_words_keeps_the_key_from_the_services():
+    def units(text):
+        return [t for p, t in host.rendered(parse(text)).items() if "EnvironmentFile" in t]
+
+    assert len(units(TOML)) == 3 and all("UnsetEnvironment=OPENAI_API_KEY" in t for t in units(TOML))
+    assert not any("UnsetEnvironment" in t for t in units(TOML + '\n[search]\nembedding_model = "text-embedding-3-small"\n'))
 
 
 def test_members_from_the_command_line(tmp_path, monkeypatch, capsys):

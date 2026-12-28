@@ -32,10 +32,11 @@ def directory(config: TeamConfig) -> list[dict[str, Any]]:
 
 
 def find_member(config: TeamConfig, wanted: str) -> Member:
-    """A member by id, email or name; part of a name is enough when it fits one person."""
+    """A member by id, else by email, else by name; part of one is enough when it fits one person."""
     needle = (wanted or "").strip().lower()
-    for fits in (lambda v: v == needle, lambda v: needle in v):
-        hits = [m for m in config.members if any(fits(v.lower()) for v in (m.id, m.email, m.name))] if needle else []
+    for fits in (lambda m: m.id.lower() == needle, lambda m: m.email.lower() == needle, lambda m: m.name.lower() == needle,
+                 lambda m: any(needle in v.lower() for v in (m.id, m.email, m.name))):
+        hits = [m for m in config.members if fits(m)] if needle else []
         if len(hits) == 1:
             return hits[0]
         if hits:

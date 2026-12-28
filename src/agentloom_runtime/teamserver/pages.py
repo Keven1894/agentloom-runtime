@@ -150,7 +150,7 @@ def messages(check: dict[str, Any], members: list[Any], me: str, zone: Any, prob
     return "".join(out)
 
 
-def thread(t: dict[str, Any], key: str, zone: Any, problem: Optional[str] = None) -> str:
+def thread(t: dict[str, Any], key: str, zone: Any, problem: Optional[str] = None, draft: str = "", done: bool = False) -> str:
     out = [error(problem), f"<div class=\"card\"><p class=\"soft\">{esc(t['reporter'])} to {esc(t['recipient'])} · "
            f"{when(t['created_at'], zone)}</p><p class=\"text\">{esc(t['description'])}</p></div>"]
     for r in t["replies"]:
@@ -158,8 +158,9 @@ def thread(t: dict[str, Any], key: str, zone: Any, problem: Optional[str] = None
                    f"<p class=\"text\">{esc(r['note'])}</p></div>")
     out.append(f"<p class=\"soft\">Status: {esc(t['status'])}</p><form method=\"post\" action=\"/reply\">"
                f"<input type=\"hidden\" name=\"id\" value=\"{esc(t['id'])}\"><input type=\"hidden\" name=\"key\" value=\"{esc(key)}\">"
-               "<label for=\"body\">Reply</label><textarea id=\"body\" name=\"body\" required></textarea>"
-               "<label class=\"check\"><input type=\"checkbox\" name=\"done\" value=\"1\">This settles it</label>"
+               f"<label for=\"body\">Reply</label><textarea id=\"body\" name=\"body\" required>{esc(draft)}</textarea>"
+               f"<label class=\"check\"><input type=\"checkbox\" name=\"done\" value=\"1\"{' checked' if done else ''}>"
+               "This settles it</label>"
                "<button>Reply</button></form>")
     return "".join(out)
 
@@ -167,10 +168,20 @@ def thread(t: dict[str, Any], key: str, zone: Any, problem: Optional[str] = None
 def sharing(overview: dict[str, Any], mine: list[dict[str, Any]], members: list[Any], me: str,
             problem: Optional[str] = None) -> str:
     out = [error(problem), "<p>Everything of yours is private until you share it.</p><h2>I share</h2>"]
+    names = [s["name"].casefold() for s in overview["spaces"]]
+
+    def group(s: dict[str, Any]) -> str:
+        """Two groups may have one name, made by different people; the forms send the id."""
+        return s["name"] + (f" (made by {s['created_by']})" if names.count(s["name"].casefold()) > 1 else "")
+
+    called = {s["space_id"]: f"group:{group(s)}" for s in overview["spaces"]}
     for x in overview["shared_by_me"]:
+        with_group = x["audience"].startswith("group:")
+        readers = called.get(x["audience_id"], x["audience"]) if with_group else x["audience"]
+        target = f"group:{x['audience_id']}" if with_group else x["audience"]
         until = f" until {esc(x['expires_at'][:10])}" if x["expires_at"] else ""
-        out.append(f"<div class=\"card row\"><span>{esc(x['item_id'])}<br><span class=\"soft\">{esc(x['audience'])}{until}</span></span>"
-                   + button("/unshare", "Take back", (("item", x["item_id"]), ("audience", x["audience"]))) + "</div>")
+        out.append(f"<div class=\"card row\"><span>{esc(x['item_id'])}<br><span class=\"soft\">{esc(readers)}{until}</span></span>"
+                   + button("/unshare", "Take back", (("item", x["item_id"]), ("audience", target))) + "</div>")
     if not overview["shared_by_me"]:
         out.append("<p class=\"soft\">Nothing.</p>")
     out.append("<h2>Shared with me</h2>")
@@ -179,7 +190,7 @@ def sharing(overview: dict[str, Any], mine: list[dict[str, Any]], members: list[
     if mine:
         items = "".join(f"<option value=\"{esc(i['node_id'])}\">{esc(i['topic'] or i['node_id'])}</option>" for i in mine)
         people = "".join(f"<option value=\"person:{esc(m.id)}\">{esc(m.name)}</option>" for m in members if m.id != me)
-        groups = "".join(f"<option value=\"group:{esc(s['name'])}\">Group: {esc(s['name'])}</option>" for s in overview["spaces"])
+        groups = "".join(f"<option value=\"group:{esc(s['space_id'])}\">Group: {esc(group(s))}</option>" for s in overview["spaces"])
         out.append("<h2>Share something</h2><form method=\"post\" action=\"/share\"><label for=\"item\">Item</label>"
                    f"<select id=\"item\" name=\"item\">{items}</select><label for=\"audience\">With</label>"
                    f"<select id=\"audience\" name=\"audience\">{people}{groups}<option value=\"company\">Everyone in the team</option>"

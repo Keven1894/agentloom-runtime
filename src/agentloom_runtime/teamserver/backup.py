@@ -35,6 +35,10 @@ class BackupError(RuntimeError):
     """Shown to the administrator and mailed; it names a step, never data."""
 
 
+class HalfRestored(BackupError):
+    """The database does not hold a whole state; nothing may write to it."""
+
+
 def _run(command: list[str], **kw: Any) -> subprocess.CompletedProcess:
     try:
         done = subprocess.run(command, stderr=subprocess.PIPE, **kw)
@@ -68,6 +72,28 @@ def ended_tokens(database: str) -> dict[str, list[str]]:
     """Every token somebody ended, by table. An older backup would bring them back to life."""
     return {table: [i for (i,) in mysql(f"SELECT token_id FROM {table} WHERE revoked_at IS NOT NULL", database)]
             for table in TOKEN_TABLES}
+
+
+def replace(database: str, path: Path, migrate: Callable[[], Any], ended: dict[str, list[str]], kept: Optional[Path]) -> None:
+    """Put the contents of ``path`` in ``database``; if that breaks off, put ``kept`` back."""
+    try:
+        empty(database)
+        load(path, database)
+        migrate()  # the file may be from an earlier version
+        end_tokens(database, ended)
+    except BaseException as exc:
+        why = str(exc) or type(exc).__name__
+        if kept is None:
+            raise HalfRestored(f"{path.name} was not restored: {why}. The database is incomplete, so the services stay "
+                               "stopped; restore a file that loads") from exc
+        try:
+            empty(database)
+            load(kept, database)
+        except BaseException as again:
+            raise HalfRestored(f"{path.name} was not restored: {why}. Putting the state before back failed too: {again}. The "
+                               f"services stay stopped. That state is in {kept}; when the cause is gone, run: "
+                               f"agentloom-team-server restore {kept.name} --yes --discard-present") from exc
+        raise BackupError(f"{path.name} was not restored: {why}. The state before is back; nothing was lost") from exc
 
 
 def end_tokens(database: str, ended: dict[str, list[str]]) -> None:
@@ -185,9 +211,12 @@ class Backups:
         part.replace(final)
         return final
 
+    def mine(self) -> list[Path]:
+        """Files this program named, of this team, oldest first; anything else in the directory is left alone."""
+        return [p for p in files(self.directory) if _FILE.match(p.name)["team"] == self.config.id]
+
     def prune(self) -> list[str]:
-        """Only files this program named, of this team; anything else in the directory is left alone."""
-        mine = [p.name for p in files(self.directory) if _FILE.match(p.name)["team"] == self.config.id]
+        mine = [p.name for p in self.mine()]
         b = self.config.backup
         gone = sorted(set(mine) - to_keep(mine, b.keep_daily, b.keep_weekly, b.keep_monthly))
         for name in gone:
@@ -204,17 +233,10 @@ class Backups:
 
     def restore_test(self, path: Optional[Path] = None) -> dict[str, int]:
         """Load a backup into a scratch database and compare it with what was counted around the dump."""
-        path = path or next(reversed(files(self.directory)), None)
+        path = path or next(reversed(self.mine()), None)
         if path is None:
             raise BackupError("there is no backup to test")
-        verify(path)
-        note = read_json(Path(f"{path}.json")) or {}
-        try:
-            mysql(f"DROP DATABASE IF EXISTS {SCRATCH}; CREATE DATABASE {SCRATCH} CHARACTER SET utf8mb4")
-            load(path, SCRATCH)
-            got = counts(SCRATCH)
-        finally:
-            mysql(f"DROP DATABASE IF EXISTS {SCRATCH}")
+        got, note = try_load(path), read_json(Path(f"{path}.json")) or {}
         before, after = note.get("rows_before", {}), note.get("rows_after", {})
         for table in before.keys() | got.keys():
             low, high = sorted((before.get(table, -1), after.get(table, -1)))
@@ -232,18 +254,40 @@ class Backups:
             raise
         self._write(state="ok", at=int(self.now()), last_good=int(self.now()), file=path.name, bytes=path.stat().st_size,
                     error=None)
-        for state, step in (("copy_failed", lambda: self.copy_away(path)), ("restore_test_failed", self._test_if_due),
-                            ("prune_failed", self.prune)):
+        failed: list[tuple[str, Exception]] = []
+        for state, step in (("copy_failed", lambda: self.copy_away(path)),
+                            ("restore_test_failed", lambda: self._test_if_due(path)), ("prune_failed", self.prune)):
             try:
-                step()
-            except Exception as exc:
-                self._failed(state, exc)
-                raise
+                step()  # each on its own: a copy that fails every night must not end the restore tests
+            except Exception as exc:  # noqa: BLE001 - reported together below
+                failed.append((state, exc))
+        if failed:
+            problem = failed[0][1] if len(failed) == 1 else BackupError("; ".join(str(exc) for _, exc in failed))
+            self._failed(failed[0][0], problem)
+            raise problem
         return self.status()
 
-    def _test_if_due(self) -> None:
+    def _test_if_due(self, path: Path) -> None:
         if self.now() - (self.status().get("last_restore_test") or 0) >= TEST_EVERY - 3600:
-            self.restore_test()
+            self.restore_test(path)
+
+
+def try_load(path: Path) -> dict[str, int]:
+    """The rows per table of a backup, loaded into a database of its own that is dropped again."""
+    verify(path)
+    try:
+        empty(SCRATCH)
+        load(path, SCRATCH)
+        got = counts(SCRATCH)
+    finally:
+        mysql(f"DROP DATABASE IF EXISTS {SCRATCH}")
+    if not got:
+        raise BackupError(f"{path.name} holds no tables")
+    return got
+
+
+def empty(database: str) -> None:
+    mysql(f"DROP DATABASE IF EXISTS {database}; CREATE DATABASE {database} CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci")
 
 
 def load(path: Path, database: str) -> None:

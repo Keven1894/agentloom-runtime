@@ -9,6 +9,7 @@ not answer, ``current`` goes back to the one before.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import pwd
@@ -42,7 +43,9 @@ CADDY_SITE = Path("/etc/caddy/agentloom-team.caddy")
 UNITS = Path("/etc/systemd/system")
 SERVICES = ("agentloom-team-mcp", "agentloom-team-session", "agentloom-team-web")
 TIMERS = ("agentloom-team-backup.timer", "agentloom-team-watch.timer")
-SECRETS = (mail.PASSWORD_ENV, "OPENAI_API_KEY")
+MODEL_KEY = "OPENAI_API_KEY"
+SECRETS = (mail.PASSWORD_ENV, MODEL_KEY)
+APPLIED = STATE_DIR / "applied.json"  # what each service was last started with, and answered
 PACKAGES = ("mysql-server", "caddy")
 SOURCE = "https://github.com/Keven1894/agentloom-runtime/archive/refs/tags/v{version}.tar.gz"
 STALE_HOURS = 36
@@ -66,8 +69,8 @@ def run(*command: str, check: bool = True, **kw: Any) -> subprocess.CompletedPro
 
 # --- secrets ------------------------------------------------------------------------------------------------------
 
-def read_env(path: Path = ENV_FILE) -> dict[str, str]:
-    out: dict[str, str] = {}
+def read_env(path: Optional[Path] = None) -> dict[str, str]:
+    path, out = path or ENV_FILE, {}
     if path.is_file():
         for line in path.read_text(encoding="utf-8").splitlines():
             key, sep, value = line.partition("=")
@@ -76,7 +79,8 @@ def read_env(path: Path = ENV_FILE) -> dict[str, str]:
     return out
 
 
-def write_env(values: Mapping[str, str], path: Path = ENV_FILE) -> None:
+def write_env(values: Mapping[str, str], path: Optional[Path] = None) -> None:
+    path = path or ENV_FILE
     for key, value in values.items():
         if any(c in value for c in "\n\r\"'\\ \t"):
             raise HostError(f"{key} has a space, a quote or a line break; a key or an app password has none")
@@ -93,6 +97,12 @@ def database_env(password: str) -> dict[str, str]:
     return {"AGENTLOOM_DB_DRIVER": "mysql", "AGENTLOOM_DB_HOST": "127.0.0.1", "AGENTLOOM_DB_PORT": "3306",
             "AGENTLOOM_DB_NAME": DATABASE, "AGENTLOOM_DB_USER": "agentloom_team", "AGENTLOOM_DB_PASSWORD": password,
             "AGENTLOOM_ENV_FILE": "/dev/null"}
+
+
+def services_env(config: TeamConfig, values: Mapping[str, str], password: str) -> dict[str, str]:
+    """What ``server.env`` holds for these settings: the secrets that were set, the database, the search model."""
+    model = {"EMBEDDING_MODEL": config.embedding_model} if config.embedding_model != KEYWORDS else {}
+    return {k: v for k, v in values.items() if k in SECRETS} | database_env(password) | model
 
 
 def use_env() -> None:
@@ -118,8 +128,10 @@ CapabilityBoundingSet=
 UMask=0077"""
 
 
-def _service(what: str, command: str) -> str:
+def _service(what: str, command: str, by_words: bool) -> str:
     # Wants, not Requires: with Requires, an unattended MySQL upgrade stops the service and leaves it stopped.
+    # Searching by words means that no text leaves the server: the services do not even get the key.
+    without = f"UnsetEnvironment={MODEL_KEY}\n" if by_words else ""
     return f"""[Unit]
 Description=AgentLoom team server: {what}
 After=network.target mysql.service
@@ -130,7 +142,7 @@ User={USER}
 Group={USER}
 EnvironmentFile={ENV_FILE}
 Environment=PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
-WorkingDirectory=/
+{without}WorkingDirectory=/
 ExecStart={CURRENT}/bin/{command}
 Restart=always
 RestartSec=3
@@ -190,14 +202,15 @@ def caddy_site(config: TeamConfig) -> str:
 
 def rendered(config: TeamConfig) -> dict[Path, str]:
     """Every file ``install`` owns, apart from the secrets."""
-    zone = config.timezone
+    zone, by_words = config.timezone, config.embedding_model == KEYWORDS
     out = {
         UNITS / "agentloom-team-mcp.service": _service(
-            "knowledge, sharing, messages", "python -m agentloom_runtime.teamserver.app"),
+            "knowledge, sharing, messages", "python -m agentloom_runtime.teamserver.app", by_words),
         UNITS / "agentloom-team-session.service": _service(
             "work sessions", f"agentloom-session-service --host 127.0.0.1 --port {config.ports['session']} "
-                             "--private-sessions --guarded-agent * --device-lane-agent *"),
-        UNITS / "agentloom-team-web.service": _service("web page", "python -m agentloom_runtime.teamserver.web"),
+                             "--private-sessions --guarded-agent * --device-lane-agent *", by_words),
+        UNITS / "agentloom-team-web.service": _service(
+            "web page", "python -m agentloom_runtime.teamserver.web", by_words),
         UNITS / "agentloom-team-backup.service": _job("nightly backup", "backup"),
         UNITS / "agentloom-team-backup.timer": _timer(
             "nightly backup", f"OnCalendar=*-*-* 03:15:00 {zone}\nRandomizedDelaySec=10m"),
@@ -328,7 +341,33 @@ def _point(target: Path) -> None:
     link.replace(CURRENT)
 
 
+def _wanted(config: TeamConfig, version: Path, env: Mapping[str, str]) -> dict[str, str]:
+    """A digest per service of what it should be running with, and one for the web server. No secret can be
+    read back from it."""
+    files = rendered(config)
+
+    def digest(*parts: str) -> str:
+        return hashlib.sha256("\0".join(parts).encode()).hexdigest()
+
+    secrets_ = json.dumps(dict(env), sort_keys=True)
+    return {name: digest(str(version), files[UNITS / f"{name}.service"], secrets_) for name in services(config)} | {
+        "caddy": digest(files[CADDY_SITE])}
+
+
+def _put_back(before: Mapping[Path, Optional[str]]) -> None:
+    for path, text in before.items():
+        if text is None:
+            path.unlink(missing_ok=True)
+        elif not path.is_file() or path.read_text(encoding="utf-8") != text:
+            path.write_text(text, encoding="utf-8")  # in place: the Caddyfile keeps its owner and mode
+
+
 def install(config: TeamConfig, say: Callable[[str], None] = print) -> None:
+    """Put this version and these settings in place.
+
+    What a service was last started with is noted only when everything answered. So after an attempt that
+    broke off half-way the next one restarts what it has to, whatever is already on disk.
+    """
     preflight(config)
     first = installed_version() is None
     missing = [p for p in PACKAGES if run("dpkg-query", "-W", "-f=${Status}", p, check=False).stdout != "install ok installed"]
@@ -350,58 +389,78 @@ def install(config: TeamConfig, say: Callable[[str], None] = print) -> None:
 
     values = read_env()
     password = values.get("AGENTLOOM_DB_PASSWORD") or secrets.token_hex(24)
-    model = {"EMBEDDING_MODEL": config.embedding_model} if config.embedding_model != KEYWORDS else {}
-    wanted = {k: v for k, v in values.items() if k in SECRETS} | database_env(password) | model
-    env_changed = wanted != values
-    if env_changed:
-        write_env(wanted)
-    os.environ.update(wanted)
+    env = services_env(config, values, password)
+    if env != values:
+        write_env(env)
+    os.environ.update(env)
     _database(password)
     applied = apply_pending()
     say(f"database ready{f', {len(applied)} schema steps applied' if applied else ''}")
 
-    changed = [path for path, text in rendered(config).items() if write_if_changed(path, text)]
-    before = CURRENT.resolve() if CURRENT.exists() else None
-    here = Path(sys.prefix).resolve()
-    switched = before != here
+    here, before = Path(sys.prefix).resolve(), CURRENT.resolve() if CURRENT.exists() else None
+    switched, web_unit = before != here, UNITS / "agentloom-team-web.service"
+    texts = rendered(config)
+    old = {path: path.read_text(encoding="utf-8") if path.is_file() else None
+           for path in {*texts, web_unit, CADDYFILE}}
+    done, wanted = read_json(APPLIED) or {}, _wanted(config, here, env)
+    changed = [path for path, text in texts.items() if write_if_changed(path, text)]
+    changed += _site(old)
     if switched:
         _point(here)
     if not COMMAND.is_symlink() or os.readlink(COMMAND) != str(CURRENT / "bin/agentloom-team-server"):
         COMMAND.unlink(missing_ok=True)
         COMMAND.symlink_to(CURRENT / "bin/agentloom-team-server")
-    web_unit = UNITS / "agentloom-team-web.service"
     if not config.web and web_unit.is_file():
         run("systemctl", "disable", "--now", "agentloom-team-web")
         web_unit.unlink()
     run("systemctl", "daemon-reload")
     run("systemctl", "enable", "-q", *services(config), *TIMERS)
     run("systemctl", "start", *TIMERS)
+    restarted = [name for name in services(config) if done.get(name) != wanted[name]]
+    APPLIED.unlink(missing_ok=True)  # from here until everything answers, nothing is certain
     for name in services(config):
-        stale = switched or env_changed or UNITS / f"{name}.service" in changed
-        run("systemctl", "restart" if stale else "start", name)
+        run("systemctl", "restart" if name in restarted else "start", name)
 
     good = answers(config)
     if not all(good.values()):
         bad = ", ".join(n for n, ok in good.items() if not ok)
         if before is not None and switched:
+            _put_back(old)
+            if values and values != env:
+                write_env(values)
             _point(before)
-            run("systemctl", "restart", *services(config), check=False)
-            raise HostError(f"{bad} did not answer with {VERSION}; the server is back on the version before. "
-                            f"See: journalctl -u {bad.split(',')[0]} -n 50")
+            run("systemctl", "daemon-reload")
+            names = [n for n in SERVICES if old.get(UNITS / f"{n}.service") is not None]
+            run("systemctl", "enable", "-q", *names, check=False)
+            run("systemctl", "restart", *names, check=False)
+            write_if_changed(APPLIED, json.dumps(done, indent=1) + "\n", 0o600)
+            raise HostError(f"{bad} did not answer with {VERSION}; the server is back on the version before, with its "
+                            f"settings. See: journalctl -u {bad.split(',')[0]} -n 50")
         raise HostError(f"{bad} did not answer. See: journalctl -u {bad.split(',')[0]} -n 50")
-
-    line = f"import {CADDY_SITE}"
-    text = CADDYFILE.read_text(encoding="utf-8")
-    if line not in text.splitlines():
-        CADDYFILE.with_name("Caddyfile.before-agentloom-team").write_text(text, encoding="utf-8")
-        CADDYFILE.write_text(text.rstrip("\n") + f"\n\n{line}\n", encoding="utf-8")
-        changed.append(CADDYFILE)
-    if CADDY_SITE in changed or CADDYFILE in changed:
-        run("caddy", "validate", "--config", str(CADDYFILE), "--adapter", "caddyfile")
+    if done.get("caddy") != wanted["caddy"]:
         run("systemctl", "enable", "-q", "caddy")
         run("systemctl", "reload-or-restart", "caddy")
-    done = "installed" if first else "switched to" if switched else "up to date:"
-    say(f"{done} version {VERSION}" + (f", {len(changed)} file(s) written" if changed else "" if switched else ", nothing had changed"))
+    write_if_changed(APPLIED, json.dumps(wanted, indent=1) + "\n", 0o600)
+    what = "installed" if first else "switched to" if switched else "up to date:"
+    notes = [f"{len(changed)} file(s) written"] if changed else []
+    if restarted and not switched:
+        notes.append(f"{len(restarted)} service(s) restarted")
+    say(f"{what} version {VERSION}" + (f", {', '.join(notes)}" if notes else "" if switched else ", nothing had changed"))
+
+
+def _site(old: Mapping[Path, Optional[str]]) -> list[Path]:
+    """Name our site in the Caddyfile and have Caddy read it all before anything is started or switched."""
+    line, text = f"import {CADDY_SITE}", old[CADDYFILE] or ""
+    added = line not in text.splitlines()
+    if added:
+        CADDYFILE.with_name("Caddyfile.before-agentloom-team").write_text(text, encoding="utf-8")
+        CADDYFILE.write_text(text.rstrip("\n") + f"\n\n{line}\n", encoding="utf-8")
+    try:
+        run("caddy", "validate", "--config", str(CADDYFILE), "--adapter", "caddyfile")
+    except HostError as exc:
+        _put_back(old)
+        raise HostError(f"the web server does not accept the settings, so the services were left as they were. {exc}") from None
+    return [CADDYFILE] if added else []
 
 
 # --- upgrading --------------------------------------------------------------------------------------------------------------------
@@ -466,8 +525,11 @@ def check(config: TeamConfig, strangers: Callable[[], dict[str, int]]) -> list[F
     add(version == VERSION, "version", f"{version}", f"installed {version}, this command is {VERSION}")
     for name, good in answers(config, seconds=0).items():
         add(good, name, "answers", f"does not answer; see: journalctl -u {name} -n 50")
+    values = read_env()
+    wanted = _wanted(config, CURRENT.resolve(), services_env(config, values, values.get("AGENTLOOM_DB_PASSWORD", "")))
     drift = [str(p) for p, text in rendered(config).items() if not p.is_file() or p.read_text(encoding="utf-8") != text]
-    add(not drift, "settings", "applied", f"team.toml changed since the last install ({len(drift)} file(s)); run install", "warn")
+    add(not drift and read_json(APPLIED) == wanted, "settings", "applied",
+        "team.toml or a secret changed since the last install; run: agentloom-team-server install", "warn")
 
     def schema() -> None:
         from agentloom_runtime.db.migrate import status

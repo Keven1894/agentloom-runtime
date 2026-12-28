@@ -35,9 +35,18 @@ services answer and the backup is recent, and mails a problem that it sees twice
   nothing either.
 - **No secret in the settings file**, in an argument, or in a log. Tokens are stored as hashes; the page's addresses and
   search words are not logged.
+- **`install` finishes what an earlier one left.** What each service was last started with is noted (`applied.json`, digests
+  only) after everything answered, not before. So a secret set later, or a run that broke off, is applied by the next
+  `install`, whatever is already on disk. Caddy reads the new site before anything is started or switched.
+- **An upgrade changes nothing it cannot take back**: a new folder, a backup, then the `current` link. When the new version
+  does not answer, the units, the web server's site, `server.env` and the link are those of the version before. Migrations
+  only add, so that version runs on the newer schema.
+- **A restore never leaves half a state in use.** The file is first loaded into a database of its own, while everything runs.
+  If loading it into the real one breaks off, the state before is loaded again; if that fails too, the services stay stopped
+  and the message names the file to restore.
 - **A restore does not bring stopped computers back.** Tokens that were ended before the restore are ended again after it.
-- **An upgrade changes nothing it cannot take back**: a new folder, a backup, then the `current` link. Migrations only add, so
-  the version before runs on the newer schema.
+- **By words means that nothing goes out.** Without `embedding_model` the services do not get `OPENAI_API_KEY`, even when it is
+  set. `kg.words` cuts a question in any script; rare words count for more, and `min_score`, a cosine, is not applied.
 
 ## Settings
 
@@ -49,13 +58,13 @@ not pass unnoticed.
 | `[team]` | `id`, `name`, `contact` (a member's id), `timezone` |
 | `[server]` | `domain`, `tls` (`auto`, or `internal` for Caddy's own authority), `web` (`true`), `device_days` (180), `port_base` (8840) |
 | `[mail]` | `account`, `server`, `port`, `security` (`starttls`, `tls`, or `none` for a relay on this machine), `sender` |
-| `[search]` | `embedding_model`: absent means by words; a model name sends text to OpenAI |
+| `[search]` | `embedding_model`: absent means by words; a model name sends text to OpenAI. After changing it: `reindex`, which also applies the settings. Until it is done, search goes on by words |
 | `[backup]` | `copy_command`, `keep_daily` (14), `keep_weekly` (8), `keep_monthly` (12) |
 | `[[member]]` | `id`, `name`, `email` |
 
 ## Tests
 
 `tests/test_teamserver.py` runs the tools, codes and page on SQLite, and on MySQL when `AGENTLOOM_TEST_MYSQL_URL` names a
-disposable database. `tests/test_teamserver_host.py` runs backups against stand-ins for the MySQL programs, and the files,
-the hourly check and the command line. The installer itself is tested by installing: on an empty Ubuntu machine or container
-with systemd, with `tls = "internal"` and a local mail sink.
+disposable database. `tests/test_teamserver_host.py` runs backups and restores against stand-ins for the MySQL programs,
+the order of an installation on a machine made of folders, the hourly check and the command line. The installer itself is
+tested by installing: on an empty Ubuntu machine or container with systemd, with `tls = "internal"` and a local mail sink.

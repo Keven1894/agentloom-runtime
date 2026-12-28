@@ -297,6 +297,21 @@ def test_a_repeated_send_is_one_message_and_a_credential_is_refused(acme):
     assert rpc(acme, "messages/send", {"to": "example", "body": "hi"}, ana)["isError"]  # fits three people
 
 
+def test_an_exact_id_beats_part_of_a_name():
+    from agentloom_runtime.teamserver.messages import find_member
+
+    config = parse(TOML + """
+[[member]]
+id = "ana-b"
+name = "ben"
+email = "anab@example.com"
+""")
+    assert find_member(config, "ana").id == "ana" and find_member(config, "ben").id == "ben"  # somebody is called "ben", too
+    assert find_member(config, "ANAB@example.com").id == "ana-b" and find_member(config, "Cai Example").id == "cai"
+    with pytest.raises(ValueError, match="fits ana, ana-b"):
+        find_member(config, "an")
+
+
 # --- knowledge ------------------------------------------------------------------------------------------------------------
 
 
@@ -324,6 +339,23 @@ def test_search_works_by_words_without_a_provider_and_shows_only_what_may_be_rea
     assert not ok(acme, "space/assign", {"items": ["b1"], "audience": "company", "confirm": True}, ana)["success"]
     status = ok(acme, "team/status", {}, ana)
     assert status["search"] == "words" and status["last_sync"] and status["backup"]["state"] is None
+
+
+def test_changing_the_search_mode_never_looks_like_nothing_found(acme, monkeypatch):
+    """Between the new setting and ``reindex`` there are no vectors to compare the question with."""
+    from agentloom_runtime.kg import team as knowledge
+    from agentloom_runtime.memory import embedding_provider
+
+    ana, asked = register(acme, "ana"), []
+    assert sync(acme, ana, "a1")["success"]
+    monkeypatch.setattr(embedding_provider, "embed_query", lambda text, model=None: asked.append(model) or [1.0, 0.0])
+    monkeypatch.setenv("EMBEDDING_MODEL", "the-old-one")
+    object.__setattr__(acme.settings, "embedding_model", "m")
+    assert found(acme, ana) == {("ana", "a1")} and asked == ["m"]
+    conn = acme.connect()
+    knowledge.reindex(conn, "m", embed=lambda texts, model: [[1.0, 0.0] for _ in texts])
+    conn.close()
+    assert found(acme, ana, "something else entirely") == {("ana", "a1")}  # by meaning now, as this stand-in sees it
 
 
 # --- the web page ------------------------------------------------------------------------------------------------------------
@@ -413,6 +445,32 @@ def test_two_people_see_only_their_own_things(acme):
         ok(acme, "device/list", {}, token)
 
 
+def test_two_groups_of_one_name_can_both_be_shared_with(acme):
+    token, ben = register(acme, "ana"), register(acme, "ben")
+    sync(acme, token, "a1")
+    mine = ok(acme, "space/create", {"name": "Field", "members": ["cai"]}, token)["space_id"]
+    his = ok(acme, "space/create", {"name": "field", "members": ["ana"]}, ben)["space_id"]
+    ana = Browser(acme).sign_in("ana@example.com")
+    page = ana("GET", "/sharing").body
+    assert "Group: Field (made by ana)" in page and "Group: field (made by ben)" in page
+    for group in (mine, his):
+        assert f'value="group:{group}"' in page
+        assert ana("POST", "/share", item="a1", audience=f"group:{group}", yes="1").to == "/sharing"
+    page = ana("GET", "/sharing").body
+    assert page.count("Take back") == 2 and "group:Field (made by ana)" in page
+    assert ana("POST", "/unshare", item="a1", audience=f"group:{mine}").to == "/sharing"
+    assert ana("GET", "/sharing").body.count("Take back") == 1
+
+
+def test_a_refused_reply_keeps_what_was_typed(acme):
+    token = register(acme, "ben")
+    mid = ok(acme, "messages/send", {"to": "ana", "body": "hello"}, token)["message_id"]
+    ana, secret = Browser(acme).sign_in("ana@example.com"), "sk-" + "a1B2" * 8
+    refused = ana("POST", "/reply", id=mid, body=f"a long answer, key {secret}", done="1", key="")
+    assert refused.status == 400 and f"a long answer, key {secret}</textarea>" in refused.body and " checked>" in refused.body
+    assert " checked>" not in ana("GET", f"/thread?id={mid}").body
+
+
 def test_a_change_from_another_site_is_refused_and_the_headers_are_strict(acme):
     from http.server import ThreadingHTTPServer
 
@@ -440,6 +498,23 @@ def test_a_change_from_another_site_is_refused_and_the_headers_are_strict(acme):
         answer = opener.open(base + "/login")
         assert "default-src 'none'" in answer.headers["Content-Security-Policy"]
         assert answer.headers["Cache-Control"] == "no-store" and "<script" not in answer.read().decode()
+
+        jar = "; ".join(f"{k}={v}" for k, v in Browser(acme).sign_in("ana@example.com").jar.items())
+
+        def send(text):
+            from urllib.parse import urlencode
+            request = urllib.request.Request(base + "/send", data=urlencode({"to": "ben", "body": text, "key": ""}).encode(),
+                                             headers={"Origin": "https://team.example.com", "Cookie": jar})
+            try:
+                return opener.open(request).status, ""
+            except urllib.error.HTTPError as exc:
+                return exc.code, exc.read().decode()
+
+        assert send("长" * 20_000)[0] == 303  # as long as a message may be, in any language
+        status, page = send("长" * 20_001)
+        assert status == 400 and "longer than 20000" in page and "长长长" in page
+        status, page = send("x" * 1_000_000)
+        assert status == 413 and "at most 20,000 characters" in page
     finally:
         server.shutdown()
         server.server_close()
@@ -526,10 +601,59 @@ def test_an_id_is_not_quietly_given_to_somebody_else(acme, path, monkeypatch, ca
     with pytest.raises(Unauthorized):
         rpc(acme, "messages/check", {}, cai)
     add = ["member", "add", "cai", "--name", "Cara Other", "--email", "cara@example.com"]
-    assert cli.main(add) == 2 and "Choose another id" in capsys.readouterr().err
+    assert cli.main(add) == 2 and "has messages under this id" in " ".join(capsys.readouterr().err.split())
     assert Live(path)().member("cai") is None
     assert cli.main([*add, "--same-person"]) == 0
     assert cli.main(["member", "add", "dee", "--name", "Dee", "--email", "dee@example.com"]) == 0
+
+    # Ben was taken out by hand, without `member remove`: his computer and his knowledge are still there
+    sync(acme, register(acme, "ben"), "b1")
+    path.write_text(settings.without_member(path.read_text(), "ben"))
+    assert cli.main(["member", "add", "ben", "--name", "Ben Other", "--email", "other@example.com"]) == 2
+    said = capsys.readouterr().err
+    assert "signed in" in said and "knowledge" in said and "messages" not in said
+    assert cli.main(["member", "remove", "ben"]) == 0 and "1 piece(s) of knowledge" in capsys.readouterr().out
+    assert cli.main(["member", "add", "ben", "--name", "Ben Other", "--email", "other@example.com"]) == 0
+
+
+def test_a_mistyped_name_is_not_reported_as_done(acme, path, monkeypatch, capsys):
+    from agentloom_runtime.teamserver import cli, host
+
+    conn = acme.connect()
+    apply_migrations("session", conn=conn)
+    conn.close()
+    monkeypatch.setenv(settings.PATH_ENV, str(path))
+    monkeypatch.setattr(cli, "_team", lambda config: acme)
+    monkeypatch.setattr(host, "installed_version", lambda: "0.13.0")
+    register(acme, "ben", "laptop"), register(acme, "ben", "phone")
+    ben = Browser(acme).sign_in("ben@example.com", stay="1")
+    for wrong in (["remove", "bem"], ["revoke", "bem"], ["revoke", "ben", "labtop"]):
+        assert cli.main(["member", *wrong]) == 2
+        assert "there are: " in capsys.readouterr().err
+    assert len(acme.devices.of("ben")) == 2 and ben("GET", "/").status == 200
+    assert cli.main(["member", "revoke", "ben", "laptop"]) == 0 and "web page stays signed in" in capsys.readouterr().out
+    assert [d["device"] for d in acme.devices.of("ben")] == ["phone"] and ben("GET", "/").status == 200
+    assert cli.main(["member", "revoke", "ben"]) == 0
+    assert "stopped: phone; 1 browser(s) signed out" in capsys.readouterr().out
+    assert not acme.devices.of("ben") and ben("GET", "/").to == "/login"
+
+
+def test_code_requests_at_the_same_moment_are_counted_too(acme):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from agentloom_runtime.teamserver.codes import PER_MEMBER_NETWORK
+
+    if acme.connect().dialect != "mysql":
+        pytest.skip("SQLite takes one writer at a time")
+
+    def ask(n):
+        try:
+            return acme.codes.start("device", "ana", f"pc-{n}", "203.0.113.0/24", known=True)
+        except CodeError:
+            return None
+
+    with ThreadPoolExecutor(12) as pool:
+        assert sum(x is not None for x in pool.map(ask, range(24))) == PER_MEMBER_NETWORK
 
 
 def test_everybody_at_once(acme, db):  # noqa: F811

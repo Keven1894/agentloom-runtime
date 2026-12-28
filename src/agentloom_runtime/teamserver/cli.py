@@ -9,7 +9,7 @@
     agentloom-team-server member list | add ID --name N --email E | remove ID | revoke ID [DEVICE]
     agentloom-team-server backup | restore-test | restore FILE --yes
     agentloom-team-server upgrade VERSION           backs up first; goes back if the new version does not answer
-    agentloom-team-server reindex                   after changing [search] embedding_model
+    agentloom-team-server reindex                   after changing [search] embedding_model; also applies the settings
 
 Members register their own computers; no token is ever handed over by an administrator.
 """
@@ -23,6 +23,7 @@ import sys
 from pathlib import Path
 from typing import Any, Optional, Sequence
 
+from agentloom_runtime.kg import spaces
 from agentloom_runtime.kg import team as knowledge
 from agentloom_runtime.teamserver import backup as backups
 from agentloom_runtime.teamserver import config as settings
@@ -107,14 +108,30 @@ def cmd_test_mail(a: argparse.Namespace) -> int:
     return 0
 
 
-def _left_behind(config: TeamConfig, member_id: str) -> bool:
-    conn = _team(config).connect()
+def _on_record(config: TeamConfig, member_id: str) -> dict[str, int]:
+    """What the server holds under this id. The last two stay when a member leaves."""
+    counted = {
+        "computers and browsers signed in": (("SELECT COUNT(*) AS n FROM team_web_sessions WHERE member = ?", 1),),
+        "knowledge": ((f"SELECT COUNT(*) AS n FROM {knowledge.TEAM_TABLE} WHERE instance_id = ?", 1),
+                      (f"SELECT COUNT(*) AS n FROM {knowledge.STATE_TABLE} WHERE instance_id = ?", 1)),
+        "shares and groups": (
+            (f"SELECT COUNT(*) AS n FROM {spaces.LABEL_TABLE} WHERE owner_instance = ? OR (audience_kind = 'person' AND audience_id = ?)", 2),
+            (f"SELECT COUNT(*) AS n FROM {spaces.MEMBER_TABLE} WHERE member_instance = ?", 1)),
+        "messages": (("SELECT COUNT(*) AS n FROM messages WHERE reporter = ? OR recipient = ?", 2),),
+        "work sessions": (("SELECT COUNT(*) AS n FROM agent_sessions WHERE agent_id = ?", 1),),
+    }
+    server = _team(config)
+    conn = server.connect()
     try:
-        return any(conn.execute(sql, [member_id] * sql.count("?")).fetchone() for sql in (
-            "SELECT id FROM messages WHERE reporter = ? OR recipient = ? LIMIT 1",
-            "SELECT session_id FROM agent_sessions WHERE agent_id = ? LIMIT 1"))
+        out = {what: sum(int(conn.execute(sql, [member_id] * times).fetchone()["n"]) for sql, times in queries)
+               for what, queries in counted.items()}
     finally:
         conn.close()
+    out["computers and browsers signed in"] += sum(len(d["token_ids"]) for d in server.devices.of(member_id))
+    return {what: n for what, n in out.items() if n}
+
+
+STAYS = {"messages", "work sessions"}
 
 
 def cmd_member(a: argparse.Namespace) -> int:
@@ -127,37 +144,58 @@ def cmd_member(a: argparse.Namespace) -> int:
             print(f"{m.id:<20} {m.name:<28} {m.email:<36} {names}")
         return 0
     if a.what == "add":
-        if not a.same_person and config.member(a.id) is None and host.installed_version() and _left_behind(config, a.id):
-            raise ConfigError(f"{a.id} was a member before, and their messages and work sessions are still here; whoever has "
-                              "this id can read them. The same person coming back? Add --same-person. Somebody else? "
+        found = {} if a.same_person or config.member(a.id) or not host.installed_version() else _on_record(config, a.id)
+        if found:
+            raise ConfigError(f"{a.id} was a member before: the server still has {', '.join(found)} under this id, and whoever "
+                              "has the id gets them. The same person coming back? Add --same-person. Somebody else? "
                               "Choose another id")
         _replace(path, settings.with_member(path.read_text(encoding="utf-8"), Member(a.id, a.name.strip(), a.email.strip())))
         print(f"{a.id} is a member now and can sign in at {config.url}. On {a.name}'s computer:\n"
               f"  1. no agent there yet? agentloom init . --name {a.id} --team-of {config.id} --service-url {config.url}\n"
               f"  2. in the agent's folder: python3 scripts/enroll_device.py --device <a short name for the computer>")
         return 0
+    if config.member(a.id) is None and not _on_record(config, a.id).keys() - STAYS:
+        raise ConfigError(f"there is no member {a.id}; there are: {', '.join(m.id for m in config.members)}")
+    server = _team(config)
     if a.what == "revoke":
-        n = _team(config).devices.revoke(a.id, a.device)
-        print(f"ended {n} token(s) of {a.id}" + (f" on {a.device}" if a.device else " on every computer"))
+        has = [d["device"] for d in server.devices.of(a.id)]
+        if a.device and a.device not in has:
+            raise ConfigError(f"{a.id} has no computer {a.device}; there are: {', '.join(has) or 'none'}")
+        server.devices.revoke(a.id, a.device)
+        browsers = 0 if a.device else _sign_out(server, a.id)
+        print(f"stopped: {a.device or ', '.join(has) or 'no computer was registered'}"
+              + ("" if a.device else f"; {browsers} browser(s) signed out of the web page")
+              + ("\nThe web page stays signed in; to end that too: member revoke " + a.id if a.device else ""))
         return 0
     text = path.read_text(encoding="utf-8")
-    changed = settings.without_member(text, a.id) if config.member(a.id) else None  # checked before anything is written
-    if changed:
-        _replace(path, changed)
+    if config.member(a.id):
+        _replace(path, settings.without_member(text, a.id))  # refuses before anything is written
         config = settings.load(path)
-    server = _team(config)
-    tokens = server.devices.revoke(a.id)
+        server = _team(config)
+    tokens, browsers = server.devices.revoke(a.id), _sign_out(server, a.id)
     conn = server.connect()
     try:
-        rows = knowledge.remove_instance(conn, a.id)
-        conn.execute("DELETE FROM team_web_sessions WHERE member = ?", [a.id])
-        conn.commit()
+        rows = knowledge.remove_instance(conn, a.id)["rows_deleted"]
     finally:
         conn.close()
     labels = server.spaces.forget(a.id, actor=config.id)
-    print(f"{a.id} is out: {tokens} token(s) ended, knowledge and shares removed ({rows}, {labels}). Their messages stay in "
-          "their colleagues' threads, and their work sessions stay in the database, readable by nobody.")
+    print(f"{a.id} is out. Ended: {tokens} token(s) and {browsers} browser(s). Removed: {rows} piece(s) of knowledge, "
+          f"{labels['labels_deleted']} share(s), {labels['spaces_deleted']} group(s). Their messages stay in their colleagues' "
+          "threads, and their work sessions stay in the database, readable by nobody.")
     return 0
+
+
+def _sign_out(server: Any, member_id: str) -> int:
+    """End a member's sessions on the web page."""
+    conn = server.connect()
+    try:
+        n = conn.execute("SELECT COUNT(*) AS n FROM team_web_sessions WHERE member = ? AND revoked_at IS NULL",
+                         [member_id]).fetchone()["n"]
+        conn.execute("DELETE FROM team_web_sessions WHERE member = ?", [member_id])
+        conn.commit()
+        return int(n)
+    finally:
+        conn.close()
 
 
 def cmd_backup(a: argparse.Namespace) -> int:
@@ -185,17 +223,21 @@ def cmd_restore(a: argparse.Namespace) -> int:
               + ("The present state is NOT kept. " if a.discard_present else "A backup of the present state is made first. ")
               + "Nothing has changed yet; run it again with --yes.")
         return 1
-    names = host.services(config)
-    host.run("systemctl", "stop", *names)
+    print(f"loading {path.name} into a database of its own first ...")
+    backups.try_load(path)  # while everything still runs: a file that does not load changes nothing
+    names, whole, kept = host.services(config), True, None
     try:
-        ended, kept = ({}, None) if a.discard_present else (backups.ended_tokens(work.database), work.dump())
-        backups.mysql(f"DROP DATABASE IF EXISTS {work.database}; CREATE DATABASE {work.database} "
-                      "CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci")
-        backups.load(path, work.database)
-        host.apply_pending()  # the file may be from an earlier version
-        backups.end_tokens(work.database, ended)
+        host.run("systemctl", "stop", *names)
+        ended = {} if a.discard_present else backups.ended_tokens(work.database)
+        kept = None if a.discard_present else work.dump()
+        try:
+            backups.replace(work.database, path, host.apply_pending, ended, kept)
+        except backups.HalfRestored:
+            whole = False
+            raise
     finally:
-        host.run("systemctl", "start", *names)
+        if whole:
+            host.run("systemctl", "start", *names)
     print(f"restored {path.name}; "
           + (f"the state before is in {kept.name}\nComputers stopped since then stay stopped." if kept else
              "the state before was not kept.\nCOMPUTERS STOPPED SINCE THEN WORK AGAIN: look at `member list` and stop them "
@@ -221,16 +263,21 @@ def cmd_watch(a: argparse.Namespace) -> int:
 
 def cmd_reindex(a: argparse.Namespace) -> int:
     config = settings.load()
+    by_words = config.embedding_model == knowledge.KEYWORDS
+    if not by_words and not host.read_env().get(host.MODEL_KEY):
+        raise ConfigError(f"search by meaning needs a key; run: agentloom-team-server set-secret {host.MODEL_KEY}")
+    host.install(config)  # the services search with the new setting; by words until the rows have their vectors
     host.use_env()
     from agentloom_runtime.db import connect
 
     conn = connect()
     try:
         n = knowledge.reindex(conn, config.embedding_model)
+    except Exception as exc:  # noqa: BLE001 - the provider's own errors: a wrong key, no credit, no network
+        raise ConfigError(f"nothing was indexed, and search goes on by words. {type(exc).__name__}: {str(exc)[:300]}") from None
     finally:
         conn.close()
-    host.run("systemctl", "restart", *host.services(config))
-    print(f"{n} item(s) indexed for search by " + ("words" if config.embedding_model == knowledge.KEYWORDS else "meaning"))
+    print(f"{n} item(s) indexed for search by " + ("words" if by_words else "meaning"))
     return 0
 
 

@@ -32,13 +32,14 @@ from agentloom_runtime.teamserver import pages
 from agentloom_runtime.teamserver.app import Team, member_principal
 from agentloom_runtime.teamserver.codes import SECONDS, CodeError, network_of
 from agentloom_runtime.teamserver.config import Live, Member
+from agentloom_runtime.teamserver.messages import MAX_BODY
 
 TABLE = "team_web_sessions"
 KIND = "web"
 COOKIE, PENDING = "__Host-team", "__Host-team-code"
 IDLE, ABSOLUTE = 2 * 3600, 12 * 3600   # a computer someone else may use
 OWN_PHONE = 30 * 86400                 # "this is my own phone"
-MAX_FORM = 80_000
+MAX_FORM = 12 * MAX_BODY + 10_000      # a character can take twelve bytes in a form
 _BROWSERS = ("iPhone", "iPad", "Android", "Macintosh", "Windows", "Linux")
 
 
@@ -255,7 +256,8 @@ class Web:
                           status="resolved" if form.get("done") == "1" else "", idempotency_key=form.get("key", ""))
             except (ValueError, PermissionError) as exc:
                 return self._problem(member, str(thread["title"]), "/messages",
-                                     pages.thread(thread, form.get("key", ""), zone, str(exc)))
+                                     pages.thread(thread, form.get("key", ""), zone, str(exc), form.get("body", ""),
+                                                  form.get("done") == "1"))
             return go(pages.link("/thread", id=thread["id"]))
         if path in ("/share", "/unshare"):
             item, audience = form.get("item", ""), form.get("audience", "")
@@ -317,10 +319,16 @@ def make_handler(web: Web):
             try:
                 form: dict[str, str] = {}
                 if method == "POST":
-                    length = int(self.headers.get("Content-Length") or 0)
+                    length = max(0, int(self.headers.get("Content-Length") or 0))
                     if length > MAX_FORM:
                         self.close_connection = True
-                        return self._answer(Reply(413, "Too long"))
+                        for _ in range(min(length, 20 * MAX_FORM) // 65536 + 1):  # read on, or the browser never sees the answer
+                            if not self.rfile.read(min(length, 65536)):
+                                break
+                            length -= min(length, 65536)
+                        return self._answer(Reply(413, pages.page("Too long", f"<p>A message has at most {MAX_BODY:,} characters. "
+                                                                  "Go back: your text should still be there.</p>",
+                                                                  team=web.team.config().name)))
                     body = self.rfile.read(length).decode("utf-8", "replace")
                     if self.headers.get("Origin") != web.team.config().url:
                         return self._answer(Reply(403, "This form was not sent from this site."))

@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.13.0 — 2026-12-27
+## 0.13.0 — 2026-12-28
 
 ### Added
 - **`agentloom-team-server`: a team's server on an empty Ubuntu 24.04 machine**, new package `agentloom_runtime.teamserver`,
@@ -17,8 +17,9 @@
   had only the command.
 - **A web page for the phone**: sign in with an emailed code; search, messages, sharing, computers. No script, nothing loaded
   from elsewhere.
-- **Search by words** (`embedding_model = "keywords"`): a team store that needs no provider and sends no text out.
-  `kg.team.reindex` changes between words and an embedding model.
+- **Search by words** (`embedding_model = "keywords"`, `kg.words`): a team store that needs no provider and sends no text out.
+  A question is cut into words in any script, and rare words count for more. `kg.team.reindex` changes between words and an
+  embedding model; until it has run, `search_team` with `spaces` goes on by words instead of finding nothing.
 - Migrations `031_team_server.sql` and `0009_team_server.sql`, group `server`.
 - `service.mcp_http.client_address`: the caller's address behind a proxy on the same machine.
 - `db.dialect.retry_deadlock`: run a transaction again when MySQL ended it to break a deadlock.
@@ -26,12 +27,18 @@
 ### Changed
 - **`agentloom-session resume` in an empty lane names the lanes where the same person worked in this repository**, with the
   next action of the newest and the command that continues it. With one lane per computer, a new computer used to say "No
-  previous session found". The MCP tool `session_get_checkpoint` does the same. `--json` still prints `null`.
+  previous session found". The MCP tool `session_get_checkpoint` does the same. `--json` still prints `null`. Work saved
+  under another operator, such as another computer's login name, is found too, and the text says how to use one name.
+- `search_team` embeds the question with the team's own `embedding_model`, the one its rows were embedded with, instead of
+  the process's `EMBEDDING_MODEL`. A deployment where both are the same sees no difference.
+- `Spaces.overview` names the group's id (`audience_id`) with each share: two groups may have one name.
 - `agentloom-team` and `agentloom-session` say what to do when a computer's access was stopped or is over.
 
 ### Fixed
 - **Two people who write at the same moment no longer get "Deadlock found".** `run_mutation` (messages, tasks) and `Spaces`
   (shares, groups) repeat the transaction, as MySQL asks callers to.
+- The release scanner exempts reserved example addresses (`example.com`, `.net`, `.org`) by themselves, not the whole line
+  they stand on.
 
 ## 0.12.0 — 2026-12-26
 

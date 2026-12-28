@@ -17,6 +17,7 @@ from typing import Any, Callable, Optional
 from agentloom_runtime.db import dialect
 
 TABLE = "team_codes"
+LOCK = "agentloom_team_codes"
 SECONDS = 15 * 60
 TRIES = 5
 PER_NETWORK = 10          # requests from one network in 15 minutes
@@ -52,9 +53,13 @@ class Codes:
         """``(code id, code)``. The caller mails the code, and only when ``known``."""
         now, name = int(self._now()), name.strip().lower()[:191]
         conn = self._connect()
+        mysql = dialect.of(conn) != dialect.SQLITE
         try:
-            if dialect.of(conn) == dialect.SQLITE:
+            # One at a time: requests that count together would each see room for one more.
+            if not mysql:
                 conn.execute("BEGIN IMMEDIATE")
+            elif not conn.execute("SELECT GET_LOCK(?, 10) AS got", [LOCK]).fetchone()["got"]:
+                raise CodeError("the server is busy; try again in a minute")
 
             def count(where: str, params: list[Any]) -> int:
                 return int(conn.execute(f"SELECT COUNT(*) AS n FROM {TABLE} WHERE {where}", params).fetchone()["n"])
@@ -69,11 +74,15 @@ class Codes:
                          "attempts, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?)",
                          [code_id, kind, name, subject, _digest(code_id, code), network, int(known), now, now + SECONDS])
             conn.commit()
-            self._prune(conn, now)
-            return code_id, code
         except BaseException:
             conn.rollback()
+            conn.close()  # which also gives the lock back
             raise
+        try:
+            if mysql:
+                conn.execute("SELECT RELEASE_LOCK(?) AS gone", [LOCK]).fetchone()
+            self._prune(conn, now)
+            return code_id, code
         finally:
             conn.close()
 

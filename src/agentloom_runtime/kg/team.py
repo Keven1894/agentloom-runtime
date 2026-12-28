@@ -31,8 +31,9 @@ Reading (``search_team``)
     it is shared.
 
     A team without an embedding provider sets ``embedding_model`` to ``KEYWORDS``: rows are stored
-    without vectors and matched by their words. With ``spaces``, words also stand in for one search
-    whose query could not be embedded, so a provider outage does not look like "nothing found".
+    without vectors and matched by their words (``kg.words``). With ``spaces``, words also stand in for
+    a search whose query could not be embedded, and for every search until ``reindex`` has given the
+    rows their vectors, so neither looks like "nothing found".
 """
 
 from __future__ import annotations
@@ -51,6 +52,7 @@ from typing import TYPE_CHECKING, Any, Callable, Iterable, Iterator, Mapping, Op
 import numpy as np
 
 from agentloom_runtime.db import dialect as sql_dialect
+from agentloom_runtime.kg import words
 from agentloom_runtime.memory import embedding_sync
 from agentloom_runtime.memory.partition import VISIBILITY_ORDER
 
@@ -401,21 +403,32 @@ def reindex(conn: Any, model: str, *, embed: Optional[Callable[..., list[list[fl
     """Move every stored row to another ``embedding_model`` (``KEYWORDS``: no vectors), all or nothing.
 
     ``sync_instance`` refuses to mix models in one table; this is how a team changes its mind. Returns the
-    number of rows changed. With a model, their text is sent to the embedding provider.
+    number of rows changed. With a model, their text is sent to the embedding provider. The rows are locked
+    only while they are written: what a sync changed in the meantime is embedded again first.
     """
-    rows = conn.execute(f"SELECT id, content FROM {TEAM_TABLE} WHERE embedding_model <> ? ORDER BY id", [model]).fetchall()
-    vectors: list[Any] = [None] * len(rows)
-    if rows and model != KEYWORDS:
-        if embed is None:
-            from agentloom_runtime.memory.embedding_provider import embed_texts as embed
-        vectors = [json.dumps(v) for v in embed([r["content"] for r in rows], model=model)]
-        if len(vectors) != len(rows):
-            raise RuntimeError(f"the embedding provider returned {len(vectors)} vectors for {len(rows)} rows")
-    now = datetime.now().isoformat()
+    if embed is None and model != KEYWORDS:
+        from agentloom_runtime.memory.embedding_provider import embed_texts as embed
+    sqlite = sql_dialect.of(conn) == sql_dialect.SQLITE
+    vectors: dict[str, str] = {}  # by content hash
     try:
-        for row, vector in zip(rows, vectors):
+        while True:
+            conn.rollback()
+            if sqlite:
+                conn.execute("BEGIN IMMEDIATE")
+            rows = conn.execute(f"SELECT id, content, content_hash FROM {TEAM_TABLE} WHERE embedding_model <> ? "
+                                f"ORDER BY id{'' if sqlite else ' FOR UPDATE'}", [model]).fetchall()
+            missing = {r["content_hash"]: r["content"] for r in rows if r["content_hash"] not in vectors}
+            if model == KEYWORDS or not missing:
+                break
+            conn.rollback()
+            got = embed(list(missing.values()), model=model)
+            if len(got) != len(missing):
+                raise RuntimeError(f"the embedding provider returned {len(got)} vectors for {len(missing)} texts")
+            vectors.update(zip(missing, (json.dumps(v) for v in got)))
+        now = datetime.now().isoformat()
+        for row in rows:
             conn.execute(f"UPDATE {TEAM_TABLE} SET embedding = ?, embedding_model = ?, updated_at = ? WHERE id = ?",
-                         [vector, model, now, row["id"]])
+                         [vectors.get(row["content_hash"]), model, now, row["id"]])
         conn.execute(f"UPDATE {STATE_TABLE} SET embedding_model = ?", [model])
         conn.commit()
     except Exception:
@@ -663,6 +676,8 @@ class TeamIndex:
         self._matrix = np.zeros((0, 0), dtype=np.float32)
         self._meta: list[dict[str, Any]] = []
         self._rows: list[dict[str, Any]] = []  # every row, also those without a vector
+        self._texts: Optional[list[tuple[str, str]]] = None  # (id, folded text) of every row, made when first needed
+        self._models: frozenset[str] = frozenset()
 
     def _load(self, conn: Any) -> None:
         mark = conn.execute(f"SELECT COUNT(*) AS n, MAX(updated_at) AS m FROM {TEAM_TABLE}").fetchone()
@@ -670,8 +685,8 @@ class TeamIndex:
         if watermark == self._watermark:
             return
         rows = conn.execute(f"SELECT id, instance_id, chunk_id, source_file, node_id, node_type, topic, content, "
-                            f"embedding FROM {TEAM_TABLE}").fetchall()
-        vectors, meta, every = [], [], []
+                            f"embedding, embedding_model FROM {TEAM_TABLE}").fetchall()
+        vectors, meta, every, models = [], [], [], set()
         for r in rows:
             item = {k: r[k] for k in ("id", "instance_id", "chunk_id", "source_file", "node_id", "node_type",
                                       "topic", "content")}
@@ -682,12 +697,24 @@ class TeamIndex:
             if vec:
                 vectors.append(vec)
                 meta.append(item)
+                models.add(r["embedding_model"])
         if vectors:
             matrix = np.array(vectors, dtype=np.float32)
             matrix /= np.linalg.norm(matrix, axis=1, keepdims=True) + 1e-9
         else:
             matrix = np.zeros((0, 0), dtype=np.float32)
         self._matrix, self._meta, self._rows, self._watermark = matrix, meta, every, watermark
+        self._texts, self._models = None, frozenset(models)
+
+    def holds(self, model: str) -> bool:
+        """Whether the rows have vectors that a query embedded with ``model`` can be compared with."""
+        with self._lock:
+            conn = self._connect()
+            try:
+                self._load(conn)
+            finally:
+                conn.close()
+            return self._models == {model}
 
     def search(self, query_vec: Sequence[float], *, instances: Optional[Iterable[str]] = None,
                allow: Optional[Callable[[Mapping[str, Any]], bool]] = None, limit: int = 10) -> list[dict[str, Any]]:
@@ -721,21 +748,19 @@ class TeamIndex:
 
     def search_words(self, query: str, *, allow: Callable[[Mapping[str, Any]], bool],
                      limit: int = 10) -> list[dict[str, Any]]:
-        """Rows that contain the query's words; the score is the share of its words found. No text leaves
-        the process."""
-        from agentloom_runtime.session.index import lexical_rank
-
+        """Rows that contain the query's words, best first (``kg.words``). No text leaves the process."""
         with self._lock:
             conn = self._connect()
             try:
                 self._load(conn)
             finally:
                 conn.close()
-            rows = {str(m["id"]): m for m in self._rows}
-        ranked = lexical_rank(query, [(key, f"{m['topic'] or ''}\n{m['content'] or ''}") for key, m in rows.items()
-                                      if allow(m)])
+            if self._texts is None:
+                self._texts = [(str(m["id"]), words.fold(f"{m['topic'] or ''}\n{m['content'] or ''}")) for m in self._rows]
+            every, texts = self._rows, self._texts
+        rows = {str(m["id"]): m for m in every if allow(m)}
         return [{**rows[key], "score": score, "store": "l1.team", "search_mode": "keyword"}
-                for key, score in ranked[:limit]]
+                for key, score in words.rank(query, (x for x in texts if x[0] in rows))[:limit]]
 
 
 @dataclass(frozen=True)
@@ -772,10 +797,10 @@ def search_team(
         def embed(text: str) -> Optional[list[float]]:
             return None
     if embed is None:
-        from agentloom_runtime.memory.embedding_provider import embed_query, get_embedding_model
+        from agentloom_runtime.memory.embedding_provider import embed_query
 
         def embed(text: str) -> Optional[list[float]]:
-            return embed_query(text, model=get_embedding_model())
+            return embed_query(text, model=settings.embedding_model)  # the model the rows were embedded with
     if owner_search is None:
         from agentloom_runtime.kg.retrieval import search_kg as owner_search
 
@@ -787,7 +812,7 @@ def search_team(
         def allow(m: Mapping[str, Any]) -> bool:
             return m["instance_id"] == view.instance or (m["instance_id"], "kg_node", m["node_id"]) in visible
 
-        team_hits = (index.search(vec, limit=top_k, allow=allow) if vec
+        team_hits = (index.search(vec, limit=top_k, allow=allow) if vec and index.holds(settings.embedding_model)
                      else index.search_words(query, limit=top_k, allow=allow))
     else:
         team_hits = index.search(vec, instances=None if view.owner else {view.instance}, limit=top_k) if vec else []
@@ -808,8 +833,8 @@ def search_team(
         item = {**hit, "instance_id": settings.owner_instance, "store": "l1.kg"}
         merged[(item["instance_id"], str(item.get("id")))] = item
     for hit in team_hits:
-        if hit["score"] < min_score:
-            continue
+        if hit["score"] < min_score and hit.get("search_mode") != "keyword":
+            continue  # ``min_score`` is a cosine; words have their own cut
         merged[(hit["instance_id"], str(hit["id"]))] = hit
     ranked = sorted(merged.values(), key=lambda h: h.get("score") or 0.0, reverse=True)[:top_k]
     if spaces is not None:

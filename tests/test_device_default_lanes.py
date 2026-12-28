@@ -279,3 +279,19 @@ def test_a_new_computer_is_told_where_the_work_stopped(env_service, monkeypatch,
 
     assert cli.main(["resume", *who, "--lane", "dev/laptop"]) == 0
     assert "Order the adapter" in capsys.readouterr().out
+
+
+def test_work_saved_under_the_computers_user_name_is_found_too(env_service, monkeypatch, capsys, tmp_path):
+    """Without AGENTLOOM_OPERATOR_ID the operator is the login name, which differs between computers."""
+    who = ["--agent", "owner", "--workspace", "example.invalid/repo", "--path", str(tmp_path)]
+    monkeypatch.setenv("AGENTLOOM_SESSION_URL", env_service.url)
+    monkeypatch.setenv("AGENTLOOM_SESSION_TOKEN", env_service.tokens.issue("owner", note="device:laptop")[0])
+    assert cli.main(["checkpoint", *who, "--operator", "ana.example", "--next", "Order the adapter", "--no-archive", "--no-vcs"]) == 0
+    monkeypatch.setenv("AGENTLOOM_SESSION_TOKEN", env_service.tokens.issue("owner", note="device:desktop")[0])
+    capsys.readouterr()
+    assert cli.main(["resume", *who, "--operator", "ana"]) == 0
+    said = capsys.readouterr().out
+    assert "Order the adapter" in said and "AGENTLOOM_OPERATOR_ID=ana.example" in said
+    assert "resume --lane dev/laptop --operator ana.example" in said
+    assert cli.main(["resume", *who, "--lane", "dev/laptop", "--operator", "ana.example"]) == 0
+    assert "Order the adapter" in capsys.readouterr().out
