@@ -77,8 +77,9 @@ not pass unnoticed.
 ## Tests
 
 `tests/test_teamserver.py` runs the tools, codes and page on SQLite, and on MySQL when `AGENTLOOM_TEST_MYSQL_URL` names a
-disposable database. `tests/test_teamserver_host.py` runs backups and restores against stand-ins for the MySQL programs,
-the order of an installation on a machine made of folders, the hourly check and the command line.
+disposable database, which every test file empties first. `tests/test_teamserver_host.py` runs backups and restores against
+stand-ins for the MySQL programs, the order of an installation on a machine made of folders, the hourly check and the command
+line.
 
 `tests/from_zero/run.sh` tests the installer by installing: on an empty Ubuntu 24.04 and 26.04 (containers with systemd), by the steps
 of the manual, with the committed code. It then gets a certificate from a local ACME authority, lets two members register and

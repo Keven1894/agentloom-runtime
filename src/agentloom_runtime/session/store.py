@@ -876,20 +876,19 @@ def stopping_points(agent_id: str, limit: int = 20) -> list[ResumePack]:
     A lane's open session speaks for it, else the one parked last, which is what ``resume`` would continue. Open
     lanes come first, then the newest. Closed sessions are over and left out. Reading this marks no computer as active.
     """
+    first = "CASE status WHEN 'open' THEN 0 ELSE 1 END, updated_at DESC, session_id"
     conn = connect()
     try:
+        # To the database "Prices" and "prices" are one lane, as they are to ``resume``. "Ana" and "ana" may be two people: HEX.
         rows = conn.execute(
-            f"SELECT {_SESSION_COLUMNS} FROM agent_sessions WHERE agent_id = ? AND status IN ('open', 'parked') "
-            "ORDER BY CASE status WHEN 'open' THEN 0 ELSE 1 END, updated_at DESC, session_id LIMIT 500",
-            [agent_id],
+            f"SELECT {_SESSION_COLUMNS} FROM (SELECT {_SESSION_COLUMNS}, ROW_NUMBER() OVER "
+            f"(PARTITION BY operator_id, workspace_key, lane ORDER BY {first}) AS place FROM agent_sessions "
+            "WHERE agent_id = ? AND HEX(agent_id) = ? AND status IN ('open', 'parked')) AS lanes "
+            f"WHERE place = 1 ORDER BY {first} LIMIT ?",
+            [agent_id, agent_id.encode().hex().upper(), int(limit)],
         ).fetchall()
-        lanes: dict[tuple[str, str, str], SessionRecord] = {}
-        for row in rows:
-            if row["agent_id"] == agent_id:  # to MySQL "Ana" and "ana" are one name
-                record = SessionRecord.from_row(row)
-                lanes.setdefault((record.operator_id, record.workspace_key, record.lane), record)
         return [ResumePack(record, next(iter(_checkpoints_with_origin(conn, record, 1)), None))
-                for record in list(lanes.values())[:int(limit)]]
+                for record in map(SessionRecord.from_row, rows)]
     finally:
         conn.close()
 

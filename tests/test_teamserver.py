@@ -6,6 +6,7 @@ database.
 
 from __future__ import annotations
 
+import html
 import json
 import os
 import re
@@ -15,6 +16,7 @@ import urllib.error
 import urllib.request
 import uuid
 from datetime import datetime
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -641,12 +643,9 @@ def test_mail_errors_do_not_quote_the_login(monkeypatch):
 
 
 def test_every_time_on_the_page_is_in_the_teams_zone():
-    from zoneinfo import ZoneInfo
-
-    from agentloom_runtime.teamserver import pages
-
     moment, zone = datetime(2026, 7, 1, 23, 30), ZoneInfo("Asia/Tokyo")  # what a database gives: this machine's zone
     assert pages.when(moment, zone) == pages.when(str(moment), zone) == pages.when(moment.timestamp(), zone)
+    assert pages.when("2026-07-01T23:30:00.123456+00:00", zone) == pages.when("2026-07-01T23:30:00Z", zone) == "Jul 02, 2026 08:30"
     assert pages.when(None, zone) == "never"
 
 
@@ -814,20 +813,22 @@ def test_the_phone_lists_names_that_differ_only_in_capitals(acme):
 
 # --- where work stopped ------------------------------------------------------------------------------------------------------
 
+FRIDAY = "2026-03-06T23:00:00+00:00"  # when the work stopped; the server hears of it later
 
-def save(who, lane, text, title=None, token=None, late=False, **more):
+
+def save(who, lane, text, title=None, token=None, late=False, repo="agent", operator=None, **more):
     """What a computer's agent does when its person stops for the day; returns the session's id."""
     host = HostContext("host-7.example", "editor", "/work")
-    session, _ = sessions.open_session(who, who, f"git.example.com/{who}/agent", title=title, lane=lane, host=host)
+    session, _ = sessions.open_session(who, operator or who, f"git.example.com/{who}/{repo}", title=title, lane=lane, host=host)
     before = None if late else next(iter(sessions.list_checkpoints(session.session_id, 1)), None)
     sessions.checkpoint(session.session_id, next_action=text, host=host, source_token_id=token, check_previous=True,
-                        event_id=str(uuid.uuid4()), occurred_at="2026-12-28T10:00:00+00:00",
+                        event_id=str(uuid.uuid4()), occurred_at=FRIDAY,
                         expected_checkpoint_id=before and before["checkpoint_id"], **more)
     return session.session_id
 
 
-def put_aside(acme, session_id, when):
-    sessions.park_session(session_id)
+def put_aside(acme, session_id, when, end=sessions.park_session):
+    end(session_id)
     conn = acme.connect()
     conn.execute("UPDATE agent_sessions SET updated_at = ? WHERE session_id = ?", [when, session_id])
     conn.commit()
@@ -848,11 +849,12 @@ def test_the_phone_shows_where_work_stopped_and_only_to_its_owner(acme):
     assert "Send &lt;b&gt;the&lt;/b&gt; price list to Ben" in home and "<b>the" not in home
     assert "Count the pumps" not in home and "Order flour" not in home, "the last one of each line, and her own"
     computer = "laptop" if acme.connect().dialect == "mysql" else "host-7.example"  # without a table of tokens: what it calls itself
-    assert f" on {computer}</p>" in home and f'href="/work?id={mine}">laptop</a>' in home
+    assert f"{pages.when(FRIDAY, ZoneInfo(acme.config().timezone))} on {computer}</p>" in home
+    assert f'href="/work?id={mine}">agent · laptop</a>' in home
     whole = ana("GET", f"/work?id={mine}").body
-    assert whole.index("price list") < whole.index("Count the pumps") and "In agent · in progress" in whole
+    assert whole.index("price list") < whole.index("Count the pumps") and "In progress · git.example.com/ana/agent" in whole
     assert "Plan: docs/plan/prices.md" in whole and "<li>Two decimals &amp; no cents</li>" in whole
-    assert "agentloom-session resume --lane dev/laptop</code>" in whole
+    assert "To continue on another computer" in whole and "agentloom-session resume --lane dev/laptop</code>" in whole
 
     assert "price list" not in ben("GET", "/").body + ben("GET", "/work").body and "Order flour" in ben("GET", "/").body
     refused, unknown = ben("GET", f"/work?id={mine}"), ben("GET", "/work?id=nothing-like-it")
@@ -866,12 +868,14 @@ def test_each_line_of_work_is_listed_once_and_a_cut_list_says_so(acme, monkeypat
     from agentloom_runtime.teamserver import web
 
     ana = Browser(acme).sign_in("ana@example.com")
-    put_aside(acme, save("ana", "prices", "Old prices"), "2036-01-01 00:00:00")
+    put_aside(acme, save("ana", "Prices", "Old prices"), "2036-01-01 00:00:00")
     save("ana", "prices", "New prices")  # the lane was taken up again
-    put_aside(acme, save("ana", "pump", "Pump: last", title="The pump"), "2026-03-02 00:00:00")
-    put_aside(acme, save("ana", "pump", "Pump: first", title="The pump"), "2026-03-01 00:00:00")
+    put_aside(acme, save("ana", "pump", "Pump: last", title="The pump"), "2036-03-02 00:00:00")
+    put_aside(acme, save("ana", "pump", "Pump: first", title="The pump"), "2036-03-01 00:00:00")
     assert sessions.resume("ana", "ana", "git.example.com/ana/agent", lane="pump").checkpoint["next_action"] == "Pump: last"
-    sessions.close_session(save("ana", "pump", "Pack the bag"))  # over, though it is the newest of its lane
+    over = save("ana", "pump", "Pack the bag")
+    put_aside(acme, over, "2036-03-03 00:00:00", sessions.close_session)  # over, though it is the newest of its lane
+    assert "agentloom-session resume" not in ana("GET", f"/work?id={over}").body
     empty, _ = sessions.open_session("ana", "ana", "git.example.com/ana/other", lane="dev/desk")
     conn = acme.connect()  # to the database "Ana" and "ana" are one name
     conn.execute("UPDATE agent_sessions SET agent_id = 'Ana' WHERE session_id = ?", [save("ana", "old", "Of somebody before her")])
@@ -879,18 +883,32 @@ def test_each_line_of_work_is_listed_once_and_a_cut_list_says_so(acme, monkeypat
     conn.close()
     page = ana("GET", "/work").body
     going_on, _, parked = page.partition("<h2>Parked</h2>")
-    assert "New prices" in going_on and "Pump: last" in parked and ">The pump</a>" in parked
+    assert "New prices" in going_on and "Pump: last" in parked and ">agent · The pump</a>" in parked
     assert not [old for old in ("Old prices", "Pump: first", "Pack the bag", "somebody before her") if old in page]
     assert "nothing saved yet" in going_on and "Nothing saved yet" in ana("GET", f"/work?id={empty.session_id}").body
     assert "Pump" not in ana("GET", "/").body and "All your work" in ana("GET", "/").body
     assert "are shown" not in page
     monkeypatch.setattr(web, "LANES", 2)
-    assert "Only 2 are shown" in ana("GET", "/work").body
+    cut = ana("GET", "/work").body
+    assert "Only 2 are shown" in cut and "New prices" in cut and "Pump" not in cut, "what is in progress comes first, whatever its date"
 
     long = save("ana", "prices", "word " * 200)
     assert ana("GET", "/").body.count("word") < 60 and ana("GET", "/work").body.count("word") == 200
     monkeypatch.setattr(web, "CHECKPOINTS", 1)
     assert "The last 1." in ana("GET", f"/work?id={long}").body and "New prices" not in ana("GET", f"/work?id={long}").body
+
+
+def test_two_repositories_on_one_computer_can_be_told_apart_and_the_command_finds_the_work(acme):
+    ana = Browser(acme).sign_in("ana@example.com")
+    for repo, operator in (("agent", None), ("shop", None), ("shop", "a.smith")):
+        save("ana", "dev/laptop", f"Go on in {repo}", repo=repo, operator=operator)
+    page = ana("GET", "/").body
+    assert page.count(">agent · laptop</a>") == page.count(">shop · laptop</a>") == page.count(">shop · laptop (a.smith)</a>") == 1
+    whole = ana("GET", f"/work?id={save('ana', 'price list', 'Round them', operator='a.smith')}").body
+    assert "To continue on a computer" in whole
+    assert whole.count(html.escape("--lane 'price list' --operator a.smith") + "</code>") == 2
+    local, _ = sessions.open_session("ana", "ana", "local:diary", lane="default")
+    assert ">diary · default</a>" in ana("GET", "/work").body
 
 
 def test_a_checkpoint_that_came_too_late_is_not_shown_as_the_last(acme):

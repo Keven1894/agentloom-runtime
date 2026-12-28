@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import html
 from datetime import datetime
+from shlex import quote as shell_word
 from typing import Any, Iterable, Optional
 from urllib.parse import quote, urlencode
 
@@ -50,13 +51,13 @@ def esc(value: Any) -> str:
 
 
 def when(value: Any, zone: Any) -> str:
-    """In the team's zone: an epoch number, or a database time, which is in this machine's zone."""
+    """In the team's zone: an epoch number, or a time as text. Without a zone in it, as the database writes it, it is this machine's."""
     if not value:
         return "never"
     if isinstance(value, (int, float)):
         moment = datetime.fromtimestamp(value, zone)
     else:
-        moment = datetime.fromisoformat(str(value)[:19]).astimezone(zone)  # no zone in the text means local
+        moment = datetime.fromisoformat(str(value)).astimezone(zone)
     return moment.strftime("%b %d, %Y %H:%M")
 
 
@@ -134,18 +135,30 @@ def home(check: dict[str, Any], status: dict[str, Any], stops: list[ResumePack],
 NO_WORK = "Nothing yet. When your agent saves where you stopped, it appears here, and only you see it."
 
 
+def own(session: SessionRecord) -> bool:
+    """Saved under the member's own name, as on every registered computer, and not for another operator."""
+    return session.operator_id.casefold() == session.agent_id.casefold()
+
+
 def lane_name(session: SessionRecord) -> str:
-    """A line of work as its owner knows it: by its title, by the computer it belongs to, or by its name."""
-    return session.title or session.lane.removeprefix("dev/") or session.lane
+    """A line of work as its owner knows it: the repository, and in it the title, the computer or the name of the lane.
+
+    The repository is needed: a computer has a lane of its own name in every one it works in."""
+    repository = session.workspace_key.rstrip("/").rpartition("/")[2].removeprefix("local:")
+    line = session.title or session.lane.removeprefix("dev/") or session.lane
+    return f"{repository} · {line}" + ("" if own(session) else f" ({session.operator_id})")
 
 
 def saved(checkpoint: Optional[dict[str, Any]], zone: Any) -> str:
-    """When and where a checkpoint was written: the computer's registered name, else what it calls itself."""
+    """When and where a checkpoint was written: the computer's registered name, else what it calls itself.
+
+    Written without a network, it reached the server later; what counts is when the work stopped."""
     if not checkpoint:
         return "nothing saved yet"
+    written = ((checkpoint.get("payload") or {}).get("checkpoint_event") or {}).get("occurred_at") or checkpoint["created_at"]
     source = str((checkpoint.get("provenance") or {}).get("source") or "")
     computer = source.removeprefix("device:") if source.startswith("device:") else checkpoint.get("host_hint")
-    return (when(checkpoint["created_at"], zone) + (f" on {computer}" if computer else "")
+    return (when(written, zone) + (f" on {computer}" if computer else "")
             + (" · saved automatically" if is_auto_checkpoint(checkpoint) else ""))
 
 
@@ -179,9 +192,13 @@ def work(stops: list[ResumePack], shown: int, zone: Any) -> str:
 
 def progress(session: SessionRecord, checkpoints: list[dict[str, Any]], shown: int, zone: Any) -> str:
     """One line of work: how to go on with it, and what was saved, newest first."""
-    out = [f"<p class=\"soft\">In {esc(session.workspace_key.rstrip('/').rpartition('/')[2])} · "
-           f"{'in progress' if session.status == 'open' else esc(session.status)}</p>",
-           f"<p class=\"soft\">To continue on a computer: <code>agentloom-session resume --lane {esc(session.lane)}</code></p>"]
+    out = [f"<p class=\"soft\">{'In progress' if session.status == 'open' else esc(session.status.capitalize())} · "
+           f"{esc(session.workspace_key)}</p>"]
+    if session.status != "closed":
+        flags = f"--lane {shell_word(session.lane)}" + ("" if own(session) else f" --operator {shell_word(session.operator_id)}")
+        out.append(f"<p class=\"soft\">To continue on {'another' if session.lane.startswith('dev/') else 'a'} computer, in this "
+                   f"repository: <code>agentloom-session resume {esc(flags)}</code>, and <code>{esc(flags)}</code> with the later "
+                   "commands too.</p>")
     for c in checkpoints[:shown]:
         plan = f"<p class=\"soft\">Plan: {esc(c['open_plan_path'])}</p>" if c.get("open_plan_path") else ""
         decided = "".join(f"<li>{esc(d)}</li>" for d in c.get("decisions") or ())
