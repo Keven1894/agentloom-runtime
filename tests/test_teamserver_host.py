@@ -253,6 +253,52 @@ def test_the_hourly_look_mails_a_lasting_problem_once_a_day(tmp_path):
     assert len(sent) == 2
 
 
+def test_the_hourly_look_covers_the_database_and_the_way_in(tmp_path, monkeypatch):
+    from agentloom_runtime.db import migrate
+
+    config, sent = parse(TOML), []
+    monkeypatch.setattr(host, "STATE_DIR", tmp_path)
+    monkeypatch.setattr(host, "answers", lambda config, seconds: {"agentloom-team-mcp": True})
+    monkeypatch.setattr(host, "backup_findings", lambda config: [])
+
+    def no_database():
+        raise ConnectionError("Can't connect to MySQL server on '127.0.0.1'")
+
+    def no_name(*a, **kw):
+        raise OSError("not known")
+
+    monkeypatch.setattr(migrate, "status", no_database)
+    monkeypatch.setattr(host.socket, "getaddrinfo", no_name)
+    for _ in range(2):
+        host.watch(config, lambda *m: sent.append(m), memory=tmp_path / "watch.json")
+    assert "- database: does not answer (Can't connect to MySQL" in sent[0][2] and "team.example.com has no DNS record" in sent[0][2]
+
+    class Reply:
+        status = 200
+
+        def __init__(self, service):
+            self.body = json.dumps({"service": service}).encode()
+
+        def read(self, *_):
+            return self.body
+
+        __enter__ = lambda self: self  # noqa: E731
+        __exit__ = lambda self, *a: None  # noqa: E731
+
+    monkeypatch.setattr(host.socket, "getaddrinfo", lambda *a, **kw: [(0, 0, 0, "", ("203.0.113.7", 443))])
+    for service, days, word in (("acme-team", 40, "answers"), ("acme-team", 3, "ends in 3 day(s)"), ("other", 40, "answered by 'other'")):
+        monkeypatch.setattr(host.urllib.request, "urlopen", lambda *a, service=service, **kw: Reply(service))
+        monkeypatch.setattr(host, "days_left", lambda domain, days=days: days)
+        found = host.domain_finding(config)
+        assert word in found.text and found.state == ("ok" if word == "answers" else "FAIL")
+
+    def refused(*a, **kw):
+        raise host.ssl.SSLCertVerificationError("certificate has expired")
+
+    monkeypatch.setattr(host.urllib.request, "urlopen", refused)
+    assert "https does not work" in host.domain_finding(config).text and "has expired" in host.domain_finding(config).text
+
+
 def test_backup_findings_name_an_old_and_a_failed_backup(tmp_path, monkeypatch):
     monkeypatch.setattr(host, "STATE_DIR", tmp_path)
     monkeypatch.setattr(host, "DIRECTORY", tmp_path)

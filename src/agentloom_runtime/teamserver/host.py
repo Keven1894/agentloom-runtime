@@ -17,6 +17,7 @@ import re
 import secrets
 import shutil
 import socket
+import ssl
 import subprocess
 import sys
 import time
@@ -526,6 +527,50 @@ class Finding:
     text: str
 
 
+def database_finding() -> Finding:
+    if (STATE_DIR / HALF).exists():
+        return Finding("FAIL", "database", "a restore broke off, so it is incomplete and the services do not start; run: "
+                                           "agentloom-team-server restore FILE --yes --discard-present")
+    from agentloom_runtime.db.migrate import status
+
+    try:
+        left = [s.migration.filename for s in status() if s.state != "applied"]
+    except Exception as exc:  # noqa: BLE001 - whatever the driver raises
+        return Finding("FAIL", "database", f"does not answer ({str(exc)[:120]}); see: journalctl -u mysql -n 50")
+    return (Finding("FAIL", "database", f"not applied or changed: {', '.join(left[:4])}; run install") if left else
+            Finding("ok", "database", "schema is current"))
+
+
+def domain_finding(config: TeamConfig) -> Finding:
+    """The way members come in: the name, the certificate, the web server."""
+    try:
+        found = sorted({a[4][0] for a in socket.getaddrinfo(config.domain, 443, proto=socket.IPPROTO_TCP)})
+    except OSError:
+        return Finding("FAIL", "domain", f"{config.domain} has no DNS record; point an A record at this machine")
+    ours = config.tls == "internal"  # our own authority; Caddy keeps its certificate here, and renews ours every few hours
+    try:
+        context = ssl.create_default_context(
+            cafile="/var/lib/caddy/.local/share/caddy/pki/authorities/local/root.crt" if ours else None)
+        with urllib.request.urlopen(f"{config.url}/health", timeout=15, context=context) as reply:
+            name = json.load(reply).get("service")
+        days = None if ours else days_left(config.domain)
+    except OSError as exc:
+        return Finding("FAIL", "domain", f"{config.domain} is {', '.join(found)}, but https does not work: "
+                       f"{str(getattr(exc, 'reason', exc))[:120]}. Are ports 80 and 443 open?")
+    if name != f"{config.id}-team":
+        return Finding("FAIL", "domain", f"{config.url} is answered by {name!r}")
+    if days is not None and days < 7:  # it is renewed weeks before
+        return Finding("FAIL", "domain", f"the certificate ends in {days} day(s) and was not renewed. Are ports 80 and 443 "
+                       "open? See: journalctl -u caddy -n 50")
+    return Finding("ok", "domain", f"{config.url} answers")
+
+
+def days_left(domain: str) -> int:
+    with socket.create_connection((domain, 443), timeout=15) as raw:
+        with ssl.create_default_context().wrap_socket(raw, server_hostname=domain) as secure:
+            return int((ssl.cert_time_to_seconds(secure.getpeercert()["notAfter"]) - time.time()) // 86400)
+
+
 def check(config: TeamConfig, strangers: Callable[[], dict[str, int]]) -> list[Finding]:
     """What works and what does not, from this machine and from its public address."""
     out: list[Finding] = []
@@ -549,33 +594,8 @@ def check(config: TeamConfig, strangers: Callable[[], dict[str, int]]) -> list[F
     add(not drift and read_json(APPLIED) == wanted, "settings", "applied",
         "team.toml or a secret changed since the last install; run: agentloom-team-server install", "warn")
 
-    def schema() -> None:
-        if (STATE_DIR / HALF).exists():
-            return add(False, "database", "", "a restore broke off, so it is incomplete and the services do not start; run: "
-                                              "agentloom-team-server restore FILE --yes --discard-present")
-        from agentloom_runtime.db.migrate import status
-        left = [s.migration.filename for s in status() if s.state != "applied"]
-        add(not left, "database", "schema is current", f"not applied or changed: {', '.join(left[:4])}; run install")
-
-    def address() -> None:
-        try:
-            found = sorted({a[4][0] for a in socket.getaddrinfo(config.domain, 443, proto=socket.IPPROTO_TCP)})
-        except OSError:
-            return add(False, "domain", "", f"{config.domain} has no DNS record; point an A record at this machine")
-        try:
-            context = None
-            if config.tls == "internal":  # our own authority; Caddy keeps its certificate here
-                import ssl
-                context = ssl.create_default_context(cafile="/var/lib/caddy/.local/share/caddy/pki/authorities/local/root.crt")
-            with urllib.request.urlopen(f"{config.url}/health", timeout=15, context=context) as reply:
-                name = json.load(reply).get("service")
-            add(name == f"{config.id}-team", "domain", f"{config.url} answers", f"{config.url} is answered by {name!r}")
-        except OSError as exc:
-            add(False, "domain", "", f"{config.domain} is {', '.join(found)}, but https does not work: "
-                f"{str(getattr(exc, 'reason', exc))[:120]}. Are ports 80 and 443 open?")
-
-    attempt("database", schema)
-    attempt("domain", address)
+    attempt("database", lambda: out.append(database_finding()))
+    attempt("domain", lambda: out.append(domain_finding(config)))
     ready = bool(values.get(mail.PASSWORD_ENV)) or config.mail.security == "none"
     add(ready, "mail", "configured; test it with: agentloom-team-server test-mail",
         f"no password, so nobody can sign in; run: agentloom-team-server set-secret {mail.PASSWORD_ENV}")
@@ -648,7 +668,8 @@ def watch(config: TeamConfig, send: Callable[[str, str, str], None], *, memory: 
     if look is None:
         def look() -> Iterable[Finding]:
             return [Finding("ok" if good else "FAIL", name, "" if good else "does not answer")
-                    for name, good in answers(config, seconds=20).items()] + backup_findings(config)
+                    for name, good in answers(config, seconds=20).items()] + [
+                database_finding(), domain_finding(config)] + backup_findings(config)
     bad = {f.label: f for f in look() if f.state == "FAIL"}
     if settings_problem:
         bad["settings"] = Finding("FAIL", "settings", f"{settings_problem}. The server goes on with the last good ones, "
