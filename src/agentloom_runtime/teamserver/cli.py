@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 import getpass
 import os
+import re
 import signal
 import sys
 import time
@@ -80,8 +81,8 @@ def cmd_init(a: argparse.Namespace) -> int:
 
 def cmd_set_secret(a: argparse.Namespace) -> int:
     value = (getpass.getpass(f"{a.name} (not shown): ") if sys.stdin.isatty() else sys.stdin.readline()).strip()
-    if a.name == mail.PASSWORD_ENV:
-        value = value.replace(" ", "")  # Google shows an app password in groups of four
+    if a.name == mail.PASSWORD_ENV and re.fullmatch(r"[a-z]{4}(\s+[a-z]{4}){3}", value):
+        value = "".join(value.split())  # Google shows an app password in groups of four, with spaces of another kind
     if not value:
         raise ConfigError("nothing was entered; nothing changed")
     host.write_env({**host.read_env(), a.name: value})

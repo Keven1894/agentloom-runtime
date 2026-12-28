@@ -46,8 +46,12 @@ def send(config: TeamConfig, to: str, subject: str, body: str) -> None:
     except (OSError, smtplib.SMTPException) as exc:
         # the server's reply can quote the login; its type and code are enough to act on
         code = getattr(exc, "smtp_code", None)
+        hint = (". The account or its password was refused; Google wants an app password"
+                if isinstance(exc, smtplib.SMTPAuthenticationError) else
+                ". Many providers of machines block outgoing mail: ask yours to open the port, or use a mail service that "
+                "offers another one" if isinstance(exc, TimeoutError) else "")
         raise MailError(f"{mail.server}:{mail.port} did not take the message: {type(exc).__name__}"
-                        + (f" {code}" if code else "")) from None
+                        + (f" {code}" if code else "") + hint) from None
 
 
 def in_background(send_one: Send) -> Send:
