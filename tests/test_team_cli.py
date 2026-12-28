@@ -86,6 +86,14 @@ def test_a_server_without_messages_is_not_an_error(server, monkeypatch, capsys):
         team_cli.main(["inbox"])
 
 
+@pytest.mark.parametrize("raised, says", [(urllib.error.URLError(ConnectionRefusedError(61, "Connection refused")), "Connection refused"),
+                                          (TimeoutError("The read operation timed out"), "timed out"), (OSError(), "OSError")])
+def test_an_unreachable_server_is_told_with_its_reason(server, raised, says):
+    server.answers["messages/check"] = raised
+    with pytest.raises(SystemExit, match=f"could not reach the server: .*{says}"):
+        team_cli.main(["check"])
+
+
 def test_inbox_says_what_it_leaves_out(server, capsys):
     server.answers["messages/inbox"] = {"messages": [], "not_shown": {"other_status": {"resolved": 2}}}
     team_cli.main(["inbox"])

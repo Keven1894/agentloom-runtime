@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from agentloom_runtime.config import load_env
+from agentloom_runtime.console import use_utf8
 from agentloom_runtime.session.backend import store
 from agentloom_runtime.session.elsewhere import render_empty_lane
 from agentloom_runtime.session import mode as session_modes
@@ -625,6 +626,7 @@ def run_stdio_server() -> int:
 
 
 def main() -> int:
+    use_utf8(always=True)  # MCP over stdio is UTF-8
     # Same ordering requirement as the CLI: identity is read from the
     # environment on the first tool call, before anything opens a connection.
     load_env()

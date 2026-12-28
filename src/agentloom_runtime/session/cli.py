@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from agentloom_runtime.config import load_env
+from agentloom_runtime.console import PYTHON, use_utf8
 from agentloom_runtime.db.migrate import GROUPS as MIGRATION_GROUPS
 from agentloom_runtime.session.backend import RemoteUnsupported, store
 from agentloom_runtime.session.codec import CheckpointCompatibilityError, RemoteAuthError, RemoteError, RemoteUnavailable
@@ -1404,6 +1405,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Optional[list[str]] = None) -> int:
+    use_utf8()
     args = build_parser().parse_args(argv)
     # Identity resolves from the environment before any command opens a
     # connection, so the .env cannot wait for the database adapter to load it:
@@ -1431,7 +1433,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         print(f"error: session service refused the request: {exc}", file=sys.stderr)
         if "invalid_token" in str(exc):
             print("This computer's access is wrong, stopped or over. On a team server, register it again: "
-                  "python3 scripts/enroll_device.py --device <a short name>", file=sys.stderr)
+                  f"{PYTHON} scripts/enroll_device.py --device <a short name>", file=sys.stderr)
         return 1
     except RemoteUnsupported as exc:
         print(f"error: {exc}", file=sys.stderr)

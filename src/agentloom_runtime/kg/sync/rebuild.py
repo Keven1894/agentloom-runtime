@@ -67,6 +67,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Iterable, Protocol
 
+from agentloom_runtime.console import use_utf8
 from agentloom_runtime.db import connect, get_database_settings, is_mysql
 from agentloom_runtime.db import dialect as sql_dialect
 from agentloom_runtime.kg.paths import get_instance_id, get_kg_dir, get_repo_root, get_sync_report_path, kg_files
@@ -808,6 +809,7 @@ def write_report(diff: DiffReport, chunks_by_id: dict[str, Chunk], committed: bo
 # ─── CLI ──────────────────────────────────────────────────────────────────────
 
 def main() -> int:
+    use_utf8()
     _load_env()
 
     ap = argparse.ArgumentParser(description="Rebuild knowledge_embeddings from the file tree.")

@@ -31,6 +31,7 @@ import sys
 from datetime import datetime
 from pathlib import Path
 
+from agentloom_runtime.console import use_utf8
 from agentloom_runtime.kg.sync.rebuild import (
     PATH_KEYS,
     _load_env,
@@ -94,6 +95,7 @@ def _scan_path_problems() -> list[dict]:
 
 
 def main() -> int:
+    use_utf8()
     _load_env()
 
     ap = argparse.ArgumentParser()

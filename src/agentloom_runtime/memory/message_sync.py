@@ -28,6 +28,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Callable, Optional
 
+from agentloom_runtime.console import use_utf8
 from agentloom_runtime.memory.embedding_sync import (
     Column,
     RebuildResult,
@@ -236,6 +237,7 @@ def sync_messages(conn: Any, *, model: str, commit: bool = False, reset: bool = 
 
 
 def main(argv: Optional[list[str]] = None) -> int:
+    use_utf8()
     ap = argparse.ArgumentParser(description="Rebuild message embeddings.")
     ap.add_argument("--root", default=".", help="instance root (default: the current directory)")
     ap.add_argument("--commit", action="store_true", help="actually write")

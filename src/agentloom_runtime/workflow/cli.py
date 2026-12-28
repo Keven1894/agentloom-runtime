@@ -13,6 +13,7 @@ import json
 from pathlib import Path
 from typing import Optional, Sequence
 
+from agentloom_runtime.console import use_utf8
 from agentloom_runtime.workflow.approval import ApprovalMissing, approve
 from agentloom_runtime.workflow.config import ConfigError, Keyring, load_config
 from agentloom_runtime.workflow.runlog import RUNS_DIR, Ledger, Run, now
@@ -59,6 +60,7 @@ def open_run(root: Path, run_id: str) -> Run:
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
+    use_utf8()
     ap = argparse.ArgumentParser(prog="agentloom-workflow", description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--root", default=".", help="instance root (default: current folder)")

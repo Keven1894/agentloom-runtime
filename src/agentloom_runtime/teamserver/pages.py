@@ -249,7 +249,7 @@ def computers(devices: list[dict[str, Any]], sessions: list[dict[str, Any]], cur
     if not devices:
         out.append("<p class=\"soft\">None yet.</p>")
     out.append(f"<p class=\"soft\">To add one, run on that computer: <code>python3 scripts/enroll_device.py --server {esc(server)} "
-               "--device a-short-name</code></p><h2>Browsers signed in</h2>")
+               "--device a-short-name</code> (Windows: <code>py -3</code> instead of <code>python3</code>)</p><h2>Browsers signed in</h2>")
     for s in sessions:
         here = " · this one" if s["session_sha256"] == current else ""
         out.append(f"<div class=\"card\">{esc(s['browser'] or 'browser')}{here}<br><span class=\"soft\">since "

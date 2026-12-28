@@ -37,6 +37,8 @@ from email.utils import formatdate, make_msgid
 from pathlib import Path
 from typing import Any, Optional, Sequence
 
+from agentloom_runtime.console import PYTHON, use_utf8
+
 _TOKEN = re.compile(r"\bals_[A-Za-z0-9_-]{8,}\b")
 MAIL_KEYS = ("EMAIL_ACCOUNT", "EMAIL_APP_PASSWORD", "SMTP_SERVER", "SMTP_PORT")
 
@@ -97,12 +99,13 @@ class Client:
         except urllib.error.HTTPError as exc:
             if exc.code == 401:
                 raise SystemExit("error: this computer's access is wrong, stopped or over (HTTP 401). On a team server, "
-                                 "register it again: python3 scripts/enroll_device.py --device <a short name>" + hint) from None
+                                 f"register it again: {PYTHON} scripts/enroll_device.py --device <a short name>{hint}") from None
             raise SystemExit(f"error: HTTP {exc.code}: {exc.read().decode('utf-8', 'replace')[:300]}{hint}") from None
         except json.JSONDecodeError:
             raise SystemExit(f"error: the server's answer cannot be read{hint}") from None
         except OSError as exc:
-            raise SystemExit(f"error: could not reach the server: {type(exc).__name__}{hint}") from None
+            why = str(getattr(exc, "reason", None) or exc) or type(exc).__name__
+            raise SystemExit(f"error: could not reach the server: {why}{hint}") from None
         if "error" in rpc:
             if "unknown tool" in str((rpc["error"] or {}).get("message", "")).lower():
                 raise NoSuchTool(f"error: this server has no {tool}{hint}")
@@ -387,6 +390,7 @@ def parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
+    use_utf8()
     a = parser().parse_args(argv)
     client = Client(find_root(a.root))
     value, show = run_share(client, a) if a.cmd == "share" else run_messages(client, a)

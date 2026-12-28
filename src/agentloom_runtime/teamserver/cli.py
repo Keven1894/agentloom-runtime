@@ -170,7 +170,7 @@ def cmd_member(a: argparse.Namespace) -> int:
               f"  On your computer: {MANUAL}\n"
               f"  Your member id is {a.id}, the team's id is {config.id}, the server is {config.url}. The two commands for you:\n"
               f"    agentloom init . --name {a.id} --team-of {config.id} --service-url {config.url} --pack general\n"
-              f"    python3 scripts/enroll_device.py --device <a short name for the computer>")
+              f"    python3 scripts/enroll_device.py --device <a short name for the computer>    (Windows: py -3 ...)")
         return 0
     if config.member(a.id) is None and not _on_record(config, a.id).keys() - STAYS:
         raise ConfigError(f"there is no member {a.id}; there are: {', '.join(m.id for m in config.members)}")

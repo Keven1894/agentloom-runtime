@@ -144,5 +144,5 @@ class Devices:
         for d in self.of(str(principal.agent)):
             if principal.token_id in d["token_ids"] and d["expires_at"] and d["expires_at"] - now < timedelta(days=WARN_DAYS):
                 return [f"This computer's access ends on {str(d['expires_at'])[:10]}. To renew it, register it again: "
-                        f"python3 scripts/enroll_device.py --device {d['device']}"]
+                        f"python3 scripts/enroll_device.py --device {d['device']}  (Windows: py -3 ...)"]
         return []
