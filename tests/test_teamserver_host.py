@@ -827,6 +827,8 @@ def test_members_from_the_command_line(tmp_path, monkeypatch, capsys):
     assert settings.load(path).member("dee") and settings.load(settings.last_good(path)).member("dee")
     assert path.stat().st_mode & 0o777 == 0o640
     before = path.read_text()
+    assert cli.main(["member", "invite", "dee"]) == 0 and capsys.readouterr().out == said.removeprefix("dee is a member now. ")
+    assert cli.main(["member", "invite", "nobody"]) == 2 and "there is no member nobody" in capsys.readouterr().err
     assert cli.main(["member", "add", "eli", "--name", "Eli", "--email", "not-an-address"]) == 2
     assert cli.main(["member", "remove", "ana"]) == 2  # the contact
     assert "contact" in capsys.readouterr().err and path.read_text() == before

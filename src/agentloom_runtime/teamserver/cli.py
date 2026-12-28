@@ -6,7 +6,7 @@
     agentloom-team-server check                     what works and what does not
     agentloom-team-server test-mail                 a message to the team's contact
 
-    agentloom-team-server member list | add ID --name N --email E | remove ID | revoke ID [DEVICE]
+    agentloom-team-server member list | add ID --name N --email E | invite ID | remove ID | revoke ID [DEVICE]
     agentloom-team-server backup | restore-test | restore FILE --yes
     agentloom-team-server upgrade VERSION           backs up first; goes back if the new version does not answer
     agentloom-team-server reindex                   after changing [search] embedding_model; also applies the settings
@@ -149,6 +149,15 @@ STAYS = {"messages", "work sessions"}
 MANUAL = "https://keven1894.github.io/AgentLoom/manual/08-working-as-a-team/#2-join-a-team"
 
 
+def _invitation(config: TeamConfig, member: Member) -> str:
+    return (f"Send this to {member.name}:\n\n"
+            f"  You are in the team {config.name}. On your phone: {config.url} (sign in with {member.email})\n"
+            f"  On your computer: {MANUAL}\n"
+            f"  Your member id is {member.id}, the team's id is {config.id}, the server is {config.url}. The two commands for you:\n"
+            f"    agentloom init . --name {member.id} --team-of {config.id} --service-url {config.url} --pack general\n"
+            f"    python3 scripts/enroll_device.py --device <a short name for the computer>    (Windows: py -3 ...)")
+
+
 def cmd_member(a: argparse.Namespace) -> int:
     path = settings.config_path()
     config = settings.load(path)
@@ -164,15 +173,14 @@ def cmd_member(a: argparse.Namespace) -> int:
             raise ConfigError(f"{a.id} was a member before: the server still has {', '.join(found)} under this id, and whoever "
                               "has the id gets them. The same person coming back? Add --same-person. Somebody else? "
                               "Choose another id")
-        _replace(path, settings.with_member(path.read_text(encoding="utf-8"), Member(a.id, a.name.strip(), a.email.strip())))
-        print(f"{a.id} is a member now. Send this to {a.name}:\n\n"
-              f"  You are in the team {config.name}. On your phone: {config.url} (sign in with {a.email})\n"
-              f"  On your computer: {MANUAL}\n"
-              f"  Your member id is {a.id}, the team's id is {config.id}, the server is {config.url}. The two commands for you:\n"
-              f"    agentloom init . --name {a.id} --team-of {config.id} --service-url {config.url} --pack general\n"
-              f"    python3 scripts/enroll_device.py --device <a short name for the computer>    (Windows: py -3 ...)")
+        member = Member(a.id, a.name.strip(), a.email.strip())
+        _replace(path, settings.with_member(path.read_text(encoding="utf-8"), member))
+        print(f"{a.id} is a member now. {_invitation(config, member)}")
         return 0
-    if config.member(a.id) is None and not _on_record(config, a.id).keys() - STAYS:
+    if a.what == "invite" and config.member(a.id):
+        print(_invitation(config, config.member(a.id)))
+        return 0
+    if config.member(a.id) is None and (a.what == "invite" or not _on_record(config, a.id).keys() - STAYS):
         raise ConfigError(f"there is no member {a.id}; there are: {', '.join(m.id for m in config.members)}")
     server = _team(config)
     if a.what == "revoke":
@@ -349,6 +357,7 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--name", required=True)
     p.add_argument("--email", required=True)
     p.add_argument("--same-person", action="store_true", help="the id was used before, by this person")
+    what.add_parser("invite", help="print what a member needs to begin, once more").add_argument("id")
     what.add_parser("remove").add_argument("id")
     p = what.add_parser("revoke")
     p.add_argument("id")
