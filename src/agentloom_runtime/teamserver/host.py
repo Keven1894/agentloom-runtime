@@ -550,6 +550,9 @@ def check(config: TeamConfig, strangers: Callable[[], dict[str, int]]) -> list[F
         "team.toml or a secret changed since the last install; run: agentloom-team-server install", "warn")
 
     def schema() -> None:
+        if (STATE_DIR / HALF).exists():
+            return add(False, "database", "", "a restore broke off, so it is incomplete and the services do not start; run: "
+                                              "agentloom-team-server restore FILE --yes --discard-present")
         from agentloom_runtime.db.migrate import status
         left = [s.migration.filename for s in status() if s.state != "applied"]
         add(not left, "database", "schema is current", f"not applied or changed: {', '.join(left[:4])}; run install")
