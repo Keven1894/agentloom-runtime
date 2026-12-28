@@ -19,7 +19,9 @@ from __future__ import annotations
 import argparse
 import getpass
 import os
+import signal
 import sys
+import time
 from pathlib import Path
 from typing import Any, Optional, Sequence
 
@@ -53,16 +55,22 @@ def _replace(path: Path, text: str) -> None:
         os.chown(new, st.st_uid, st.st_gid)
     new.chmod(st.st_mode & 0o777)
     new.replace(path)
-    settings.keep_good(path)
+    try:
+        settings.keep_good(path)
+    except (OSError, ConfigError) as exc:  # what the command does next, such as ending somebody's access, matters more
+        print(f"warning: no copy of the settings could be kept: {exc}", file=sys.stderr)
 
 
 def cmd_init(a: argparse.Namespace) -> int:
     path = settings.config_path()
     if path.exists():
         raise ConfigError(f"{path} exists already; edit it")
-    if settings.last_good(path).is_file():
-        raise ConfigError(f"{path} is gone, but this server had settings. Put them back: "
-                          f"cp {settings.last_good(path)} {path} && agentloom-team-server install")
+    kept = settings.last_good(path)
+    if kept.is_file():
+        when = time.strftime("%Y-%m-%d %H:%M", time.localtime(kept.stat().st_mtime))
+        raise ConfigError(f"{path} is gone, but this server had settings, and {kept} is a copy of {when}. It lets everyone in "
+                          f"who was a member then. So look at its members first; then: cp {kept} {path} && "
+                          "agentloom-team-server install")
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(settings.SAMPLE, encoding="utf-8")
     print(f"Wrote {path}. Put in your company, domain and people, then run:\n"
@@ -209,9 +217,17 @@ def _sign_out(server: Any, member_id: str) -> int:
         conn.close()
 
 
+def _stopped(*_: Any) -> None:
+    raise backups.BackupError("it was stopped before it was done: it ran for hours, or the machine was shut down")
+
+
 def cmd_backup(a: argparse.Namespace) -> int:
     config, problem = settings.load_or_last_good()
-    status = _backups(config).run()
+    before = signal.signal(signal.SIGTERM, _stopped)  # the timer's limit: told like every other failure
+    try:
+        status = _backups(config).run()
+    finally:
+        signal.signal(signal.SIGTERM, before)
     print(f"backup ok: {status['file']}, {status['bytes'] // 1024} KB")
     if problem:
         raise ConfigError(f"{problem}. The backup was made with the last good settings")
@@ -269,9 +285,14 @@ def cmd_upgrade(a: argparse.Namespace) -> int:
 
 def cmd_watch(a: argparse.Namespace) -> int:
     config, problem = settings.load_or_last_good()
-    if problem is None:
-        settings.keep_good()
-        problem = host.settings_unreadable(settings.config_path())
+    try:
+        if problem is None:
+            settings.keep_good()
+            problem = host.settings_unreadable(settings.config_path())
+        problem = problem and (f"{problem}. Until that is corrected, nothing that was changed applies; the services go on with "
+                               "what they have, but do not start again after a restart")
+    except (OSError, ConfigError) as exc:
+        problem = f"no copy of the settings could be kept: {exc}"
     host.use_env()
     bad = host.watch(config, lambda to, subject, body: mail.send(config, to, subject, body), settings_problem=problem)
     for f in bad:

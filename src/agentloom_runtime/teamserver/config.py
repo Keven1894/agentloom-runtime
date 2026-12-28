@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import os
 import re
+import tempfile
 import threading
 import tomllib
 from dataclasses import dataclass, field
@@ -238,11 +239,14 @@ def keep_good(path: Optional[os.PathLike | str] = None) -> None:
     parse(text)
     copy.parent.mkdir(mode=0o700, exist_ok=True)
     if not copy.is_file() or copy.read_text(encoding="utf-8") != text:
-        new = copy.with_name(copy.name + ".new")
-        new.unlink(missing_ok=True)
-        with os.fdopen(os.open(new, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8") as fh:
-            fh.write(text)
-        new.replace(copy)
+        fd, new = tempfile.mkstemp(dir=copy.parent)  # a name of its own (the timer may do the same just now), mode 600
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(text)
+            os.replace(new, copy)
+        except BaseException:
+            os.unlink(new)
+            raise
 
 
 class Live:
@@ -261,7 +265,7 @@ class Live:
         with self._lock:
             try:
                 st = self.path.stat()
-                stamp = (st.st_mtime_ns, st.st_size, st.st_ino)
+                stamp = (st.st_mtime_ns, st.st_ctime_ns, st.st_size, st.st_ino)  # ctime: a corrected mode counts too
                 if stamp != self._stamp:
                     self._stamp = stamp
                     self._config = load(self.path)

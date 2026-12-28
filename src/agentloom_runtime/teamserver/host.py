@@ -21,6 +21,7 @@ import socket
 import ssl
 import subprocess
 import sys
+import threading
 import time
 import urllib.request
 from dataclasses import dataclass
@@ -31,7 +32,7 @@ from agentloom_runtime import __version__ as VERSION
 from agentloom_runtime.kg.team import KEYWORDS, TEAM_TABLE
 from agentloom_runtime.teamserver import mail
 from agentloom_runtime.teamserver.app import STATE_DIR, read_json
-from agentloom_runtime.teamserver.backup import DATABASE, DIRECTORY, HALF, BackupError, files, mysql
+from agentloom_runtime.teamserver.backup import DATABASE, DIRECTORY, HALF, files, mysql
 from agentloom_runtime.teamserver.config import DEFAULT_PATH, TeamConfig
 
 USER = "agentloom-team"
@@ -45,6 +46,7 @@ CADDY_SITE = Path("/etc/caddy/agentloom-team.caddy")
 UNITS = Path("/etc/systemd/system")
 SERVICES = ("agentloom-team-mcp", "agentloom-team-session", "agentloom-team-web")
 TIMERS = ("agentloom-team-backup.timer", "agentloom-team-watch.timer")
+LONGEST_LOOK = 60  # seconds, for each part of the hourly check
 MODEL_KEY = "OPENAI_API_KEY"
 SECRETS = (mail.PASSWORD_ENV, MODEL_KEY)
 APPLIED = STATE_DIR / "applied.json"  # what each service was last started with, and answered
@@ -530,10 +532,32 @@ class Finding:
     text: str
 
 
-def attempt(out: list[Finding], label: str, look: Callable[[], Finding | list[Finding] | None]) -> None:
-    """Add what one look finds; a look that breaks is a finding too, and must not hide the others."""
+def within(seconds: float, look: Callable[[], Any]) -> Any:
+    """``look()``, or TimeoutError. A look that hangs ends with the program: its thread is a daemon."""
+    done: list[tuple[Any, Optional[BaseException]]] = []
+
+    def go() -> None:
+        try:
+            done.append((look(), None))
+        except BaseException as exc:  # noqa: BLE001 - raised again below
+            done.append((None, exc))
+
+    thread = threading.Thread(target=go, daemon=True)
+    thread.start()
+    thread.join(seconds)
+    if not done:
+        raise TimeoutError(f"no answer within {seconds:.0f} seconds")
+    found, error = done[0]
+    if error:
+        raise error
+    return found
+
+
+def attempt(out: list[Finding], label: str, look: Callable[[], Finding | list[Finding] | None],
+            seconds: Optional[float] = None) -> None:
+    """Add what one look finds; a look that breaks or hangs is a finding too, and must not hide the others."""
     try:
-        found = look()
+        found = within(seconds, look) if seconds else look()
     except Exception as exc:  # noqa: BLE001
         found = Finding("FAIL", label, f"{type(exc).__name__}: {str(exc)[:200]}")
     out += found if isinstance(found, list) else [found] if found else []
@@ -545,26 +569,21 @@ def _half_restored() -> Optional[Finding]:
 
 
 def schema_finding() -> Finding:
+    """With the services' own account and address, as they reach it. It only reads: an empty database into which a look
+    put a table would pass for something worth a backup."""
     from agentloom_runtime.db import connect
     from agentloom_runtime.db.migrate import inspect_migrations
 
-    conn = connect()
+    try:
+        conn = connect()
+    except Exception as exc:  # noqa: BLE001 - it is down, refuses the password, has no connection left
+        return Finding("FAIL", "database", f"does not answer: {str(exc)[:160]}; see: journalctl -u mysql -n 50")
     try:
         left = [s.migration.filename for s in inspect_migrations(conn).states if s.state != "applied"]
     finally:
         conn.close()
     return (Finding("FAIL", "database", f"not applied or changed: {', '.join(left[:4])}; run install") if left else
             Finding("ok", "database", "schema is current"))
-
-
-def database_answers() -> Finding:
-    """For the hourly check: one read with a time limit, because a database that hangs must not take the check with it.
-    It writes nothing: an empty database with a table in it would pass for something worth a backup."""
-    try:
-        mysql("SELECT COUNT(*) FROM agentloom_schema_history", DATABASE, timeout=30)
-    except BackupError as exc:
-        return Finding("FAIL", "database", f"{exc}; see: journalctl -u mysql -n 50")
-    return Finding("ok", "database", "answers")
 
 
 def settings_unreadable(path: Path) -> Optional[str]:
@@ -595,10 +614,12 @@ def domain_finding(config: TeamConfig) -> Finding:
         return Finding("FAIL", "domain", f"{config.domain} is {', '.join(found)}, but https does not work: "
                        f"{str(getattr(exc, 'reason', exc))[:120]}. Does caddy run, and are ports 80 and 443 open?")
     try:
-        name = json.loads(said)["service"]
+        name = str(json.loads(said)["service"])
     except (ValueError, TypeError, KeyError):
-        name = "another web server"
+        name = ""
     if name != f"{config.id}-team":
+        # a stranger's words do not go into a mail that people trust
+        name = name if re.fullmatch(r"[A-Za-z0-9._-]{1,60}", name) else "another web server"
         return Finding("FAIL", "domain", f"{config.domain} is {', '.join(found)}, and what answers there is {name}")
     if days is not None and days < 7:  # it is renewed weeks before
         return Finding("FAIL", "domain", f"the certificate ends in {days} day(s) and was not renewed. Are ports 80 and 443 "
@@ -699,21 +720,22 @@ def backup_findings(config: TeamConfig, now: Optional[float] = None) -> list[Fin
 
 def watch(config: TeamConfig, send: Callable[[str, str, str], None], *, memory: Path = STATE_DIR / "watch.json",
           look: Optional[Callable[[], Iterable[Finding]]] = None, now: Callable[[], float] = time.time,
-          settings_problem: Any = None) -> list[Finding]:
+          settings_problem: Optional[str] = None) -> list[Finding]:
     """The hourly look. A problem seen twice in a row is mailed to the contact, at most once a day each."""
     if look is None:
         def look() -> Iterable[Finding]:
             out: list[Finding] = []
-            attempt(out, "services", lambda: [Finding("ok" if good else "FAIL", name, "" if good else "does not answer")
-                                              for name, good in answers(config, seconds=20).items()])
-            attempt(out, "database", lambda: _half_restored() or database_answers())
-            attempt(out, "domain", lambda: domain_finding(config))
-            attempt(out, "backup", lambda: backup_findings(config))
+            for label, one in (
+                    ("services", lambda: [Finding("ok" if good else "FAIL", name, "" if good else "does not answer")
+                                          for name, good in answers(config, seconds=20).items()]),
+                    ("database", lambda: _half_restored() or schema_finding()),
+                    ("domain", lambda: domain_finding(config)),
+                    ("backup", lambda: backup_findings(config))):
+                attempt(out, label, one, seconds=LONGEST_LOOK)
             return out
     bad = {f.label: f for f in look() if f.state == "FAIL"}
     if settings_problem:
-        bad["settings"] = Finding("FAIL", "settings", f"{settings_problem}. Until that is corrected, nothing that was "
-                                  "changed applies; the services go on with what they have, but do not start again after a restart")
+        bad["settings"] = Finding("FAIL", "settings", settings_problem)
     known = read_json(memory) or {}
     fresh = {label: known.get(label) or {"seen": 0, "mailed": 0} for label in bad}
     due = []

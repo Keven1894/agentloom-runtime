@@ -7,6 +7,7 @@ database.
 from __future__ import annotations
 
 import json
+import os
 import re
 import threading
 import urllib.error
@@ -164,6 +165,16 @@ def test_a_new_member_needs_no_restart_and_a_broken_file_keeps_the_last_good_one
     assert live().member("dee")
     path.write_text("[team\n")
     assert live().member("dee")
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads everything")
+def test_a_corrected_mode_is_noticed_like_a_corrected_text(path):
+    live = Live(path)
+    path.write_text(settings.without_member(TOML, "ben"))
+    path.chmod(0)
+    assert live().member("ben")  # it cannot be read, so the service keeps what it has
+    path.chmod(0o640)
+    assert live().member("ben") is None
 
 
 @pytest.mark.parametrize("broken", [b"[team\n", TOML.replace("Ana", "Jos\xe9").encode("latin-1"), None],

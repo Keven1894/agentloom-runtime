@@ -48,9 +48,9 @@ def _run(command: list[str], **kw: Any) -> subprocess.CompletedProcess:
     return done
 
 
-def mysql(sql: str, database: Optional[str] = None, timeout: Optional[float] = None) -> list[list[str]]:
+def mysql(sql: str, database: Optional[str] = None) -> list[list[str]]:
     done = _run(["mysql", "-u", "root", "-N", "-B", *([database] if database else [])],
-                input=sql.encode(), stdout=subprocess.PIPE, timeout=timeout)
+                input=sql.encode(), stdout=subprocess.PIPE)
     return [line.split("\t") for line in done.stdout.decode("utf-8").splitlines()]
 
 
