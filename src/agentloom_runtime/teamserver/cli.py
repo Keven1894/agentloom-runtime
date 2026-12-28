@@ -132,6 +132,7 @@ def _on_record(config: TeamConfig, member_id: str) -> dict[str, int]:
 
 
 STAYS = {"messages", "work sessions"}
+MANUAL = "https://keven1894.github.io/AgentLoom/manual/08-working-as-a-team/#2-join-a-team"
 
 
 def cmd_member(a: argparse.Namespace) -> int:
@@ -150,9 +151,12 @@ def cmd_member(a: argparse.Namespace) -> int:
                               "has the id gets them. The same person coming back? Add --same-person. Somebody else? "
                               "Choose another id")
         _replace(path, settings.with_member(path.read_text(encoding="utf-8"), Member(a.id, a.name.strip(), a.email.strip())))
-        print(f"{a.id} is a member now and can sign in at {config.url}. On {a.name}'s computer:\n"
-              f"  1. no agent there yet? agentloom init . --name {a.id} --team-of {config.id} --service-url {config.url}\n"
-              f"  2. in the agent's folder: python3 scripts/enroll_device.py --device <a short name for the computer>")
+        print(f"{a.id} is a member now. Send this to {a.name}:\n\n"
+              f"  You are in the team {config.name}. On your phone: {config.url} (sign in with {a.email})\n"
+              f"  On your computer: {MANUAL}\n"
+              f"  Your member id is {a.id}, the team's id is {config.id}, the server is {config.url}. The two commands for you:\n"
+              f"    agentloom init . --name {a.id} --team-of {config.id} --service-url {config.url} --pack general\n"
+              f"    python3 scripts/enroll_device.py --device <a short name for the computer>")
         return 0
     if config.member(a.id) is None and not _on_record(config, a.id).keys() - STAYS:
         raise ConfigError(f"there is no member {a.id}; there are: {', '.join(m.id for m in config.members)}")

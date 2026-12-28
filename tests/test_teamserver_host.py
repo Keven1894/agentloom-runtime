@@ -526,7 +526,10 @@ def test_members_from_the_command_line(tmp_path, monkeypatch, capsys):
     path.chmod(0o640)
     monkeypatch.setenv(settings.PATH_ENV, str(path))
     assert cli.main(["member", "add", "dee", "--name", "Dee Example", "--email", "dee@example.com"]) == 0
-    assert "--name dee --team-of" in capsys.readouterr().out and settings.load(path).member("dee")
+    said = capsys.readouterr().out  # goes to the new member as it is: where to read, and everything they must type
+    assert f"--name dee --team-of {settings.load(path).id} --service-url {settings.load(path).url} --pack general" in said
+    assert "Send this to Dee Example" in said and "dee@example.com" in said and "#2-join-a-team" in said
+    assert settings.load(path).member("dee")
     assert path.stat().st_mode & 0o777 == 0o640
     before = path.read_text()
     assert cli.main(["member", "add", "eli", "--name", "Eli", "--email", "not-an-address"]) == 2
