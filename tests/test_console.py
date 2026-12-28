@@ -30,12 +30,26 @@ def test_pipes_carry_utf8_unless_another_encoding_was_asked_for(monkeypatch, ask
     assert sys.stderr.errors == "backslashreplace"  # a message about an error must not cause another one
 
 
-def test_a_terminal_and_a_stream_that_is_not_there_or_not_text_are_left_alone(monkeypatch):
+def test_a_terminal_keeps_its_encoding(monkeypatch):
     monkeypatch.delenv("PYTHONIOENCODING", raising=False)
     pipes(monkeypatch, "gb18030")
     monkeypatch.setattr(sys.stdout, "isatty", lambda: True, raising=False)
     console.use_utf8()
     assert (sys.stdout.encoding, sys.stderr.encoding) == ("gb18030", "utf-8")
+
+
+def test_a_terminal_shows_a_question_mark_for_what_it_does_not_have(monkeypatch):
+    """Windows calls NUL a terminal, with the encoding of the country: `resume > NUL` must not end with an error."""
+    monkeypatch.delenv("PYTHONIOENCODING", raising=False)
+    pipes(monkeypatch, "cp1252")
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: True, raising=False)
+    console.use_utf8()
+    print("ä → ok", end="")
+    sys.stdout.flush()
+    assert sys.stdout.buffer.getvalue() == "ä ? ok".encode("cp1252")
+
+
+def test_a_stream_that_is_not_there_or_not_text_is_left_alone(monkeypatch):
     monkeypatch.setattr(sys, "stdin", None)  # pythonw, a service
     monkeypatch.setattr(sys, "stdout", io.StringIO())
     console.use_utf8()

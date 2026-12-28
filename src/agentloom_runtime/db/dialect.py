@@ -93,6 +93,14 @@ def table_exists(conn: Any, table: str) -> bool:
 T = TypeVar("T")
 
 
+def out_of_order(exc: BaseException) -> bool:
+    """The database is stopped, starting, full or has no connection left; the request itself may be fine.
+
+    These are the names that PEP 249 gives to what is "not necessarily under the control of the programmer".
+    """
+    return type(exc).__name__ in ("OperationalError", "InterfaceError", "InternalError")
+
+
 def retry_deadlock(run: Callable[[], T], tries: int = 6) -> T:
     """Run a whole transaction again when MySQL ended it to break a deadlock (error 1213).
 

@@ -58,6 +58,8 @@ class RemoteStore:
         url = os.environ.get(URL_ENV, "").strip()
         if not url:
             raise RuntimeError(f"{URL_ENV} is not set")
+        if not url.lower().startswith(("https://", "http://")):
+            raise RemoteError(0, "bad_address", f"{URL_ENV} must start with https://, not {url!r}")
         token = os.environ.get(TOKEN_ENV, "").strip() or None
         try:
             timeout = float(os.environ.get(TIMEOUT_ENV) or DEFAULT_TIMEOUT)
@@ -114,15 +116,24 @@ class RemoteStore:
     def _send(self, req: urllib.request.Request) -> dict[str, Any]:
         try:
             with urllib.request.build_opener(_NoRedirect()).open(req, timeout=self.timeout) as resp:
-                return json.loads(resp.read().decode("utf-8") or "{}")
+                payload = json.loads(resp.read().decode("utf-8") or "{}")
         except urllib.error.HTTPError as exc:
             try:
-                payload = json.loads(exc.read().decode("utf-8") or "{}")
-            except (ValueError, UnicodeDecodeError):
-                payload = {}
-            raise codec.decode_error(exc.code, payload.get("error") or {}) from None
+                error = json.loads(exc.read().decode("utf-8")).get("error") or {}
+            except (ValueError, AttributeError):  # a web page
+                error = {}
+            if exc.code >= 500:  # a web server in front of a stopped service, or a service without its database
+                raise RemoteUnavailable(f"session service unreachable at {self.url}: "
+                                        f"{error.get('message') or f'HTTP {exc.code}'}") from None
+            raise codec.decode_error(exc.code, error or {
+                "code": f"http_{exc.code}", "message": f"{self.url} does not answer like a session service"}) from None
         except (urllib.error.URLError, socket.timeout, ConnectionError, TimeoutError, http.client.IncompleteRead) as exc:
             raise RemoteUnavailable(f"session service unreachable at {self.url}: {exc}") from None
+        except ValueError:
+            payload = None
+        if not isinstance(payload, dict):  # another site, or what stands in for this one while it is away
+            raise RemoteUnavailable(f"{self.url} answers, but not like a session service")
+        return payload
 
     # -- store-shaped surface -----------------------------------------------
 

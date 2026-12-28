@@ -53,12 +53,17 @@
 - **Windows: all commands and the session MCP server read and write UTF-8 through pipes.** They used the encoding of the
   country, and assistants and editors talk to them through pipes: when a checkpoint held one character outside it, such as
   `→` or Chinese, `agentloom-session resume` ended with an error and the MCP server gave no answer. A terminal keeps its own
-  encoding. What Git prints (branch and file names) is read as UTF-8 too. So a folder without a remote whose name is not plain
-  ASCII gets another key there; `resume` finds the work under the old one and prints the command that brings it over. Commands
-  that the runtime prints say `py -3` there, not `python3`.
+  encoding and shows `?` for what it does not have. What Git prints (branch and file names) is read as UTF-8 too. So a folder without a remote whose name is not plain
+  ASCII gets another key there. Work saved before is under the old one, which `resume` printed as `workspace:`; pass it with
+  `--workspace` to see that work. Commands that the runtime prints say `py -3` there, not `python3`.
 - `agentloom-team` says why it cannot reach the server; it named only the kind of error.
 - **`agentloom-session doctor` on a computer that uses a session service asks the service.** It looked for a database, which
   such a computer does not have, and called that the cause. It is the command that rule files name for a `resume` that fails.
+- **A checkpoint is kept on the computer in every kind of outage.** Only a refused connection counted. When the session
+  service was stopped behind its web server (`502`), when its database was, or when another page answered in its place, the
+  checkpoint was lost, and the caller saw `error: error` or how the service connects to its database. The service now answers
+  `503` without details, and the client takes every `5xx` as an outage. An address that is wrong says so.
+- An error on a MySQL connection that the server ended names its cause. Rolling back raised an empty `InterfaceError` instead.
 - **A partner's pages arrive whole.** `collect_partner_chunks` sent the first 6,000 characters of a page and dropped the rest
   without a word, and for a page of fewer than 30 characters (a full sentence in Chinese) it sent the node's description
   instead. Now a long page goes in parts that share its `node_id` and are the page again when they are joined

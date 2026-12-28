@@ -15,10 +15,14 @@ def use_utf8(always: bool = False) -> None:
     On Windows a pipe has the encoding of the country (cp1252, cp936), and editors and agents talk to our programs
     through pipes, in UTF-8: a single character outside that encoding ended the program, and what came in was misread.
     A terminal keeps its own encoding, and so does what somebody asked for (``PYTHONIOENCODING``), unless a protocol
-    says UTF-8 (``always``).
+    says UTF-8 (``always``). What a terminal cannot show becomes ``?``. Windows calls NUL a terminal as well.
     """
     if os.environ.get("PYTHONIOENCODING") and not always:
         return
     for stream in (sys.stdin, sys.stdout, sys.stderr):
-        if hasattr(stream, "reconfigure") and (always or not stream.isatty()):
+        if not hasattr(stream, "reconfigure"):
+            continue
+        if always or not stream.isatty():
             stream.reconfigure(encoding="utf-8", errors=stream.errors)
+        elif stream is sys.stdout:
+            stream.reconfigure(errors="replace")

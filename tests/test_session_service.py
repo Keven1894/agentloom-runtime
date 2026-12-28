@@ -13,13 +13,15 @@ import json
 import socket
 import threading
 from datetime import datetime, timedelta
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from types import SimpleNamespace
 
+import pymysql
 import pytest
 
 from agentloom_runtime.session import backend, codec
 from agentloom_runtime.session import cli
-from agentloom_runtime.session.codec import RemoteAuthError, RemoteUnavailable
+from agentloom_runtime.session.codec import RemoteAuthError, RemoteError, RemoteUnavailable
 from agentloom_runtime.session.identity import HostContext
 from agentloom_runtime.session.remote import RemoteStore, Spool
 from agentloom_runtime.session.service import POLICY, SessionService, serve
@@ -387,6 +389,66 @@ def test_an_unreachable_service_is_an_outage_not_an_auth_error():
 
 
 @pytest.fixture()
+def front(monkeypatch, tmp_path):
+    """Something other than the service answers at its address."""
+    class Page(BaseHTTPRequestHandler):
+        status, body = 200, b"<html>"
+
+        def do_POST(self):  # noqa: N802
+            self.rfile.read(int(self.headers["Content-Length"]))
+            self.send_response(self.status)
+            self.end_headers()
+            self.wfile.write(self.body)
+
+        def log_message(self, *a):
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), Page)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    monkeypatch.setenv("AGENTLOOM_SESSION_URL", f"http://127.0.0.1:{server.server_address[1]}")
+    monkeypatch.setenv("AGENTLOOM_SESSION_TOKEN", "als_000000000000_" + "0" * 64)
+    monkeypatch.setenv("AGENTLOOM_SESSION_SPOOL", str(tmp_path / "spool"))
+    yield Page
+    server.shutdown()
+    server.server_close()
+
+
+SAVE = ["checkpoint", "--agent", "alice", "--workspace", "example.org/team/widget", "--next", "keep going", "--no-vcs"]
+
+
+@pytest.mark.parametrize("status,body,says", [
+    (502, b"<html>", "HTTP 502"),  # the web server in front of a stopped service
+    (503, b'{"ok": false, "error": {"code": "unavailable", "message": "the service cannot use its database"}}', "its database"),
+    (200, b"<html>", "not like a session service"),
+    (200, b"[]", "not like a session service"),
+])
+def test_a_checkpoint_is_kept_while_something_else_answers(front, tmp_path, capsys, status, body, says):
+    front.status, front.body = status, body
+    assert cli.main(SAVE) == 0
+    assert says in capsys.readouterr().out and len(list((tmp_path / "spool").glob("*.json"))) == 1
+
+
+def test_an_address_that_is_no_session_service_is_an_error_that_says_so(front, tmp_path, capsys, monkeypatch):
+    front.status = 404
+    assert cli.main(SAVE) == 1 and "does not answer like a session service" in capsys.readouterr().err
+    monkeypatch.setenv("AGENTLOOM_SESSION_URL", "sessions.example.com")
+    assert cli.main(SAVE) == 1 and "AGENTLOOM_SESSION_URL must start with https://" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("where", ["verify", "checkpoint_storage_ready"])
+def test_a_service_without_its_database_says_only_that(world, monkeypatch, where):
+    def away(*a):
+        raise pymysql.err.OperationalError(2003, "Can't connect to MySQL server on '10.0.0.5'")
+
+    if where == "verify":
+        monkeypatch.setattr("agentloom_runtime.session.service.verify", away)
+    else:
+        world.store.checkpoint_storage_ready = away
+    status, body = world.service.handle(world.alice, "checkpoint_capabilities", {"agent_id": "alice"})
+    assert status == 503 and body["error"] == {"code": "unavailable", "message": "the service cannot use its database"}
+
+
+@pytest.fixture()
 def doctor(live, monkeypatch, tmp_path):
     """Run the command the bootstrap names when `resume` fails, on a member's computer: it has no database."""
     live.store.checkpoint_storage_ready = lambda: True
@@ -397,8 +459,8 @@ def doctor(live, monkeypatch, tmp_path):
     monkeypatch.setenv("AGENTLOOM_SESSION_TOKEN", live.alice)
     monkeypatch.setenv("AGENTLOOM_AGENT_ID", "alice")
 
-    def run(capsys):
-        code = cli.main(["doctor", "--json"])
+    def run(capsys, *more):
+        code = cli.main(["doctor", "--json", *more])
         return code, {c["check"]: c for c in json.loads(capsys.readouterr().out)}
 
     return run
@@ -415,6 +477,7 @@ def test_doctor_asks_the_service_and_no_database(live, doctor, capsys):
     ({"AGENTLOOM_SESSION_TOKEN": "als_000000000000_" + "0" * 64}, "scripts/enroll_device.py --device"),
     ({"AGENTLOOM_SESSION_TOKEN": ""}, "AGENTLOOM_SESSION_TOKEN"),
     ({"AGENTLOOM_SESSION_URL": "http://127.0.0.1:1"}, "unreachable at http://127.0.0.1:1"),
+    ({"AGENTLOOM_SESSION_URL": "sessions.example.com"}, "must start with https://"),
     ({"AGENTLOOM_AGENT_ID": "bob"}, "does not match"),
 ])
 def test_doctor_names_why_the_service_would_not_take_the_work(live, doctor, capsys, monkeypatch, change, says):
@@ -423,6 +486,12 @@ def test_doctor_names_why_the_service_would_not_take_the_work(live, doctor, caps
     code, checks = doctor(capsys)
     assert code == 1 and checks["session service"]["status"] == "fail" and says in checks["session service"]["detail"]
     assert "0" * 64 not in json.dumps(checks)
+
+
+def test_doctor_looks_at_this_machines_database_too_when_a_schema_is_named(doctor, capsys, monkeypatch):
+    monkeypatch.setattr(cli, "_database_checks", lambda group: [("migrations", "fail", group)])
+    code, checks = doctor(capsys, "--group", "all")
+    assert code == 1 and checks["session service"]["status"] == "ok" and checks["migrations"]["detail"] == "all"
 
 
 def test_doctor_without_an_agent_id_blames_only_that(doctor, capsys, monkeypatch):

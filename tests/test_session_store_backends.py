@@ -12,8 +12,6 @@ session tables there. Never point it at a database whose data matters.
 from __future__ import annotations
 
 import os
-import re
-import subprocess
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
@@ -22,10 +20,9 @@ from threading import Barrier
 
 import pytest
 
-from agentloom_runtime.db import connect, migrate
+from agentloom_runtime.db import connect, dialect, migrate
 from agentloom_runtime.memory import index_events
-from agentloom_runtime.session import elsewhere, identity, store
-from agentloom_runtime.session.backend import store as chosen_store
+from agentloom_runtime.session import store
 from agentloom_runtime.session.identity import HostContext
 from agentloom_runtime.session.service import SessionService
 from agentloom_runtime.session.tokens import MemoryAuditSink, MemoryTokenStore
@@ -73,6 +70,25 @@ def backend(request, tmp_path, monkeypatch):
 
 def _open(lane="default", host=HOST_A, **kw):
     return store.open_session(A, OP, WS, host=host, lane=lane, **kw)
+
+
+@pytest.mark.skipif(not MYSQL_URL, reason="only a server can end a connection")
+@pytest.mark.parametrize("backend", ["mysql"], indirect=True)
+def test_a_connection_that_the_server_ends_is_reported_as_that(backend, monkeypatch):
+    """Rolling back on such a connection raised an error of its own, which hid the cause."""
+    session, _ = _open()
+    latest = store._latest_checkpoint
+
+    def ended(conn, *args):
+        me = conn.execute("SELECT CONNECTION_ID() AS id").fetchone()["id"]
+        with connect() as other:
+            other.execute(f"KILL {int(me)}")
+        return latest(conn, *args)
+
+    monkeypatch.setattr(store, "_latest_checkpoint", ended)
+    with pytest.raises(Exception, match="Lost connection|gone away") as caught:
+        store.checkpoint(session.session_id, next_action="written while the database restarts")
+    assert dialect.out_of_order(caught.value)
 
 
 @pytest.mark.skipif(not MYSQL_URL, reason="transcript archive needs disposable MySQL")
@@ -304,21 +320,6 @@ def test_workspace_alias_refiles_sessions_without_dating_them(backend):
     assert _updated_at(session.session_id) == before, "re-filing must not look like activity"
     with pytest.raises(ValueError):
         store.add_workspace_alias(old_ws, "elsewhere")
-
-
-def test_work_under_the_misread_name_of_a_folder_can_be_brought_back(backend, monkeypatch, tmp_path):
-    """On Windows 0.12 read ``Prüfung``, as Git prints it, in the encoding of the country."""
-    folder = tmp_path / "Prüfung"
-    subprocess.run(["git", "init", "-q", str(folder)], check=True)
-    monkeypatch.setattr(identity.locale, "getencoding", lambda: "cp1252")
-    key = identity.detect_workspace_key(folder)
-    assert elsewhere.render_empty_lane(chosen_store, A, OP, key, folder=folder) == ""
-    store.open_session(A, OP, identity.folder_workspace_key(folder, misread=True), host=HOST_A)
-    said = elsewhere.render_empty_lane(chosen_store, A, OP, key, folder=folder)
-    old, new = re.search(r'--add "(.+)" --to "(.+)" --migrate', said).groups()
-    assert (old, new) == ("local:prã¼fung", "local:prüfung")
-    store.add_workspace_alias(old, new, migrate_existing=True)
-    assert store.search_sessions(agent_id=A, workspace_key=key) and elsewhere.render_misread(store, A, key, folder) == ""
 
 
 def test_search_sessions_filters(backend):

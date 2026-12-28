@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import sys
 from datetime import datetime, timezone
@@ -22,7 +23,14 @@ from agentloom_runtime.db.migrate import GROUPS as MIGRATION_GROUPS
 from agentloom_runtime.session.backend import RemoteUnsupported, store
 from agentloom_runtime.session.codec import CheckpointCompatibilityError, RemoteAuthError, RemoteError, RemoteUnavailable
 from agentloom_runtime.session.elsewhere import render_empty_lane
-from agentloom_runtime.session.remote import RemoteStore, Spool, checkpoint_event, checkpoint_receipt, remote_configured
+from agentloom_runtime.session.remote import (
+    URL_ENV,
+    RemoteStore,
+    Spool,
+    checkpoint_event,
+    checkpoint_receipt,
+    remote_configured,
+)
 from agentloom_runtime.session import mode as session_modes
 from agentloom_runtime.session.identity import (
     DEFAULT_LANE,
@@ -48,8 +56,6 @@ def _named_workspace(args: argparse.Namespace) -> Optional[str]:
 
 
 def _identity(args: argparse.Namespace, *, resolve_workspace: bool = True) -> tuple[str, str, str]:
-    import os
-
     agent_id = args.agent or os.environ.get(DEFAULT_AGENT_ENV)
     if not agent_id:
         raise SystemExit(
@@ -656,8 +662,6 @@ def cmd_search(args: argparse.Namespace) -> int:
 
 
 def cmd_list(args: argparse.Namespace) -> int:
-    import os
-
     sessions = store.search_sessions(
         agent_id=args.agent or os.environ.get(DEFAULT_AGENT_ENV),
         operator_id=args.operator,
@@ -940,23 +944,23 @@ def cmd_init(args: argparse.Namespace) -> int:
 
 def _service_check(agent_id: Optional[str], lane: Optional[str]) -> tuple[str, str, str]:
     """Ask the session service, as this computer, whether it takes its checkpoints. Changes nothing there."""
-    service, name = RemoteStore.from_env(), "session service"
+    name, url = "session service", os.environ[URL_ENV].strip().rstrip("/")
     if not agent_id:
-        return name, "warn", f"{service.url}: not asked, because there is no agent id"
+        return name, "warn", f"{url}: not asked, because there is no agent id"
     try:
-        can = service.require_checkpoint_events(agent_id)
-    except RuntimeError as exc:  # no answer, no access, or a service without guarded checkpoints
-        detail = str(exc) if service.url in str(exc) else f"{service.url}: {exc}"
+        can = RemoteStore.from_env().require_checkpoint_events(agent_id)
+    except Exception as exc:  # noqa: BLE001 - whatever is wrong is the result
+        detail = str(exc) if url in str(exc) else f"{url}: {exc}"
         if isinstance(exc, RemoteAuthError) and exc.code == "invalid_token":
             detail += f". {REGISTER_AGAIN}"
         return name, "fail", detail
     if can.get("default_lane_policy") == "device" and not can.get("default_lane") and explicit_lane(lane) is None:
-        return name, "fail", (f"{service.url}: every computer has its own lane there, and this one's access names no "
+        return name, "fail", (f"{url}: every computer has its own lane there, and this one's access names no "
                               "computer; register the computer, or set AGENTLOOM_SESSION_LANE")
-    return name, "ok", f"{service.url} takes this computer's checkpoints"
+    return name, "ok", f"{url} takes this computer's checkpoints"
 
 
-def _database_checks(args: argparse.Namespace) -> list[tuple[str, str, str]]:
+def _database_checks(group: str) -> list[tuple[str, str, str]]:
     """The database of this machine: its settings, whether it answers, and its schema."""
     checks: list[tuple[str, str, str]] = []
     try:
@@ -990,8 +994,7 @@ def _database_checks(args: argparse.Namespace) -> list[tuple[str, str, str]]:
     try:
         from agentloom_runtime.db import migrate
 
-        group = None if args.group == "all" else args.group
-        states = migrate.status(group, conn=conn)
+        states = migrate.status(None if group == "all" else group, conn=conn)
         blocked = [s for s in states if s.state in ("pending", "changed", "missing")]
         summary = ", ".join(
             f"{state}={sum(1 for s in states if s.state == state)}"
@@ -1073,8 +1076,6 @@ def _doctor_checks(args: argparse.Namespace) -> list[tuple[str, str, str]]:
     session service, this machine has no database and no search of its own to
     check: the service is asked instead.
     """
-    import os
-
     checks: list[tuple[str, str, str]] = []
 
     import agentloom_runtime
@@ -1089,7 +1090,10 @@ def _doctor_checks(args: argparse.Namespace) -> list[tuple[str, str, str]]:
 
     agent_id = args.agent or os.environ.get(DEFAULT_AGENT_ENV)
     remote = remote_configured()
-    checks += [_service_check(agent_id, getattr(args, "lane", None))] if remote else _database_checks(args)
+    if remote:
+        checks.append(_service_check(agent_id, getattr(args, "lane", None)))
+    if args.group or not remote:
+        checks += _database_checks(args.group or "session")
 
     checks.append((
         "agent id", "ok" if agent_id else "fail",
@@ -1422,8 +1426,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--group",
         choices=(*MIGRATION_GROUPS, "all"),
-        default="session",
-        help="which schema to verify (default: session)",
+        help="which schema to verify (default: session); with a session service, look at this machine's database too",
     )
     p.set_defaults(func=cmd_doctor)
 
