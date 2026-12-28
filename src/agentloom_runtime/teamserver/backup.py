@@ -36,6 +36,10 @@ class BackupError(RuntimeError):
     """Shown to the administrator and mailed; it names a step, never data."""
 
 
+class Stopped(BaseException):
+    """The job is ended from outside. Not an Exception: no step may take it for a failure of its own and go on."""
+
+
 def _run(command: list[str], **kw: Any) -> subprocess.CompletedProcess:
     try:
         done = subprocess.run(command, stderr=subprocess.PIPE, **kw)
@@ -259,6 +263,13 @@ class Backups:
     def run(self) -> dict[str, Any]:
         """The nightly job. Raises after writing the status and mailing the contact."""
         try:
+            return self._steps()
+        except Stopped as exc:  # at once: in a minute and a half systemd kills what is left
+            self._failed("stopped", BackupError(str(exc)))
+            raise BackupError(str(exc)) from None
+
+    def _steps(self) -> dict[str, Any]:
+        try:
             path = self.dump()
         except Exception as exc:
             self._failed("failed", exc)
@@ -290,8 +301,12 @@ def try_load(path: Path) -> dict[str, int]:
         empty(SCRATCH)
         load(path, SCRATCH)
         got = counts(SCRATCH)
-    finally:
+    except Stopped:
+        raise  # no time to tidy up, and perhaps no database that answers; the next test begins with an empty one
+    except BaseException:
         mysql(f"DROP DATABASE IF EXISTS {SCRATCH}")
+        raise
+    mysql(f"DROP DATABASE IF EXISTS {SCRATCH}")
     if not got:
         raise BackupError(f"{path.name} holds no tables")
     return got

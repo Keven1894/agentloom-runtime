@@ -23,6 +23,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.error
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
@@ -586,15 +587,20 @@ def schema_finding() -> Finding:
             Finding("ok", "database", "schema is current"))
 
 
-def settings_unreadable(path: Path) -> Optional[str]:
-    """Why the services cannot read the settings file, although root can."""
+def settings_not_read(why: Any) -> Finding:
+    return Finding("FAIL", "settings", f"{why}. Until that is corrected, nothing that was changed applies; the services go on "
+                   "with what they have, but do not start again after a restart")
+
+
+def settings_unreadable(path: Path) -> Optional[Finding]:
+    """Whether the services can read the settings file; root always can."""
     try:
         st, user = path.stat(), pwd.getpwnam(USER)
     except KeyError:
         return None  # nothing is installed yet
     bit = 0o400 if st.st_uid == user.pw_uid else 0o040 if st.st_gid == user.pw_gid else 0o004
-    return None if st.st_mode & bit else (f"{path} cannot be read by the services (mode {st.st_mode & 0o777:03o}); run: "
-                                          "agentloom-team-server install")
+    return None if st.st_mode & bit else settings_not_read(
+        f"{path} cannot be read by the services (mode {st.st_mode & 0o777:03o}); run: agentloom-team-server install")
 
 
 def domain_finding(config: TeamConfig) -> Finding:
@@ -611,15 +617,17 @@ def domain_finding(config: TeamConfig) -> Finding:
             said = reply.read(65536)
         days = None if ours else days_left(config.domain)
     except (OSError, http.client.HTTPException) as exc:
-        return Finding("FAIL", "domain", f"{config.domain} is {', '.join(found)}, but https does not work: "
-                       f"{str(getattr(exc, 'reason', exc))[:120]}. Does caddy run, and are ports 80 and 443 open?")
+        # whoever answers there may not write into a mail that people trust: of an answer, only the number
+        why = (f"HTTP {exc.code}" if isinstance(exc, urllib.error.HTTPError) else type(exc).__name__
+               if isinstance(exc, http.client.HTTPException) else str(getattr(exc, "reason", exc))[:120])
+        return Finding("FAIL", "domain", f"{config.domain} is {', '.join(found)}, but https does not work: {why}. "
+                       "Does caddy run, and are ports 80 and 443 open?")
     try:
         name = str(json.loads(said)["service"])
     except (ValueError, TypeError, KeyError):
         name = ""
     if name != f"{config.id}-team":
-        # a stranger's words do not go into a mail that people trust
-        name = name if re.fullmatch(r"[A-Za-z0-9._-]{1,60}", name) else "another web server"
+        name = name if re.fullmatch(r"[a-z][a-z0-9-]{1,39}-team", name) else "another web server"
         return Finding("FAIL", "domain", f"{config.domain} is {', '.join(found)}, and what answers there is {name}")
     if days is not None and days < 7:  # it is renewed weeks before
         return Finding("FAIL", "domain", f"the certificate ends in {days} day(s) and was not renewed. Are ports 80 and 443 "
@@ -647,9 +655,12 @@ def check(config: TeamConfig, strangers: Callable[[], dict[str, int]]) -> list[F
     values = read_env()
     wanted = _wanted(config, CURRENT.resolve(), services_env(config, values, values.get("AGENTLOOM_DB_PASSWORD", "")))
     drift = [str(p) for p, text in rendered(config).items() if not p.is_file() or p.read_text(encoding="utf-8") != text]
-    why = settings_unreadable(DEFAULT_PATH)
-    add(not why and not drift and read_json(APPLIED) == wanted, "settings", "applied", why or
-        "team.toml or a secret changed since the last install; run: agentloom-team-server install", "FAIL" if why else "warn")
+    unreadable = settings_unreadable(DEFAULT_PATH)
+    if unreadable:
+        out.append(unreadable)
+    else:
+        add(not drift and read_json(APPLIED) == wanted, "settings", "applied",
+            "team.toml or a secret changed since the last install; run: agentloom-team-server install", "warn")
 
     attempt(out, "database", lambda: _half_restored() or schema_finding())
     attempt(out, "domain", lambda: domain_finding(config))
@@ -720,7 +731,7 @@ def backup_findings(config: TeamConfig, now: Optional[float] = None) -> list[Fin
 
 def watch(config: TeamConfig, send: Callable[[str, str, str], None], *, memory: Path = STATE_DIR / "watch.json",
           look: Optional[Callable[[], Iterable[Finding]]] = None, now: Callable[[], float] = time.time,
-          settings_problem: Optional[str] = None) -> list[Finding]:
+          also: Iterable[Finding] = ()) -> list[Finding]:
     """The hourly look. A problem seen twice in a row is mailed to the contact, at most once a day each."""
     if look is None:
         def look() -> Iterable[Finding]:
@@ -733,9 +744,7 @@ def watch(config: TeamConfig, send: Callable[[str, str, str], None], *, memory: 
                     ("backup", lambda: backup_findings(config))):
                 attempt(out, label, one, seconds=LONGEST_LOOK)
             return out
-    bad = {f.label: f for f in look() if f.state == "FAIL"}
-    if settings_problem:
-        bad["settings"] = Finding("FAIL", "settings", settings_problem)
+    bad = {f.label: f for f in [*look(), *also] if f.state == "FAIL"}
     known = read_json(memory) or {}
     fresh = {label: known.get(label) or {"seen": 0, "mailed": 0} for label in bad}
     due = []

@@ -259,18 +259,26 @@ class Live:
         self.path = config_path(path)
         self._lock = threading.Lock()
         self._stamp: Any = None
+        self._said = ""
         self._config = load(self.path)
 
     def __call__(self) -> TeamConfig:
         with self._lock:
+            problem = ""
             try:
                 st = self.path.stat()
-                stamp = (st.st_mtime_ns, st.st_ctime_ns, st.st_size, st.st_ino)  # ctime: a corrected mode counts too
+                stamp = (st.st_mtime_ns, st.st_size, st.st_ino)
                 if stamp != self._stamp:
-                    self._stamp = stamp
-                    self._config = load(self.path)
-            except (OSError, ConfigError) as exc:
-                print(f"[team-server] keeping the earlier settings: {exc}", flush=True)
+                    try:
+                        self._config = load(self.path)
+                    except ConfigError as exc:
+                        problem = str(exc)
+                    self._stamp = stamp  # it was read, for better or worse: not again until it changes
+            except OSError as exc:  # it was not read (a mode, a passing error), so the next request tries again
+                problem = str(exc)
+            if problem and problem != self._said:
+                print(f"[team-server] keeping the earlier settings: {problem}", flush=True)
+            self._said = problem
             return self._config
 
 

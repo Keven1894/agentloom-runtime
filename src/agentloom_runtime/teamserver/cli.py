@@ -218,7 +218,7 @@ def _sign_out(server: Any, member_id: str) -> int:
 
 
 def _stopped(*_: Any) -> None:
-    raise backups.BackupError("it was stopped before it was done: it ran for hours, or the machine was shut down")
+    raise backups.Stopped("it was stopped before it was done: it ran for hours, or the machine was shut down")
 
 
 def cmd_backup(a: argparse.Namespace) -> int:
@@ -285,16 +285,14 @@ def cmd_upgrade(a: argparse.Namespace) -> int:
 
 def cmd_watch(a: argparse.Namespace) -> int:
     config, problem = settings.load_or_last_good()
-    try:
-        if problem is None:
-            settings.keep_good()
-            problem = host.settings_unreadable(settings.config_path())
-        problem = problem and (f"{problem}. Until that is corrected, nothing that was changed applies; the services go on with "
-                               "what they have, but do not start again after a restart")
-    except (OSError, ConfigError) as exc:
-        problem = f"no copy of the settings could be kept: {exc}"
+    found: list[host.Finding] = []
+    if problem:
+        found.append(host.settings_not_read(problem))
+    else:
+        host.attempt(found, "settings copy", settings.keep_good)
+        host.attempt(found, "settings", lambda: host.settings_unreadable(settings.config_path()))
     host.use_env()
-    bad = host.watch(config, lambda to, subject, body: mail.send(config, to, subject, body), settings_problem=problem)
+    bad = host.watch(config, lambda to, subject, body: mail.send(config, to, subject, body), also=found)
     for f in bad:
         print(f"{f.label}: {f.text}")
     return 1 if bad else 0

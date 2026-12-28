@@ -138,7 +138,7 @@ def test_the_sample_is_valid():
     ('account = "robot@example.com"', 'security = "none"', "only for a relay on this machine"),
     ('account = "robot@example.com"', 'port = "587"', "must be int"),
     ("[mail]", "[mial]", "unknown section"),
-    ('contact = "ana"', 'contact = "ana"\ntimezone = "Miami"', "not a zone name"),
+    ('contact = "ana"', 'contact = "ana"\ntimezone = "Atlantis"', "not a zone name"),
 ])
 def test_a_mistake_in_the_settings_is_named(old, new, says):
     assert old in TOML
@@ -174,6 +174,20 @@ def test_a_corrected_mode_is_noticed_like_a_corrected_text(path):
     path.chmod(0)
     assert live().member("ben")  # it cannot be read, so the service keeps what it has
     path.chmod(0o640)
+    assert live().member("ben") is None
+
+
+def test_a_passing_read_error_does_not_keep_the_old_settings_for_good(path, monkeypatch, capsys):
+    live = Live(path)
+    path.write_text(settings.without_member(TOML, "ben"))
+
+    def no_more_files(path):
+        raise OSError(24, "Too many open files")
+
+    with monkeypatch.context() as m:
+        m.setattr(settings, "load", no_more_files)
+        assert live().member("ben") and live().member("ben")
+    assert capsys.readouterr().out.count("Too many open files") == 1  # said once, not at every request
     assert live().member("ben") is None
 
 
