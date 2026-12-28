@@ -30,9 +30,11 @@ problem that it sees twice.
   tools are not offered at all.
 - **A member's id is the id of their instance.** Knowledge, shares, messages and sessions are kept under it. It must not go to
   another person later; `member add` refuses an id with a past unless told that it is the same person.
-- **A slip in `team.toml` stops nothing.** While the file cannot be read, whatever runs unattended (the services, also at the
-  next start of the machine, the backup and the hourly check) goes on with the last settings that could be read
-  (`/etc/agentloom-team/last-good/`), and the contact is told which line is wrong. A command given by hand refuses instead.
+- **A slip in `team.toml` stops nothing that runs.** While the file cannot be read, the services go on with the settings they
+  have, and the backup and the hourly check with a copy of the last ones that could be read
+  (`/etc/agentloom-team/last-good/`, root only). The contact is told which line is wrong. A service that is started then
+  refuses: the copy may still name somebody who was taken out since. It comes up by itself once the line is corrected.
+- **The hourly check cannot be stopped by what it finds.** Every look is guarded and has a time limit, and it only reads.
 - **Taking a name out of `team.toml` is enough** to stop that person at the tools and the page. `member remove` also ends the
   tokens, which stops the session service, and deletes the knowledge and shares.
 - **A name that does not exist gets the same answer** as one that does, and mail is sent after the answer, so the time tells

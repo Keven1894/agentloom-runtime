@@ -10,6 +10,7 @@ not answer, ``current`` goes back to the one before.
 from __future__ import annotations
 
 import hashlib
+import http.client
 import json
 import os
 import pwd
@@ -30,7 +31,7 @@ from agentloom_runtime import __version__ as VERSION
 from agentloom_runtime.kg.team import KEYWORDS, TEAM_TABLE
 from agentloom_runtime.teamserver import mail
 from agentloom_runtime.teamserver.app import STATE_DIR, read_json
-from agentloom_runtime.teamserver.backup import DATABASE, DIRECTORY, HALF, files, mysql
+from agentloom_runtime.teamserver.backup import DATABASE, DIRECTORY, HALF, BackupError, files, mysql
 from agentloom_runtime.teamserver.config import DEFAULT_PATH, TeamConfig
 
 USER = "agentloom-team"
@@ -160,7 +161,8 @@ WantedBy=multi-user.target
 """
 
 
-def _job(what: str, command: str) -> str:
+def _job(what: str, command: str, longest: str) -> str:
+    # Without a limit a job that hangs is never over, and its timer never starts another.
     return f"""[Unit]
 Description=AgentLoom team server: {what}
 After=network-online.target mysql.service
@@ -169,6 +171,7 @@ Wants=network-online.target
 [Service]
 Type=oneshot
 ExecStart={COMMAND} {command}
+TimeoutStartSec={longest}
 Nice=10
 """
 
@@ -218,10 +221,10 @@ def rendered(config: TeamConfig) -> dict[Path, str]:
                              "--private-sessions --guarded-agent * --device-lane-agent *", by_words),
         UNITS / "agentloom-team-web.service": _service(
             "web page", "python -m agentloom_runtime.teamserver.web", by_words),
-        UNITS / "agentloom-team-backup.service": _job("nightly backup", "backup"),
+        UNITS / "agentloom-team-backup.service": _job("nightly backup", "backup", "6h"),
         UNITS / "agentloom-team-backup.timer": _timer(
             "nightly backup", f"OnCalendar=*-*-* 03:15:00 {zone}\nRandomizedDelaySec=10m"),
-        UNITS / "agentloom-team-watch.service": _job("hourly check", "watch"),
+        UNITS / "agentloom-team-watch.service": _job("hourly check", "watch", "15min"),
         UNITS / "agentloom-team-watch.timer": _timer("hourly check", "OnCalendar=hourly\nRandomizedDelaySec=5m"),
         CADDY_SITE: caddy_site(config),
     }
@@ -527,18 +530,52 @@ class Finding:
     text: str
 
 
-def database_finding() -> Finding:
-    if (STATE_DIR / HALF).exists():
-        return Finding("FAIL", "database", "a restore broke off, so it is incomplete and the services do not start; run: "
-                                           "agentloom-team-server restore FILE --yes --discard-present")
-    from agentloom_runtime.db.migrate import status
-
+def attempt(out: list[Finding], label: str, look: Callable[[], Finding | list[Finding] | None]) -> None:
+    """Add what one look finds; a look that breaks is a finding too, and must not hide the others."""
     try:
-        left = [s.migration.filename for s in status() if s.state != "applied"]
-    except Exception as exc:  # noqa: BLE001 - whatever the driver raises
-        return Finding("FAIL", "database", f"does not answer ({str(exc)[:120]}); see: journalctl -u mysql -n 50")
+        found = look()
+    except Exception as exc:  # noqa: BLE001
+        found = Finding("FAIL", label, f"{type(exc).__name__}: {str(exc)[:200]}")
+    out += found if isinstance(found, list) else [found] if found else []
+
+
+def _half_restored() -> Optional[Finding]:
+    return Finding("FAIL", "database", "a restore broke off, so it is incomplete and the services do not start; run: "
+                   "agentloom-team-server restore FILE --yes --discard-present") if (STATE_DIR / HALF).exists() else None
+
+
+def schema_finding() -> Finding:
+    from agentloom_runtime.db import connect
+    from agentloom_runtime.db.migrate import inspect_migrations
+
+    conn = connect()
+    try:
+        left = [s.migration.filename for s in inspect_migrations(conn).states if s.state != "applied"]
+    finally:
+        conn.close()
     return (Finding("FAIL", "database", f"not applied or changed: {', '.join(left[:4])}; run install") if left else
             Finding("ok", "database", "schema is current"))
+
+
+def database_answers() -> Finding:
+    """For the hourly check: one read with a time limit, because a database that hangs must not take the check with it.
+    It writes nothing: an empty database with a table in it would pass for something worth a backup."""
+    try:
+        mysql("SELECT COUNT(*) FROM agentloom_schema_history", DATABASE, timeout=30)
+    except BackupError as exc:
+        return Finding("FAIL", "database", f"{exc}; see: journalctl -u mysql -n 50")
+    return Finding("ok", "database", "answers")
+
+
+def settings_unreadable(path: Path) -> Optional[str]:
+    """Why the services cannot read the settings file, although root can."""
+    try:
+        st, user = path.stat(), pwd.getpwnam(USER)
+    except KeyError:
+        return None  # nothing is installed yet
+    bit = 0o400 if st.st_uid == user.pw_uid else 0o040 if st.st_gid == user.pw_gid else 0o004
+    return None if st.st_mode & bit else (f"{path} cannot be read by the services (mode {st.st_mode & 0o777:03o}); run: "
+                                          "agentloom-team-server install")
 
 
 def domain_finding(config: TeamConfig) -> Finding:
@@ -552,13 +589,17 @@ def domain_finding(config: TeamConfig) -> Finding:
         context = ssl.create_default_context(
             cafile="/var/lib/caddy/.local/share/caddy/pki/authorities/local/root.crt" if ours else None)
         with urllib.request.urlopen(f"{config.url}/health", timeout=15, context=context) as reply:
-            name = json.load(reply).get("service")
+            said = reply.read(65536)
         days = None if ours else days_left(config.domain)
-    except OSError as exc:
+    except (OSError, http.client.HTTPException) as exc:
         return Finding("FAIL", "domain", f"{config.domain} is {', '.join(found)}, but https does not work: "
                        f"{str(getattr(exc, 'reason', exc))[:120]}. Does caddy run, and are ports 80 and 443 open?")
+    try:
+        name = json.loads(said)["service"]
+    except (ValueError, TypeError, KeyError):
+        name = "another web server"
     if name != f"{config.id}-team":
-        return Finding("FAIL", "domain", f"{config.url} is answered by {name!r}")
+        return Finding("FAIL", "domain", f"{config.domain} is {', '.join(found)}, and what answers there is {name}")
     if days is not None and days < 7:  # it is renewed weeks before
         return Finding("FAIL", "domain", f"the certificate ends in {days} day(s) and was not renewed. Are ports 80 and 443 "
                        "open? See: journalctl -u caddy -n 50")
@@ -578,12 +619,6 @@ def check(config: TeamConfig, strangers: Callable[[], dict[str, int]]) -> list[F
     def add(good: bool, label: str, fine: str, bad: str, state: str = "FAIL") -> None:
         out.append(Finding("ok" if good else state, label, fine if good else bad))
 
-    def attempt(label: str, look: Callable[[], None]) -> None:
-        try:
-            look()
-        except Exception as exc:  # noqa: BLE001 - one broken part must not hide the others
-            out.append(Finding("FAIL", label, f"{type(exc).__name__}: {str(exc)[:200]}"))
-
     version = installed_version()
     add(version == VERSION, "version", f"{version}", f"installed {version}, this command is {VERSION}")
     for name, good in answers(config, seconds=0).items():
@@ -591,11 +626,12 @@ def check(config: TeamConfig, strangers: Callable[[], dict[str, int]]) -> list[F
     values = read_env()
     wanted = _wanted(config, CURRENT.resolve(), services_env(config, values, values.get("AGENTLOOM_DB_PASSWORD", "")))
     drift = [str(p) for p, text in rendered(config).items() if not p.is_file() or p.read_text(encoding="utf-8") != text]
-    add(not drift and read_json(APPLIED) == wanted, "settings", "applied",
-        "team.toml or a secret changed since the last install; run: agentloom-team-server install", "warn")
+    why = settings_unreadable(DEFAULT_PATH)
+    add(not why and not drift and read_json(APPLIED) == wanted, "settings", "applied", why or
+        "team.toml or a secret changed since the last install; run: agentloom-team-server install", "FAIL" if why else "warn")
 
-    attempt("database", lambda: out.append(database_finding()))
-    attempt("domain", lambda: out.append(domain_finding(config)))
+    attempt(out, "database", lambda: _half_restored() or schema_finding())
+    attempt(out, "domain", lambda: domain_finding(config))
     ready = bool(values.get(mail.PASSWORD_ENV)) or config.mail.security == "none"
     add(ready, "mail", "configured; test it with: agentloom-team-server test-mail",
         f"no password, so nobody can sign in; run: agentloom-team-server set-secret {mail.PASSWORD_ENV}")
@@ -617,11 +653,11 @@ def check(config: TeamConfig, strangers: Callable[[], dict[str, int]]) -> list[F
             add(why is None, "search", f"by meaning, {config.embedding_model}; text is sent to OpenAI",
                 f"by words for now, and new knowledge is refused. {why}")
 
-    attempt("search", search)
-    out += backup_findings(config)
+    attempt(out, "search", search)
+    attempt(out, "backup", lambda: backup_findings(config))
     timers = [t for t in TIMERS if run("systemctl", "is-active", t, check=False).stdout.strip() != "active"]
     add(not timers, "schedule", "backup and hourly check are scheduled", f"not running: {', '.join(timers)}")
-    attempt("access", lambda: add(not strangers(), "access", "every live token belongs to a member",
+    attempt(out, "access", lambda: add(not strangers(), "access", "every live token belongs to a member",
                                   "tokens of people who are not in team.toml: " + ", ".join(sorted(strangers()))
                                   + "; run: agentloom-team-server member remove <id>"))
     return out
@@ -663,17 +699,21 @@ def backup_findings(config: TeamConfig, now: Optional[float] = None) -> list[Fin
 
 def watch(config: TeamConfig, send: Callable[[str, str, str], None], *, memory: Path = STATE_DIR / "watch.json",
           look: Optional[Callable[[], Iterable[Finding]]] = None, now: Callable[[], float] = time.time,
-          settings_problem: Optional[Exception] = None) -> list[Finding]:
+          settings_problem: Any = None) -> list[Finding]:
     """The hourly look. A problem seen twice in a row is mailed to the contact, at most once a day each."""
     if look is None:
         def look() -> Iterable[Finding]:
-            return [Finding("ok" if good else "FAIL", name, "" if good else "does not answer")
-                    for name, good in answers(config, seconds=20).items()] + [
-                database_finding(), domain_finding(config)] + backup_findings(config)
+            out: list[Finding] = []
+            attempt(out, "services", lambda: [Finding("ok" if good else "FAIL", name, "" if good else "does not answer")
+                                              for name, good in answers(config, seconds=20).items()])
+            attempt(out, "database", lambda: _half_restored() or database_answers())
+            attempt(out, "domain", lambda: domain_finding(config))
+            attempt(out, "backup", lambda: backup_findings(config))
+            return out
     bad = {f.label: f for f in look() if f.state == "FAIL"}
     if settings_problem:
-        bad["settings"] = Finding("FAIL", "settings", f"{settings_problem}. The server goes on with the last good ones, "
-                                  "and nothing that was changed since then applies")
+        bad["settings"] = Finding("FAIL", "settings", f"{settings_problem}. Until that is corrected, nothing that was "
+                                  "changed applies; the services go on with what they have, but do not start again after a restart")
     known = read_json(memory) or {}
     fresh = {label: known.get(label) or {"seen": 0, "mailed": 0} for label in bad}
     due = []

@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import getpass
+import os
 import sys
 from pathlib import Path
 from typing import Any, Optional, Sequence
@@ -44,8 +45,15 @@ def _backups(config: TeamConfig) -> backups.Backups:
 
 
 def _replace(path: Path, text: str) -> None:
-    settings.write(path, text, like=path)
-    settings.keep_good(path)  # at once: somebody who was removed must not come back with the older copy
+    """Change the settings file in one step, keeping its owner and mode; the services read it at any time."""
+    st = path.stat()
+    new = path.with_name(path.name + ".new")
+    new.write_text(text, encoding="utf-8")
+    if os.geteuid() == 0:
+        os.chown(new, st.st_uid, st.st_gid)
+    new.chmod(st.st_mode & 0o777)
+    new.replace(path)
+    settings.keep_good(path)
 
 
 def cmd_init(a: argparse.Namespace) -> int:
@@ -54,7 +62,7 @@ def cmd_init(a: argparse.Namespace) -> int:
         raise ConfigError(f"{path} exists already; edit it")
     if settings.last_good(path).is_file():
         raise ConfigError(f"{path} is gone, but this server had settings. Put them back: "
-                          f"cp -p {settings.last_good(path)} {path}")
+                          f"cp {settings.last_good(path)} {path} && agentloom-team-server install")
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(settings.SAMPLE, encoding="utf-8")
     print(f"Wrote {path}. Put in your company, domain and people, then run:\n"
@@ -263,6 +271,7 @@ def cmd_watch(a: argparse.Namespace) -> int:
     config, problem = settings.load_or_last_good()
     if problem is None:
         settings.keep_good()
+        problem = host.settings_unreadable(settings.config_path())
     host.use_env()
     bad = host.watch(config, lambda to, subject, body: mail.send(config, to, subject, body), settings_problem=problem)
     for f in bad:
@@ -278,6 +287,7 @@ def cmd_reindex(a: argparse.Namespace) -> int:
     if problem:
         raise ConfigError(f"nothing was changed, because search by meaning would not work. {problem}")
     host.install(config)  # the services search with the new setting; by words until the rows have their vectors
+    settings.keep_good()
     from agentloom_runtime.db import connect
 
     conn = connect()

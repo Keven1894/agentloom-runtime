@@ -254,30 +254,34 @@ def test_the_hourly_look_mails_a_lasting_problem_once_a_day(tmp_path):
 
 
 def test_the_hourly_look_covers_the_database_and_the_way_in(tmp_path, monkeypatch):
-    from agentloom_runtime.db import migrate
-
     config, sent = parse(TOML), []
     monkeypatch.setattr(host, "STATE_DIR", tmp_path)
     monkeypatch.setattr(host, "answers", lambda config, seconds: {"agentloom-team-mcp": True})
-    monkeypatch.setattr(host, "backup_findings", lambda config: [])
 
-    def no_database():
-        raise ConnectionError("Can't connect to MySQL server on '127.0.0.1'")
+    def broken(config):
+        raise RuntimeError("this look is broken")
+
+    def no_database(sql, database, timeout):
+        assert sql.startswith("SELECT ") and timeout <= 60  # writes nothing and cannot hang
+        raise backup.BackupError("mysql gave no answer within 30 seconds")
 
     def no_name(*a, **kw):
         raise OSError("not known")
 
-    monkeypatch.setattr(migrate, "status", no_database)
+    monkeypatch.setattr(host, "backup_findings", broken)
+    monkeypatch.setattr(host, "mysql", no_database)
     monkeypatch.setattr(host.socket, "getaddrinfo", no_name)
     for _ in range(2):
         host.watch(config, lambda *m: sent.append(m), memory=tmp_path / "watch.json")
-    assert "- database: does not answer (Can't connect to MySQL" in sent[0][2] and "team.example.com has no DNS record" in sent[0][2]
+    # all three in one mail: a look that breaks hides nothing
+    assert all(x in sent[0][2] for x in ("- database: mysql gave no answer", "team.example.com has no DNS record",
+                                         "- backup: RuntimeError: this look is broken"))
 
     class Reply:
         status = 200
 
         def __init__(self, service):
-            self.body = json.dumps({"service": service}).encode()
+            self.body = json.dumps({"service": service}).encode() if service else b"<html>This domain is for sale</html>"
 
         def read(self, *_):
             return self.body
@@ -286,17 +290,35 @@ def test_the_hourly_look_covers_the_database_and_the_way_in(tmp_path, monkeypatc
         __exit__ = lambda self, *a: None  # noqa: E731
 
     monkeypatch.setattr(host.socket, "getaddrinfo", lambda *a, **kw: [(0, 0, 0, "", ("203.0.113.7", 443))])
-    for service, days, word in (("acme-team", 40, "answers"), ("acme-team", 3, "ends in 3 day(s)"), ("other", 40, "answered by 'other'")):
+    for service, days, word in (("acme-team", 40, "team.example.com answers"), ("acme-team", 3, "ends in 3 day(s)"),
+                                ("other-team", 40, "what answers there is other-team"), (None, 40, "is another web server")):
         monkeypatch.setattr(host.urllib.request, "urlopen", lambda *a, service=service, **kw: Reply(service))
         monkeypatch.setattr(host, "days_left", lambda domain, days=days: days)
         found = host.domain_finding(config)
-        assert word in found.text and found.state == ("ok" if word == "answers" else "FAIL")
+        assert word in found.text and found.state == ("ok" if word.endswith("com answers") else "FAIL")
 
     def refused(*a, **kw):
         raise host.ssl.SSLCertVerificationError("certificate has expired")
 
     monkeypatch.setattr(host.urllib.request, "urlopen", refused)
     assert "https does not work" in host.domain_finding(config).text and "has expired" in host.domain_finding(config).text
+
+
+def test_settings_that_only_root_can_read_are_told(tmp_path, monkeypatch):
+    path = tmp_path / "team.toml"
+    path.write_text(TOML)
+    st = path.stat()
+    for uid, gid, mode, fine in ((st.st_uid + 1, st.st_gid, 0o640, True), (st.st_uid + 1, st.st_gid + 1, 0o644, True),
+                                 (st.st_uid + 1, st.st_gid, 0o600, False), (st.st_uid + 1, st.st_gid + 1, 0o640, False)):
+        path.chmod(mode)
+        monkeypatch.setattr(host.pwd, "getpwnam", lambda name, uid=uid, gid=gid: type("P", (), {"pw_uid": uid, "pw_gid": gid}))
+        assert (host.settings_unreadable(path) is None) is fine
+
+    def nobody(name):
+        raise KeyError(name)
+
+    monkeypatch.setattr(host.pwd, "getpwnam", nobody)
+    assert host.settings_unreadable(path) is None  # nothing is installed yet
 
 
 def test_backup_findings_name_an_old_and_a_failed_backup(tmp_path, monkeypatch):
@@ -602,7 +624,6 @@ def test_members_from_the_command_line(tmp_path, monkeypatch, capsys):
     assert f"--name dee --team-of {settings.load(path).id} --service-url {settings.load(path).url} --pack general" in said
     assert "Send this to Dee Example" in said and "dee@example.com" in said and "#2-join-a-team" in said
     assert settings.load(path).member("dee") and settings.load(settings.last_good(path)).member("dee")
-    assert settings.last_good(path).stat().st_mode & 0o777 == 0o640
     assert path.stat().st_mode & 0o777 == 0o640
     before = path.read_text()
     assert cli.main(["member", "add", "eli", "--name", "Eli", "--email", "not-an-address"]) == 2
@@ -610,4 +631,4 @@ def test_members_from_the_command_line(tmp_path, monkeypatch, capsys):
     assert "contact" in capsys.readouterr().err and path.read_text() == before
     assert cli.main(["init"]) == 2 and path.read_text() == before
     path.unlink()  # on a server that has settings an example must not take their place
-    assert cli.main(["init"]) == 2 and not path.exists() and f"cp -p {settings.last_good(path)} {path}" in capsys.readouterr().err
+    assert cli.main(["init"]) == 2 and not path.exists() and f"cp {settings.last_good(path)} {path} && " in capsys.readouterr().err

@@ -208,8 +208,11 @@ def last_good(path: Optional[os.PathLike | str] = None) -> Path:
 
 
 def load_or_last_good(path: Optional[os.PathLike | str] = None) -> tuple[TeamConfig, Optional[Exception]]:
-    """For everything that runs unattended: the settings or, while they cannot be read, the last ones that could,
-    and what is wrong. A slip of the pen must not stop the backups, or the services at the next reboot."""
+    """For root's own jobs: the settings or, while they cannot be read, the last ones that could, and what is wrong.
+
+    A slip of the pen must not stop the backups. The services do not start from this copy: it can be older than
+    what they last had, and may still name somebody who was taken out since.
+    """
     try:
         return load(path), None
     except (OSError, ConfigError) as exc:
@@ -228,41 +231,31 @@ def good_file(path: Optional[os.PathLike | str] = None) -> Path:
     return config_path(path)
 
 
-def write(path: Path, text: str, like: Path) -> None:
-    """In one step and with the owner and mode of ``like``; the services read these files at any time."""
-    st = like.stat()
-    new = path.with_name(path.name + ".new")
-    new.write_text(text, encoding="utf-8")
-    if os.geteuid() == 0:
-        os.chown(new, st.st_uid, st.st_gid)
-    new.chmod(st.st_mode & 0o777)
-    new.replace(path)
-
-
 def keep_good(path: Optional[os.PathLike | str] = None) -> None:
-    """Keep a copy of settings that can be read. The commands that root runs do this, by hand and by timer."""
+    """Keep a copy of settings that can be read, for root only. Root's commands do this, by hand and by timer."""
     where, copy = config_path(path), last_good(path)
     text = where.read_text(encoding="utf-8")
     parse(text)
+    copy.parent.mkdir(mode=0o700, exist_ok=True)
     if not copy.is_file() or copy.read_text(encoding="utf-8") != text:
-        copy.parent.mkdir(exist_ok=True)
-        copy.parent.chmod(0o755)
-        write(copy, text, like=where)
+        new = copy.with_name(copy.name + ".new")
+        new.unlink(missing_ok=True)
+        with os.fdopen(os.open(new, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8") as fh:
+            fh.write(text)
+        new.replace(copy)
 
 
 class Live:
     """The settings as they are now: read again when the file changes, so a new member needs no restart.
 
-    A file that has become invalid keeps the last good settings for the services; the hourly check tells the contact.
+    A file that has become invalid keeps the settings a service has; the hourly check tells the contact.
     """
 
     def __init__(self, path: Optional[os.PathLike | str] = None):
         self.path = config_path(path)
         self._lock = threading.Lock()
         self._stamp: Any = None
-        self._config, problem = load_or_last_good(self.path)
-        if problem:
-            print(f"[team-server] starting with the last good settings: {problem}", flush=True)
+        self._config = load(self.path)
 
     def __call__(self) -> TeamConfig:
         with self._lock:

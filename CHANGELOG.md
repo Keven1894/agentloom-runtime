@@ -7,7 +7,7 @@
   new extra `server`. One settings file (`team.toml`) names the team, the domain, the mailbox and the members; `install` adds
   MySQL and Caddy, creates the database, starts the tool service, the session service and the web page behind HTTPS, and
   schedules backups and an hourly check that mails the contact when something needs attention; a slip in `team.toml` stops
-  neither them nor the services. Run it again and it changes only what differs. `check` lists what works and what
+  neither them nor the running services. Run it again and it changes only what differs. `check` lists what works and what
   does not; `upgrade VERSION` backs up first and goes back if the new version does not answer; `member add | remove | revoke`,
   `backup | restore-test | restore`, `reindex`. Details: `docs/service/team-server.md`; the guide for people is in the
   AgentLoom manual.

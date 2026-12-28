@@ -41,14 +41,16 @@ def _run(command: list[str], **kw: Any) -> subprocess.CompletedProcess:
         done = subprocess.run(command, stderr=subprocess.PIPE, **kw)
     except FileNotFoundError:
         raise BackupError(f"{command[0]} is not installed") from None
+    except subprocess.TimeoutExpired as exc:
+        raise BackupError(f"{command[0]} gave no answer within {exc.timeout:.0f} seconds") from None
     if done.returncode != 0:
         raise BackupError(f"{command[0]} failed ({done.returncode}): {done.stderr.decode('utf-8', 'replace').strip()[-300:]}")
     return done
 
 
-def mysql(sql: str, database: Optional[str] = None) -> list[list[str]]:
+def mysql(sql: str, database: Optional[str] = None, timeout: Optional[float] = None) -> list[list[str]]:
     done = _run(["mysql", "-u", "root", "-N", "-B", *([database] if database else [])],
-                input=sql.encode(), stdout=subprocess.PIPE)
+                input=sql.encode(), stdout=subprocess.PIPE, timeout=timeout)
     return [line.split("\t") for line in done.stdout.decode("utf-8").splitlines()]
 
 
