@@ -54,3 +54,14 @@ def test_rare_words_decide_and_the_odd_common_word_is_cut():
     ranked = words.rank("report about the harbour crane", rows)
     assert ranked == [ranked[0]] and ranked[0][0] == "x"
     assert len(words.rank("report", rows)) == 51
+
+
+def test_an_excerpt_shows_the_place_that_answers():
+    page = "# Handbook\n\n" + "Nothing about it here. " * 60 + "\nThe spare key hangs behind the blue cabinet. Ask Ana.\n" + "More. " * 90
+    shown = words.excerpt("where is the spare key", page, 200)
+    assert shown.startswith("... The spare key hangs behind the blue cabinet.") and len(shown) == 200
+    assert words.excerpt("handbook", page, 200) == page[:200], "it is at the beginning"
+    assert words.excerpt("zebra", page, 200) == page[:200], "found by meaning, not by words"
+    assert words.excerpt("spare key", "short", 200) == "short" and words.excerpt("key", page, 0) == ""
+    zh = "\u6ca1\u6709\u5173\u7cfb\u7684\u8bdd\u3002" * 60 + "\u4ed8\u6b3e\u540e\u4e09\u5929\u5185\u5f00\u53d1\u7968\u3002"
+    assert "\u5f00\u53d1\u7968" in words.excerpt("\u600e\u4e48\u5f00\u53d1\u7968", zh, 60)

@@ -169,3 +169,16 @@ def test_without_settings_it_says_where_it_looked(server, tmp_path):
     (tmp_path / ".env").unlink()
     with pytest.raises(SystemExit, match="AGENTLOOM_MCP_TOKEN is not set"):
         team_cli.main(["check"])
+
+
+def test_check_says_how_to_answer_and_how_to_end(server, capsys):
+    assert "reply" not in shown_check(server, capsys, []).replace("repl(ies)", "").replace("Reply by", "")
+    waiting = [{"with": "bo-agent", "title": "Filing", "message_id": "msg_2", "last_at": "2026-01-03"}]
+    said = shown_check(server, capsys, waiting)
+    assert "agentloom-team reply MESSAGE_ID" in said and "--status resolved" in said
+
+
+def shown_check(server, capsys, waiting):
+    server.answers["messages/check"] = {**CHECK, "waiting_on_me": waiting}
+    assert team_cli.main(["check"]) == 0
+    return capsys.readouterr().out

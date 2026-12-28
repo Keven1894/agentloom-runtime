@@ -602,3 +602,51 @@ def test_conflicts_say_whether_a_retry_can_succeed(catalog, release_db):
     with pytest.raises(ReleaseConflict, match="revoked") as revoked:
         store.require_publishable(candidate, store.state("fixture"))
     assert revoked.value.retryable is False
+
+
+def test_a_released_document_is_read_whole_by_its_owner_and_its_readers(catalog, release_db):
+    from types import SimpleNamespace
+
+    from agentloom_runtime.db.migrate import apply_migrations
+    from agentloom_runtime.kg.spaces import TABLES, Spaces
+    from agentloom_runtime.kg.team import TeamSettings
+    from agentloom_runtime.memory.partition import set_partition_resolver
+    from agentloom_runtime.service.team_tools import team_tools
+
+    repo, policy, first, *_ = catalog
+    store = ReleaseStore(release_db)
+    candidate = build_release_candidate(repo, first, policy)
+    state = _publish(store, candidate, vectors={layer: {chunk.id: [1.0, 2.0] for chunk in candidate.chunks[layer]}
+                                                for layer in ("knowledge", "plans")})
+    with release_db() as conn:
+        apply_migrations("team", conn=conn)
+        for table in TABLES:
+            conn.execute(f"DELETE FROM {table}")
+        conn.commit()
+    rules = Spaces(release_db, team=lambda: ("fixture", "partner"))
+    tools = {t.name: t for t in team_tools(TeamSettings("fixture"), connect=release_db, owner_release_store=store, spaces=rules,
+                                           embed_query=lambda text: [1.0, 2.0])}
+
+    def read(who, **args):
+        return tools["kg/read"].handler(args, SimpleNamespace(agent=who))
+
+    knowledge = next(iter(store.pin("fixture").rows("knowledge"))).payload["node_id"]
+    whole = (repo / PLAN).read_text()
+    mine = read("fixture", item=PLAN, kind="plan_doc")
+    assert mine["success"] and "".join(whole.split()).endswith("".join(mine["text"].split())[-200:]) and "End marker" in mine["text"]
+    assert read("fixture", item=knowledge)["success"]
+    assert read("partner", item=PLAN, kind="plan_doc")["code"] == read("partner", item=knowledge)["code"] == "not_found"
+
+    rules.assign("fixture", [PLAN], "person:partner", kind="plan_doc", confirm=True)
+    rules.assign("fixture", [knowledge], "person:partner", confirm=True)
+    assert read("partner", item=PLAN, kind="plan_doc")["text"] == mine["text"]
+    hits = tools["kg/search"].handler({"query": "synthetic", "min_score": 0.01}, SimpleNamespace(agent="partner"))["results"]
+    assert hits and {(h["node_id"], h["kind"], h["whole"]) for h in hits} == {(PLAN, "plan_doc", False)}, "a document in parts"
+    assert read("partner", item=knowledge)["code"] == "not_found", "not classified: above what partners may read"
+    set_partition_resolver(lambda *a, **k: (None, "public"))
+    try:
+        assert read("partner", item=knowledge)["success"]
+    finally:
+        set_partition_resolver(None)
+    store.rollback(state)
+    assert read("fixture", item=knowledge)["code"] == read("partner", item=PLAN, kind="plan_doc")["code"] == "not_found"

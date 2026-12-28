@@ -435,8 +435,12 @@ def test_two_people_see_only_their_own_things(acme):
     assert "Nothing found" in ben("GET", "/search?q=north+dock").body
     assert ana("POST", "/share", item="a1", audience="person:ben", yes="1").to == "/sharing"
     ben.web.team.spaces.invalidate()
-    assert "from ana" in ben("GET", "/search?q=north+dock").body
-    assert "Nothing found" in cai("GET", "/search?q=north+dock").body
+    found_it = ben("GET", "/search?q=north+dock").body
+    assert "from Ana Example · shared with you" in found_it and "Nothing found" in cai("GET", "/search?q=north+dock").body
+    assert "yours · shared with Ben Example" in ana("GET", "/search?q=north+dock").body
+    url = re.search(r'href="(/item\?[^"]+)"', found_it).group(1).replace("&amp;", "&")
+    assert "north dock" in ben("GET", url).body and ana("GET", url).status == 200 and cai("GET", url).status == 404
+    assert "from Ana Example · shared with you" in ben("GET", "/sharing").body and ">Ben Example<" in ana("GET", "/sharing").body
     assert ben("POST", "/share", item="a1", audience="company", yes="1").status == 400  # not Ben's to pass on
 
     assert ana("POST", "/send", to="ben", title="<b>Friday</b>", body="Cover?", key="").to == "/messages"
@@ -468,7 +472,7 @@ def test_two_groups_of_one_name_can_both_be_shared_with(acme):
         assert f'value="group:{group}"' in page
         assert ana("POST", "/share", item="a1", audience=f"group:{group}", yes="1").to == "/sharing"
     page = ana("GET", "/sharing").body
-    assert page.count("Take back") == 2 and "group:Field (made by ana)" in page
+    assert page.count("Take back") == 2 and "group Field (made by ana)" in page
     assert ana("POST", "/unshare", item="a1", audience=f"group:{mine}").to == "/sharing"
     assert ana("GET", "/sharing").body.count("Take back") == 1
 
@@ -591,8 +595,11 @@ def test_every_time_on_the_page_is_in_the_teams_zone():
 
 def test_every_value_on_a_page_is_escaped():
     evil = "<img src=x onerror=1>\"'"
-    text = pages.results(evil, [{"instance_id": evil, "topic": evil, "node_id": evil, "audience": [evil], "excerpt": evil}], "me")
-    assert "<img" not in text and "&lt;img" in text
+    text = pages.results(evil, [{"instance_id": evil, "topic": evil, "node_id": evil, "audience": [evil], "excerpt": evil}], "me", {})
+    text += pages.item({"instance_id": evil, "item_id": evil, "audience": [evil, f"person:{evil}"], "text": evil}, "me", {evil: evil})
+    text += pages.sharing({"spaces": [], "shared_with_me": [{"owner": evil, "item_id": evil, "audience": [evil]}], "shared_by_me": [
+        {"item_id": evil, "audience": f"person:{evil}", "audience_id": evil, "expires_at": None}]}, [], [], "me", {(evil, evil): evil})
+    assert "<img" not in text and "&lt;img" in text and "onerror=1&gt;&quot;" in text
     assert "<img" not in pages.page(evil, "", team=evil, who=evil)
 
 
@@ -695,3 +702,26 @@ def test_everybody_at_once(acme, db):  # noqa: F811
     finally:
         codes.PER_NETWORK, codes.PER_MEMBER_NETWORK, codes.PER_MEMBER = codes_were
     assert sum(len(acme.devices.of(p)) for p in people) == 36
+
+
+def test_the_phone_shows_titles_and_the_whole_item(acme):
+    token = register(acme, "ana")
+    long = "Concept: Repair handbook\n\n" + "Step by step. " * 300
+    parts = [{"chunk_id": f"kg:handbook{end}", "source_file": "g.json", "node_id": "knowledge:domain:handbook", "node_type": "concept",
+              "topic": "Repair handbook", "content": text} for end, text in (
+        ("", long), ("#0001", "Concept: Repair handbook\n\nThe spare key hangs behind the blue cabinet."))]
+    assert ok(acme, "kg/sync", {"chunks": parts, "commit_sha": "c" * 40}, token)["success"]
+    ana = Browser(acme).sign_in("ana@example.com")
+    assert ">Repair handbook</option>" in ana("GET", "/sharing").body
+    preview = ana("POST", "/share", item="knowledge:domain:handbook", audience="company").body
+    assert "blue cabinet" in preview, "what is agreed to is shown whole"
+    ana("POST", "/share", item="knowledge:domain:handbook", audience="company", yes="1")
+    ben = Browser(acme).sign_in("ben@example.com")
+    page = ben("GET", "/sharing").body
+    assert ">Repair handbook</a>" in page and "everyone in the team" in page
+    hits = ben("GET", "/search?q=spare+key").body
+    assert hits.count("Repair handbook</a>") == 1 and "blue cabinet" in hits
+    whole = ben("GET", "/item?of=ana&id=knowledge%3Adomain%3Ahandbook").body
+    assert "<h1>Repair handbook</h1>" in whole and whole.count("Concept:") == 0 and "blue cabinet" in whole
+    for url in ("/item", "/item?of=ana&id=zz", "/item?of=zoe&id=knowledge%3Adomain%3Ahandbook"):
+        assert ben("GET", url).status == 404

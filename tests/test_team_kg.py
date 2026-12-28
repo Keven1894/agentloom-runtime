@@ -565,6 +565,7 @@ def test_scopes_and_classes_are_enforced(service):
 def test_search_views_through_the_service(service):
     svc, _store, tokens = service
     partner = call(svc, "kg/search", {"query": "coastal sensors", "top_k": 20}, tokens["alice"])[1]
+    assert not {"whole", "kind"} & set(partner["results"][0]), "there is no kg/read here to get the rest with"
     assert partner["view"] == "partner"
     assert {(r["instance_id"], r["node_id"]) for r in partner["results"]} == {("alice", "a1"), (OWNER, "methods")}
     owner = call(svc, "kg/search", {"query": "coastal sensors", "top_k": 20}, tokens["admin"])[1]
@@ -622,3 +623,77 @@ def test_partner_chunks_leave_out_framework_files_and_root_nodes(tmp_path, monke
     from agentloom_runtime.kg.paths import get_instance_id
 
     assert get_instance_id() == "alice"
+
+
+@pytest.fixture
+def own_pages(tmp_path, monkeypatch):
+    """An instance as AgentLoom lays it out: nodes with a title, most of them with a page."""
+    from agentloom_runtime.kg.sync import rebuild
+
+    root, kg_dir = tmp_path / "ana", tmp_path / "ana" / "agents" / "knowledge-graphs"
+    kg_dir.mkdir(parents=True)
+    long = "\n\n".join(f"## Chapter {i}\n\n" + f"Step {i} of the repair, told in detail. " * 60 for i in range(1, 12))
+    pages = {
+        "wifi": ("Guest wifi", "Guests ask for it", "Code: 1234"),
+        "fapiao": ("\u5f00\u7968\u6d41\u7a0b", "\u600e\u4e48\u5f00\u7968", "\u4ed8\u6b3e\u540e\u4e09\u5929\u5185\u5f00"),
+        "handbook": ("Repair handbook", "All steps", f"# Handbook\n\n{long}\n\n## Last chapter\n\nThe spare key hangs behind the blue cabinet."),
+        "one-line": ("Minutes", "One paragraph without an end", "word " * 3000 + "zebra"),
+        "hours": ("Hours", "9 to 5", None),
+    }
+    nodes = [{"id": "knowledge:domain:root", "data": {"title": "Root"}},
+             {"id": "knowledge:domain:rule", "data": {"title": "Never promise a discount. " * 30}}]
+    for slug, (title, description, text) in pages.items():
+        if text is not None:
+            (root / f"{slug}.md").write_text(text, encoding="utf-8")
+        nodes.append({"id": f"knowledge:domain:{slug}", "type": "concept",
+                      "data": {"title": title, "description": description, "path": f"{slug}.md"}})
+    (kg_dir / "domain-knowledge-graph.json").write_text(json.dumps({"nodes": nodes}), encoding="utf-8")
+    monkeypatch.setenv("AGENTLOOM_REPO_ROOT", str(root))
+    monkeypatch.setattr(rebuild, "REPO_ROOT", root)
+    monkeypatch.setattr(rebuild, "KG_DIR", kg_dir)
+    monkeypatch.setattr(rebuild, "EXTRACTORS", {"domain-knowledge": ("domain-knowledge-graph.json", rebuild.extract_domain_knowledge)})
+    return {slug: text for slug, (_, _, text) in pages.items()}
+
+
+def test_a_page_is_sent_whole_however_short_or_long(own_pages):
+    items = {}
+    for c in team.collect_partner_chunks():
+        items.setdefault(c["node_id"].rpartition(":")[2], []).append(c)
+    assert {slug: parts[0]["topic"] for slug, parts in items.items() if slug != "rule"} == {
+        "wifi": "Guest wifi", "fapiao": "\u5f00\u7968\u6d41\u7a0b", "handbook": "Repair handbook", "one-line": "Minutes", "hours": "Hours"}
+    assert items["wifi"][0]["content"] == "Concept: Guest wifi\n\nCode: 1234"
+    assert items["fapiao"][0]["content"].endswith(own_pages["fapiao"])
+    assert items["hours"][0]["content"] == "Concept: Hours\n\n9 to 5"
+    assert items["rule"][0]["content"].count("Never promise a discount.") > 30, "a title that is a whole paragraph is not cut"
+    assert [c["chunk_id"].rpartition(":")[2] for c in items["handbook"][:2]] == ["handbook", "handbook#0001"]
+    assert all(len(c["content"]) <= team.DEFAULT_MAX_CONTENT_CHARS for parts in items.values() for c in parts)
+    for slug in ("handbook", "one-line"):
+        sent = " ".join(c["content"].partition("\n\n")[2] for c in items[slug])
+        assert len(items[slug]) > 1 and "".join(sent.split()) == "".join(own_pages[slug].split())
+
+
+def test_the_owners_own_store_is_built_as_before(own_pages):
+    """Its deployments may decide by the topic who reads a row, so the ids stay there."""
+    from agentloom_runtime.kg.sync import rebuild
+
+    rows = {c.node_id.rpartition(":")[2]: c for c in rebuild.collect_chunks()}
+    assert rows["wifi"].topic == "knowledge:domain:wifi" and "Guests ask for it" in rows["wifi"].content
+    assert rows["handbook"].content.endswith("...(truncated)") and "one-line" in rows
+
+
+def test_an_item_in_parts_is_found_once_and_read_whole(db, conn, own_pages):
+    settings_ = team.TeamSettings(owner_instance=OWNER, embedding_model=team.KEYWORDS)
+    team.sync_instance(conn, "alice", team.collect_partner_chunks(), settings=settings_, commit_sha=C1)
+    index = team.TeamIndex(db)
+    hits = index.search_words("Where does the spare key hang?", allow=lambda m: True)
+    assert [h["node_id"] for h in hits] == ["knowledge:domain:handbook"] and "blue cabinet" in hits[0]["content"]
+    assert len([h for h in index.search_words("repair step", allow=lambda m: True) if h["node_id"].endswith("handbook")]) == 1
+    assert index.search_words("one-line", allow=lambda m: True)[0]["topic"] == "Minutes", "found by its id as well"
+    got = team.read_item(conn, "alice", "knowledge:domain:handbook")
+    assert got["topic"] == "Repair handbook" and "".join(got["text"].split()) == "".join(own_pages["handbook"].split())
+    assert team.read_item(conn, "bob", "knowledge:domain:handbook") is None
+
+    vectors = lambda texts, model=None: [[1.0, float("blue cabinet" in t), 0.0] for t in texts]  # noqa: E731
+    team.reindex(conn, team.DEFAULT_EMBED_MODEL, embed=vectors)
+    near = [h for h in index.search([0.0, 1.0, 0.0], limit=3) if h["node_id"].endswith("handbook")]
+    assert len(near) == 1 and "blue cabinet" in near[0]["content"], "by its best part"

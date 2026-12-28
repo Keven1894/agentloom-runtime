@@ -128,12 +128,14 @@ def detect_workspace_key(path: Optional[Path] = None, remote: str = "origin") ->
 
     root = Path(path or Path.cwd()).resolve()
     url = _git(["remote", "get-url", remote], root)
-    if url:
-        return normalize_workspace_key(url)
+    return normalize_workspace_key(url) if url else folder_workspace_key(root)
 
+
+def folder_workspace_key(path: Optional[Path] = None) -> str:
+    """The key of a checkout without a remote, which is also what one had before it got its remote."""
+    root = Path(path or Path.cwd()).resolve()
     toplevel = _git(["rev-parse", "--show-toplevel"], root)
-    name = Path(toplevel).name if toplevel else root.name
-    return f"local:{name}".lower()
+    return f"local:{Path(toplevel).name if toplevel else root.name}".lower()
 
 
 def resolve_operator_id(explicit: Optional[str] = None) -> str:

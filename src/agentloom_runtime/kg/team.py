@@ -38,11 +38,14 @@ Reading (``search_team``)
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
 import re
 import sqlite3
+import sys
 import threading
+from collections import Counter
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -70,6 +73,7 @@ DEFAULT_EMBED_MODEL = "text-embedding-3-small"
 KEYWORDS = "keywords"  # an ``embedding_model`` that means: no vectors, match words
 DEFAULT_MAX_CHUNKS = 5000
 DEFAULT_MAX_CONTENT_CHARS = 6000
+MAX_HEADING_CHARS = 500
 DEFAULT_GRANT_DAYS = 30
 LOCK_WAIT_SECONDS = 60
 PARTNER_CEILINGS = ("public", "internal_research", "internal_ops")
@@ -453,21 +457,51 @@ def remove_instance(conn: Any, instance: str) -> dict[str, int]:
 def collect_partner_chunks(only: Optional[str] = None, *, verbose: bool = False) -> list[dict[str, Any]]:
     """The chunk set a partner sends: this instance's KG chunks without framework-managed files
     (templates and pack content, identical in every instance), without ``:root`` nodes and without
-    nodes marked ``"share": "local"``, which never leave the machine."""
+    nodes marked ``"share": "local"``, which never leave the machine.
+
+    A page is sent whole, however short it is; a long one goes in parts with the same ``node_id``, each short
+    enough for a server, which would cut a longer one without a word."""
     from agentloom_runtime.kg.paths import framework_managed_paths
     from agentloom_runtime.kg.sync import rebuild
+    from agentloom_runtime.memory.chunking import MIN_TAIL_CHARS, chunk_id, chunk_markdown
 
     managed = framework_managed_paths()
-    local = load_local_only(Path(rebuild.KG_DIR or rebuild.get_kg_dir()))
+    kg_dir = Path(rebuild.KG_DIR or rebuild.get_kg_dir())
+    local, titles = load_local_only(kg_dir), load_titles(kg_dir)
+    whole = functools.partial(rebuild._build_content, shortest=1, longest=sys.maxsize)
     out: list[dict[str, Any]] = []
-    for c in rebuild.collect_chunks(only=only, verbose=verbose):
+    for c in rebuild.collect_chunks(only=only, verbose=verbose, build_content=whole):
         if (c.node_id or "").endswith(":root") or c.node_id in local:
             continue
         if c.md_path and c.md_path.replace("\\", "/") in managed:
             continue
-        out.append({"chunk_id": c.id, "source_file": c.source_file, "node_id": c.node_id, "node_type": c.node_type,
-                    "topic": c.topic, "content": c.content})
+        heading, _, body = c.content.partition("\n\n")
+        topic = c.topic
+        if topic == c.node_id and titles.get(c.node_id):  # a graph that names its nodes with ``title``
+            topic = titles[c.node_id]
+            heading = heading.replace(c.node_id, topic)
+        if len(heading) > MAX_HEADING_CHARS:  # a whole paragraph as the name: keep all of it, as text
+            heading, body = heading[:MAX_HEADING_CHARS], f"{heading}\n\n{body}".strip()
+        room = DEFAULT_MAX_CONTENT_CHARS - len(heading) - MIN_TAIL_CHARS - 4  # two blank lines
+        for n, part in enumerate(chunk_markdown(heading, body, largest=room) or [heading]):
+            out.append({"chunk_id": chunk_id(c.id, n), "source_file": c.source_file, "node_id": c.node_id,
+                        "node_type": c.node_type, "topic": topic, "content": part})
     return out
+
+
+def read_item(conn: Any, instance: str, node_id: str) -> Optional[dict[str, Any]]:
+    """One item of ``instance`` with its whole text; None when the store has no such item."""
+    return whole_item(conn.execute(f"SELECT node_type, topic, content FROM {TEAM_TABLE} WHERE instance_id = ? AND node_id = ? "
+                                   "ORDER BY chunk_id", [instance, node_id]).fetchall())
+
+
+def whole_item(rows: Sequence[Mapping[str, Any]]) -> Optional[dict[str, Any]]:
+    """The parts of one item, in order, as one text without the heading that each of them carries."""
+    if not rows:
+        return None
+    parts = [str(r["content"] or "").partition("\n\n") for r in rows]
+    return {"node_type": rows[0]["node_type"], "topic": rows[0]["topic"],
+            "text": "\n\n".join(body or heading for heading, _, body in parts)}
 
 
 # --- sharing -------------------------------------------------------------------------------------
@@ -491,6 +525,17 @@ def _graph_nodes(kg_dir: Path) -> Iterator[dict[str, Any]]:
         except (OSError, ValueError):
             continue
         yield from walk(data)
+
+
+def load_titles(kg_dir: Path) -> dict[str, str]:
+    """The ``title`` of every node that has one."""
+    found = {}
+    for node in _graph_nodes(kg_dir):
+        data = node.get("data")
+        title = node.get("title") or (data.get("title") if isinstance(data, dict) else None)
+        if isinstance(title, str) and title.strip():
+            found[node["id"]] = " ".join(title.split())
+    return found
 
 
 def load_local_only(kg_dir: Path) -> set[str]:
@@ -666,6 +711,11 @@ class SharePolicy:
 # --- reading -------------------------------------------------------------------------------------
 
 
+def _item(row: Mapping[str, Any]) -> tuple[str, str]:
+    """What a person shares, reads and finds as one thing; a long page is several rows of it."""
+    return row["instance_id"], row["node_id"] or str(row["id"])
+
+
 class TeamIndex:
     """In-process vectors of the team table, reloaded when its watermark changes."""
 
@@ -703,6 +753,9 @@ class TeamIndex:
             matrix /= np.linalg.norm(matrix, axis=1, keepdims=True) + 1e-9
         else:
             matrix = np.zeros((0, 0), dtype=np.float32)
+        parts = Counter(map(_item, every))
+        for item in every:
+            item["parts"] = parts[_item(item)]
         self._matrix, self._meta, self._rows, self._watermark = matrix, meta, every, watermark
         self._texts, self._models = None, frozenset(models)
 
@@ -718,8 +771,8 @@ class TeamIndex:
 
     def search(self, query_vec: Sequence[float], *, instances: Optional[Iterable[str]] = None,
                allow: Optional[Callable[[Mapping[str, Any]], bool]] = None, limit: int = 10) -> list[dict[str, Any]]:
-        """Rows ranked by cosine score; ``instances`` limits to those slices (an empty set: none), and
-        ``allow`` decides row by row before the ``limit`` cut."""
+        """Items ranked by cosine score, each by its best part; ``instances`` limits to those slices (an empty
+        set: none), and ``allow`` decides row by row before the ``limit`` cut."""
         allowed = set(instances) if instances is not None else None
         if allowed is not None and not allowed:
             return []
@@ -736,11 +789,13 @@ class TeamIndex:
         q /= np.linalg.norm(q) + 1e-9
         scores = matrix @ q
         order = np.argsort(-scores)
-        out = []
+        out, items = [], set()
         for idx in order:
             m = meta[int(idx)]
-            if (allowed is not None and m["instance_id"] not in allowed) or (allow is not None and not allow(m)):
+            if (_item(m) in items or (allowed is not None and m["instance_id"] not in allowed)
+                    or (allow is not None and not allow(m))):
                 continue
+            items.add(_item(m))
             out.append({**m, "score": float(scores[int(idx)]), "store": "l1.team", "search_mode": "vector-index"})
             if len(out) >= limit:
                 break
@@ -748,7 +803,8 @@ class TeamIndex:
 
     def search_words(self, query: str, *, allow: Callable[[Mapping[str, Any]], bool],
                      limit: int = 10) -> list[dict[str, Any]]:
-        """Rows that contain the query's words, best first (``kg.words``). No text leaves the process."""
+        """Items that contain the query's words, best first, each by its best part (``kg.words``). No text leaves
+        the process."""
         with self._lock:
             conn = self._connect()
             try:
@@ -756,11 +812,13 @@ class TeamIndex:
             finally:
                 conn.close()
             if self._texts is None:
-                self._texts = [(str(m["id"]), words.fold(f"{m['topic'] or ''}\n{m['content'] or ''}")) for m in self._rows]
+                self._texts = [(str(m["id"]), words.fold("\n".join((m["topic"] or "", (m["node_id"] or "").rpartition(":")[2],
+                                                                    m["content"] or "")))) for m in self._rows]
             every, texts = self._rows, self._texts
-        rows = {str(m["id"]): m for m in every if allow(m)}
-        return [{**rows[key], "score": score, "store": "l1.team", "search_mode": "keyword"}
-                for key, score in words.rank(query, (x for x in texts if x[0] in rows))[:limit]]
+        rows, found = {str(m["id"]): m for m in every if allow(m)}, {}
+        for key, score in words.rank(query, (x for x in texts if x[0] in rows)):
+            found.setdefault(_item(rows[key]), {**rows[key], "score": score, "store": "l1.team", "search_mode": "keyword"})
+        return list(found.values())[:limit]
 
 
 @dataclass(frozen=True)
@@ -843,7 +901,7 @@ def search_team(
             kind = "plan_doc" if hit["store"] == "l1.plan" else "kg_node"
             item = (hit["instance_id"], kind, hit.get("node_id"))
             source = mine if hit["instance_id"] == view.instance else visible
-            hit["audience"] = list(source.get(item, ())) or ["private"]
+            hit["kind"], hit["audience"] = kind, list(source.get(item, ())) or ["private"]
     return ranked
 
 
@@ -852,15 +910,16 @@ def _plan_hits(vec: Sequence[float], rows: Iterable[Mapping[str, Any]], paths: s
     """The owner's plan chunks from the shared documents only, ranked by cosine score."""
     q = np.array(vec, dtype=np.float32)
     q /= np.linalg.norm(q) + 1e-9
-    out = []
+    rows, out = [row for row in rows if row.get("path") in paths], []
+    parts = Counter(row["path"] for row in rows)
     for row in rows:
-        if row.get("path") not in paths or not row.get("embedding"):
+        if not row.get("embedding"):
             continue
         v = np.array(row["embedding"], dtype=np.float32)
         if v.shape != q.shape:
             continue
         out.append({"id": row.get("id"), "instance_id": owner, "store": "l1.plan", "node_id": row["path"],
-                    "node_type": "plan", "topic": row.get("title"), "content": row.get("content"),
+                    "node_type": "plan", "topic": row.get("title"), "content": row.get("content"), "parts": parts[row["path"]],
                     "score": float(v @ q / (np.linalg.norm(v) + 1e-9)), "search_mode": "vector-index"})
     return sorted(out, key=lambda h: h["score"], reverse=True)[:limit]
 
@@ -869,6 +928,6 @@ __all__ = [
     "DEFAULT_GRANT_DAYS", "EVERYONE", "ID_SEP", "LOCAL", "PARTNER_CEILINGS", "SECRET_PATTERNS", "SHARE_TABLE", "STATE_TABLE",
     "TEAM_TABLE", "SharePolicy", "ShareRow", "TeamChunk", "TeamIndex", "TeamSettings", "TeamSyncRefused",
     "TeamSyncResult", "TeamView", "add_share", "check_instance_id", "collect_partner_chunks", "effective_shares",
-    "find_secrets", "KEYWORDS", "reindex", "load_local_only", "load_share_fields", "load_share_rows", "parse_chunks", "remove_instance", "search_team",
-    "share_drift", "shares_above_ceiling", "sync_instance", "sync_status", "team_spec",
+    "find_secrets", "KEYWORDS", "reindex", "load_local_only", "load_share_fields", "load_share_rows", "parse_chunks", "read_item",
+    "remove_instance", "search_team", "share_drift", "shares_above_ceiling", "sync_instance", "sync_status", "team_spec", "whole_item",
 ]

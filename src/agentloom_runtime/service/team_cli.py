@@ -217,6 +217,9 @@ def show_check(d: dict[str, Any]) -> None:
     for key, label in (("waiting_on_me", "WAITING ON YOU"), ("waiting_on_them", "WAITING ON THEM")):
         for t in d[key]:
             print(f"\n[{label}] {t['with']} | {t['title']} | {t['message_id']} | last activity {t['last_at']}")
+    if d["waiting_on_me"]:
+        print("\nTo answer:  agentloom-team reply MESSAGE_ID --body \"...\"\n"
+              "To end it, when nothing is left to do, add:  --status resolved")
     if d["new"]:
         print("\nAfter the person has been told about the items above:\n  agentloom-team seen "
               + " ".join(t["seen_key"] for t in d["new"]))

@@ -2,14 +2,59 @@
 
 With one lane per computer a new computer starts empty, and "no previous session" would hide the work it
 was set up to continue. The same happens when nobody set the operator and it falls back to the computer's
-login name, which differs between computers. Nothing is written: the newest lane is read with ``peek``.
+login name, which differs between computers. And whoever worked alone before joining a session service has
+that work in a file on this computer, which the service does not know. Nothing is written: the newest lane
+is read with ``peek``, the file read-only.
 """
 
 from __future__ import annotations
 
+import json
+import sqlite3
+from contextlib import closing
+from pathlib import Path
 from typing import Any
 
+from agentloom_runtime.db import get_database_settings
+from agentloom_runtime.session.identity import folder_workspace_key
+
 SHOWN = 5
+
+
+def render_empty_lane(store: Any, agent_id: str, operator_id: str, workspace_key: str, *, guessed: bool = False,
+                      named: bool = False) -> str:
+    """Where else the work may be, or ``""``. ``named``: somebody asked for this very lane by name, so what this
+    computer did before it had a service is not meant."""
+    parts = [render_elsewhere(store, agent_id, operator_id, workspace_key, guessed=guessed)]
+    if store.mode == "remote" and not named:
+        parts.append(render_before(agent_id, workspace_key))
+    return "\n\n".join(filter(None, parts))
+
+
+def render_before(agent_id: str, workspace_key: str) -> str:
+    """The last checkpoint in this computer's own file, from before its sessions went to a service, or ``""``."""
+    try:
+        settings = get_database_settings()
+        file = Path(settings.path or "")
+        if settings.driver != "sqlite" or not file.is_file():
+            return ""
+        with closing(sqlite3.connect(file.resolve().as_uri() + "?mode=ro", uri=True)) as conn:
+            row = conn.execute(
+                "SELECT c.created_at, c.next_action, c.open_plan_path, c.decisions_json FROM session_checkpoints c "
+                "JOIN agent_sessions s ON s.session_id = c.session_id WHERE s.agent_id = ? AND s.workspace_key IN (?, ?) "
+                "AND s.status IN ('open', 'parked') ORDER BY c.created_at DESC LIMIT 1",
+                [agent_id, workspace_key, folder_workspace_key()]).fetchone()
+        decisions = json.loads(row[3]) if row and row[3] else []
+    except (RuntimeError, ValueError, OSError, sqlite3.Error):
+        return ""  # an older file, or none: there is nothing this could add
+    if row is None:
+        return ""
+    lines = ["Before this computer was registered with the service, work stopped here (only this computer knows it):",
+             f"  saved:   {str(row[0])[:16].replace(' ', 'T')}",
+             f"  next:    {row[1] or '(no next action was written)'}"]
+    lines += [f"  plan:    {row[2]}"] if row[2] else []
+    lines += [f"  decided: {item}" for item in decisions or ()]
+    return "\n".join(lines + ["What still holds goes into the first checkpoint:  agentloom-session checkpoint --next \"...\""])
 
 
 def render_elsewhere(store: Any, agent_id: str, operator_id: str, workspace_key: str, *, guessed: bool = False) -> str:

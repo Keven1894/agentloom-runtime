@@ -20,6 +20,9 @@
 - **Search by words** (`embedding_model = "keywords"`, `kg.words`): a team store that needs no provider and sends no text out.
   A question is cut into words in any script, and rare words count for more. `kg.team.reindex` changes between words and an
   embedding model; until it has run, `search_team` with `spaces` goes on by words instead of finding nothing.
+- **`kg/read`: one item with its whole text**, the caller's own or one that is shared with the caller, on services with
+  `spaces`. `kg/search` returns excerpts, so there was no way to read what a colleague shares. An item that is not shared
+  gets the same answer as one that does not exist. The phone page shows items the same way, by title.
 - Migrations `031_team_server.sql` and `0009_team_server.sql`, group `server`.
 - `service.mcp_http.client_address`: the caller's address behind a proxy on the same machine.
 - `db.dialect.retry_deadlock`: run a transaction again when MySQL ended it to break a deadlock.
@@ -30,14 +33,24 @@
   previous session found". The MCP tool `session_get_checkpoint` does the same. `--json` still prints `null`. Work saved
   under another operator is found too when nobody named one here and this computer's login name was taken instead.
 - `resume` in a computer's own lane says when the person worked on another computer later, and how to continue that.
+- **`resume` tells what this computer did before it was registered with a session service**: the last checkpoint in its own
+  SQLite file, until the service has one. The service does not know that work, and the operator's name usually changes with
+  the registration, so it could not be found any more.
+- `kg/search` names an item once, by its best part, and its excerpt starts where the question's words are instead of always at
+  the beginning. `whole` says whether the excerpt is all of the item.
 - `search_team` embeds the question with the team's own `embedding_model`, the one its rows were embedded with, instead of
   the process's `EMBEDDING_MODEL`. A deployment where both are the same sees no difference.
 - `Spaces.overview` names the group's id (`audience_id`) with each share: two groups may have one name.
 - `agentloom-team` and `agentloom-session` say what to do when a computer's access was stopped or is over.
-- `agentloom-team check` prints the server's notices, such as that this computer's access ends soon. On a server without
-  messages it says so and succeeds.
+- `agentloom-team check` prints the server's notices, such as that this computer's access ends soon, and how to answer and to
+  end a conversation that waits for you. On a server without messages it says so and succeeds.
 
 ### Fixed
+- **A partner's pages arrive whole.** `collect_partner_chunks` sent the first 6,000 characters of a page and dropped the rest
+  without a word, and for a page of fewer than 30 characters (a full sentence in Chinese) it sent the node's description
+  instead. Now a long page goes in parts that share its `node_id`, and a short one as it is. A node named by its `title`, as
+  AgentLoom writes them, is also shown by it, not by its id. The next `agentloom kg sync` rewrites these rows. The owner's own
+  store (`kg.sync.rebuild`) is built as before.
 - **Two people who write at the same moment no longer get "Deadlock found".** `run_mutation` (messages, tasks) and `Spaces`
   (shares, groups) repeat the transaction, as MySQL asks callers to.
 - The release scanner exempts reserved example addresses (`example.com`, `.net`, `.org`) by themselves, not the whole line

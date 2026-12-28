@@ -9,8 +9,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from agentloom_runtime.db import migrate
-from agentloom_runtime.session import cli, mcp as mcp_mod
+from agentloom_runtime.db import DatabaseSettings, migrate
+from agentloom_runtime.session import cli, elsewhere, mcp as mcp_mod
 from agentloom_runtime.session.codec import RemoteError, RemoteUnavailable
 from agentloom_runtime.session.identity import HostContext, device_lane_name, explicit_lane
 from agentloom_runtime.session.remote import RemoteStore, Spool, checkpoint_event
@@ -48,6 +48,8 @@ def env_service(tmp_path, monkeypatch):
     monkeypatch.setenv("AGENTLOOM_DB_PATH", str(tmp_path / "d3.db"))
     monkeypatch.setenv("AGENTLOOM_SESSION_SPOOL", str(tmp_path / "spool"))
     migrate.apply_migrations("session")
+    # the service of this process has its database here; a computer that uses it has a file of its own, or none
+    monkeypatch.setattr(elsewhere, "get_database_settings", lambda: DatabaseSettings("sqlite", path=str(tmp_path / "own.db")))
 
     tokens = MemoryTokenStore()
     device_map: dict[str, str] = {}
@@ -334,3 +336,54 @@ def test_without_an_operator_name_work_is_found_under_the_one_it_was_saved_with(
     assert "resume --lane dev/laptop --operator ana.example" in said
     assert cli.main(["resume", *who, "--lane", "dev/laptop", "--operator", "ana.example"]) == 0
     assert "Order the adapter" in capsys.readouterr().out
+
+
+def test_what_this_computer_did_before_it_was_registered_is_told_until_the_first_checkpoint(env_service, monkeypatch, capsys, tmp_path):
+    """Somebody who worked alone joins a team: the service does not know that work, a file on this computer does."""
+    from agentloom_runtime.session import mcp
+
+    service_db, own_file = os.environ["AGENTLOOM_DB_PATH"], tmp_path / "own.db"
+    who = ["--agent", "owner", "--workspace", "example.invalid/repo", "--path", str(tmp_path)]
+    monkeypatch.delenv("AGENTLOOM_OPERATOR_ID", raising=False)
+    monkeypatch.setenv("USER", "nana")
+    monkeypatch.delenv("USERNAME", raising=False)
+    monkeypatch.setenv("AGENTLOOM_DB_PATH", str(own_file))
+    migrate.apply_migrations("session")
+    assert cli.main(["checkpoint", *who, "--next", "Ask the mill for the prices", "--decision", "Rye only on Fridays",
+                     "--no-archive", "--no-vcs"]) == 0
+    before = own_file.read_bytes()
+
+    # registered: the service, and a name for the operator
+    monkeypatch.setenv("AGENTLOOM_DB_PATH", service_db)
+    monkeypatch.setenv("AGENTLOOM_SESSION_URL", env_service.url)
+    monkeypatch.setenv("AGENTLOOM_SESSION_TOKEN", env_service.tokens.issue("owner", note="device:laptop")[0])
+    monkeypatch.setenv("AGENTLOOM_OPERATOR_ID", "owner")
+
+    def resume(*more):
+        capsys.readouterr()
+        assert cli.main(["resume", *who, *more]) == 0
+        return capsys.readouterr().out
+
+    said = resume()
+    assert "Ask the mill for the prices" in said and "Rye only on Fridays" in said and "No previous session" not in said
+    told = mcp.tool_session_get_checkpoint({"agent_id": "owner", "workspace_key": "example.invalid/repo"})
+    assert "Ask the mill for the prices" in told
+    assert "Ask the mill" not in resume("--lane", "price-list") and "Ask the mill" not in resume("--agent", "owner", "--workspace", "x/y")
+    assert own_file.read_bytes() == before, "only read"
+
+    assert cli.main(["checkpoint", *who, "--next", "Bake", "--no-archive", "--no-vcs"]) == 0
+    assert "Ask the mill" not in resume()
+
+
+def test_an_odd_or_missing_file_from_before_is_no_problem(monkeypatch, tmp_path):
+    monkeypatch.setenv("AGENTLOOM_ENV_FILE", os.devnull)
+    for key in ("DATABASE_URL", "AGENTLOOM_DATABASE_URL"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("AGENTLOOM_DB_DRIVER", "sqlite")
+    path = tmp_path / "local.db"
+    monkeypatch.setenv("AGENTLOOM_DB_PATH", str(path))
+    assert elsewhere.render_before("owner", "x/y") == "" and not path.exists()
+    path.write_text("not a database")
+    assert elsewhere.render_before("owner", "x/y") == ""
+    monkeypatch.setenv("AGENTLOOM_DB_DRIVER", "mysql")
+    assert elsewhere.render_before("owner", "x/y") == ""

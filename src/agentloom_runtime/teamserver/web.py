@@ -148,10 +148,21 @@ class Web:
         return self._run(f"SELECT node_id, MIN(topic) AS topic FROM {TEAM_TABLE} WHERE instance_id = ? AND node_id IS NOT NULL "
                          "GROUP BY node_id ORDER BY 2, 1 LIMIT 500", [member.id])
 
-    def own_text(self, member: Member, item: str) -> str:
-        rows = self._run(f"SELECT content FROM {TEAM_TABLE} WHERE instance_id = ? AND node_id = ? ORDER BY chunk_id",
-                         [member.id, item])
-        return "\n\n".join(r["content"] for r in rows)[:6000]
+    def read(self, member: Member, sha: str, owner: str, item: str) -> dict[str, Any]:
+        got = self.call(member, sha, "kg/read", item=item, **{"from": owner})
+        if not got["success"]:
+            raise self._missing(member)
+        return got
+
+    def _sharing(self, member: Member, sha: str, problem: Optional[str] = None) -> str:
+        overview = self.call(member, sha, "space/list")
+        shown = ({(member.id, x["item_id"]) for x in overview["shared_by_me"]}
+                 | {(x["owner"], x["item_id"]) for x in overview["shared_with_me"]})
+        owners = sorted({owner for owner, _ in shown})
+        rows = self._run(f"SELECT DISTINCT instance_id, node_id, topic FROM {TEAM_TABLE} WHERE instance_id IN "
+                         f"({', '.join('?' * len(owners))})", owners) if owners else []
+        titles = {key: r["topic"] for r in rows if (key := (r["instance_id"], r["node_id"])) in shown}
+        return pages.sharing(overview, self.own_items(member), list(self.team.config().members), member.id, titles, problem)
 
     # --- pages --------------------------------------------------------------------------------------------------------
 
@@ -195,14 +206,17 @@ class Web:
 
     def _show(self, member: Member, sha: str, path: str, query: Mapping[str, str]) -> tuple[str, str, str]:
         config = self.team.config()
-        zone = ZoneInfo(config.timezone)
+        zone, names = ZoneInfo(config.timezone), {m.id: m.name for m in config.members}
         if path == "/":
             return "Home", "/", pages.home(self.call(member, sha, "messages/check"),
                                            self.call(member, sha, "team/status"), zone)
         if path == "/search":
             text = query.get("q", "").strip()[:500]
             hits = self.call(member, sha, "kg/search", query=text, top_k=10, max_content_chars=2000).get("results", []) if text else []
-            return "Search", "/", pages.results(text, hits, member.id)
+            return "Search", "/", pages.results(text, hits, member.id, names)
+        if path == "/item":
+            got = self.read(member, sha, query.get("of", ""), query.get("id", ""))
+            return str(got["topic"] or got["item_id"]), "/", pages.item(got, member.id, names)
         if path == "/messages":
             return "Messages", "/messages", pages.messages(self.call(member, sha, "messages/check"), list(config.members),
                                                            member.id, zone, draft={"key": str(uuid.uuid4())})
@@ -214,8 +228,7 @@ class Web:
             self.call(member, sha, "messages/mark_seen", seen_keys=[f"{thread['id']}:{last}"])
             return str(thread["title"]), "/messages", pages.thread(thread, str(uuid.uuid4()), zone)
         if path == "/sharing":
-            return "Sharing", "/sharing", pages.sharing(self.call(member, sha, "space/list"), self.own_items(member),
-                                                        list(config.members), member.id)
+            return "Sharing", "/sharing", self._sharing(member, sha)
         if path == "/computers":
             now = int(self.now())
             sessions = self._run(f"SELECT session_sha256, created_at, last_seen_at, network, browser FROM {TABLE} WHERE member = ? "
@@ -264,11 +277,10 @@ class Web:
             extra = {"remove": True} if path == "/unshare" else {"confirm": form.get("yes") == "1"}
             out = self.call(member, sha, "space/assign", items=[item], audience=audience, **extra)
             if not out.get("success"):
-                return self._problem(member, "Sharing", "/sharing", pages.sharing(
-                    self.call(member, sha, "space/list"), self.own_items(member), list(config.members), member.id,
-                    out.get("error")))
+                return self._problem(member, "Sharing", "/sharing", self._sharing(member, sha, out.get("error")))
             if out.get("preview"):
-                body = pages.confirm_share(out, self.own_text(member, item), {m.id: m.name for m in config.members})
+                body = pages.confirm_share(out, self.read(member, sha, member.id, item)["text"],
+                                           {m.id: m.name for m in config.members})
                 return Reply(body=pages.page("Share this?", body, team=config.name, who=member.name, tab="/sharing"))
             return go("/sharing")
         if path == "/revoke":

@@ -23,6 +23,7 @@ COMMON = frozenset((
 _PAIRED = re.compile("([\u0e00-\u0eff\u1000-\u109f\u1780-\u17ff\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af"
                      "\uf900-\ufaff\U00020000-\U0003ffff]+)")
 CUT = 1 / 3  # of the best score: a row below it shares only an odd word with the question
+_SENTENCE = re.compile(r"[^\n.!?\u3002\uff01\uff1f]*[\n.!?\u3002\uff01\uff1f]*")
 
 
 def fold(text: str) -> str:
@@ -55,6 +56,22 @@ def forms(term: str) -> tuple[str, ...]:
     if re.search(r"[a-z]{2}[a-rt-z]s$", term):
         return (term[:-1],)
     return (term,)
+
+
+def excerpt(question: str, text: str, limit: int) -> str:
+    """At most ``limit`` characters of ``text``: its beginning, or, when the sentence with most of the question's
+    words lies further on, what starts there."""
+    if len(text) <= limit:
+        return text
+    wanted, best, start = [forms(term) for term in terms(question)], 0, 0
+    for sentence in _SENTENCE.finditer(text):
+        folded = fold(sentence.group())
+        score = sum(any(form in folded for form in each) for each in wanted)
+        if score > best:
+            best, start, end = score, sentence.start(), sentence.end()
+    if not best or end <= limit:
+        return text[:limit]
+    return ("... " + text[start:].lstrip())[:limit]
 
 
 def rank(question: str, rows: Iterable[tuple[str, str]]) -> list[tuple[str, float]]:

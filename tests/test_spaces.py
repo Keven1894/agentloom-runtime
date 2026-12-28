@@ -292,6 +292,50 @@ def test_a_preview_above_the_ceiling_is_refused_and_recorded(service):
     assert [e["outcome"] for e in use(service, OWNER, "space/audit")["entries"]] == ["refused"]
 
 
+def test_an_item_is_read_whole_by_its_owner_and_its_readers_only(service, conn):  # noqa: F811
+    def read(who, item, **more):
+        out = use(service, who, "kg/read", item=item, **more)
+        return (out["instance_id"], out["text"], out["audience"]) if out["success"] else out["code"]
+
+    for who, item in (("alice", "a1"), ("bob", "b1"), (OWNER, "methods")):
+        assert read(who, item)[0] == who and read(who, item)[2] == ["private"]
+    unknown = use(service, "bob", "kg/read", item="zz")
+    assert use(service, "bob", "kg/read", item="a1")["error"] == unknown["error"].replace("zz", "a1"), "no hint that it exists"
+    assert read("bob", "a1", **{"from": "alice"}) == read("other-admin", "b1") == read(OWNER, "a1") == "not_found"
+
+    use(service, "alice", "space/assign", items=["a1"], audience="person:bob", confirm=True)
+    assert read("bob", "a1") == read("bob", "a1", **{"from": "alice"}) == (
+        "alice", "knowledge about the coastal sensors (kg:skill:a1)", ["person:bob"])
+    use(service, "alice", "space/assign", items=["a1"], audience="private")
+    assert read("bob", "a1") == "not_found"
+
+    # two people can use one id: the reader's own comes first, otherwise the reader says whose
+    use(service, "alice", "space/assign", items=["a1"], audience="person:bob", confirm=True)
+    use(service, OWNER, "space/assign", items=["methods"], audience="company", confirm=True)
+    conn.execute("UPDATE team_kg_embeddings SET node_id = 'methods' WHERE instance_id = 'alice'")
+    conn.execute("UPDATE sharing_label SET item_id = 'methods' WHERE owner_instance = 'alice'")
+    conn.commit()
+    use(service, "bob", "space/create", name="Any")  # a change through the tools, so that the labels are read again
+    assert read("alice", "methods")[0] == "alice" and read("bob", "methods") == "several"
+    assert read("bob", "methods", **{"from": OWNER})[0] == OWNER and read("bob", "methods", **{"from": "alice"})[0] == "alice"
+    assert read("bob", "methods", **{"from": "zoe"}) == "not_found"
+
+
+def test_a_search_says_what_kg_read_needs_for_the_rest(service):
+    whole, cut = (use(service, "alice", "kg/search", query="coastal", **more)["results"][0] for more in ({}, {"max_content_chars": 9}))
+    assert whole["whole"] and not cut["whole"] and cut["excerpt"].removeprefix("... ") in whole["excerpt"]
+    got = use(service, "alice", "kg/read", item=cut["node_id"], kind=cut["kind"], **{"from": cut["instance_id"]})
+    assert got["text"] == whole["excerpt"]
+
+
+def test_an_item_above_the_ceiling_is_not_read_either(service, conn):  # noqa: F811
+    use(service, OWNER, "space/assign", items=["glossary"], audience="company", confirm=True)
+    assert use(service, "alice", "kg/read", item="glossary")["success"]
+    set_partition_resolver(lambda *a, **k: ("team", "private_pii"))  # classified higher after it was shared
+    assert use(service, "alice", "kg/read", item="glossary")["code"] == "not_found"
+    assert use(service, OWNER, "kg/read", item="glossary")["success"]
+
+
 def test_the_older_sharing_tools_give_way(service):
     names = {t["name"] for t in service[0].tools_list()["tools"]}
     assert "space/assign" in names and not {"kg/share", "kg/share_report"} & names
@@ -307,16 +351,16 @@ def test_removing_a_partner_also_ends_its_sharing(service):
 
 def test_a_shared_plan_document_is_found_by_its_readers_only(db, rules):  # noqa: F811
     rows = [{"id": f"plan:{p}", "path": p, "title": p, "content": "coastal", "embedding": v} for p, v in (
-        ("docs/plan/shared.md", [1.0, 1.0, 1.0]), ("docs/plan/private.md", [1.0, 1.0, 1.0]),
+        ("docs/plan/shared.md", [1.0, 1.0, 1.0]), ("docs/plan/shared.md", None), ("docs/plan/private.md", [1.0, 1.0, 1.0]),
         ("docs/plan/unembedded.md", None))]
     rules.assign(OWNER, [r["path"] for r in rows if "private" not in r["path"]], "person:alice", kind="plan_doc", confirm=True)
 
     def search(who):
-        return [(h["store"], h["node_id"], h["audience"]) for h in team.search_team(
+        return [(h["store"], h["node_id"], h["kind"], h["parts"], h["audience"]) for h in team.search_team(
             "coastal", team.TeamView(who, False), settings=SETTINGS, index=team.TeamIndex(db), spaces=rules, embed=one_vec,
             owner_search=lambda *a, **k: [], plan_rows=lambda: rows)]
 
-    assert search("alice") == [("l1.plan", "docs/plan/shared.md", ["person:alice"])] and search("bob") == []
+    assert search("alice") == [("l1.plan", "docs/plan/shared.md", "plan_doc", 2, ["person:alice"])] and search("bob") == []
 
 
 def test_a_local_node_is_not_sent_and_not_shared(tmp_path, monkeypatch):

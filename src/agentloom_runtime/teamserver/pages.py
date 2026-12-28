@@ -121,16 +121,40 @@ def home(check: dict[str, Any], status: dict[str, Any], zone: Any) -> str:
     return "".join(out)
 
 
-def results(query: str, hits: list[dict[str, Any]], me: str) -> str:
+def reader(audience: str, names: dict[str, str], me: str = "") -> str:
+    """An audience for people who do not read ids: ``person:ben`` is Ben's name."""
+    kind, _, who = audience.partition(":")
+    if kind == "person":
+        return "you" if who == me else names.get(who, who)
+    return {"group": f"group {who}", "company": "everyone in the team"}.get(kind, audience)
+
+
+def source(of: str, audience: Iterable[str], names: dict[str, str], me: str) -> str:
+    """Whose an item is, and who reads it."""
+    whose = "yours" if of == me else f"from {names.get(of, of)}"
+    readers = [reader(a, names, me) for a in audience if a != "private"]
+    return f"{whose} · " + (f"shared with {', '.join(readers)}" if readers else "private")
+
+
+def title_link(of: str, item: str, title: Optional[str]) -> str:
+    return f"<a href=\"{esc(link('/item', of=of, id=item))}\">{esc(title or item)}</a>"
+
+
+def results(query: str, hits: list[dict[str, Any]], me: str, names: dict[str, str]) -> str:
     out = [search_box(query)]
     if not hits:
         out.append("<p>Nothing found in your own knowledge or in what others share with you.</p>")
     for h in hits:
-        owner = "yours" if h["instance_id"] == me else f"from {h['instance_id']}"
-        out.append(f"<div class=\"card\"><p><strong>{esc(h.get('topic') or h.get('node_id'))}</strong></p>"
-                   f"<p class=\"soft\">{esc(owner)} · {esc(', '.join(h.get('audience') or []))}</p>"
+        of = h["instance_id"]
+        out.append(f"<div class=\"card\"><p><strong>{title_link(of, h.get('node_id') or '', h.get('topic'))}</strong></p>"
+                   f"<p class=\"soft\">{esc(source(of, h.get('audience') or [], names, me))}</p>"
                    f"<p class=\"text\">{esc(h.get('excerpt'))}</p></div>")
     return "".join(out)
+
+
+def item(got: dict[str, Any], me: str, names: dict[str, str]) -> str:
+    return (f"<p class=\"soft\">{esc(source(got['instance_id'], got['audience'], names, me))}</p>"
+            f"<div class=\"card\"><p class=\"text\">{esc(got['text'])}</p></div><p class=\"soft\">{esc(got['item_id'])}</p>")
 
 
 def messages(check: dict[str, Any], members: list[Any], me: str, zone: Any, problem: Optional[str] = None,
@@ -166,7 +190,8 @@ def thread(t: dict[str, Any], key: str, zone: Any, problem: Optional[str] = None
 
 
 def sharing(overview: dict[str, Any], mine: list[dict[str, Any]], members: list[Any], me: str,
-            problem: Optional[str] = None) -> str:
+            titles: dict[tuple[str, str], str], problem: Optional[str] = None) -> str:
+    people_names = {m.id: m.name for m in members}
     out = [error(problem), "<p>Everything of yours is private until you share it.</p><h2>I share</h2>"]
     names = [s["name"].casefold() for s in overview["spaces"]]
 
@@ -180,13 +205,15 @@ def sharing(overview: dict[str, Any], mine: list[dict[str, Any]], members: list[
         readers = called.get(x["audience_id"], x["audience"]) if with_group else x["audience"]
         target = f"group:{x['audience_id']}" if with_group else x["audience"]
         until = f" until {esc(x['expires_at'][:10])}" if x["expires_at"] else ""
-        out.append(f"<div class=\"card row\"><span>{esc(x['item_id'])}<br><span class=\"soft\">{esc(readers)}{until}</span></span>"
+        out.append(f"<div class=\"card row\"><span>{title_link(me, x['item_id'], titles.get((me, x['item_id'])))}<br>"
+                   f"<span class=\"soft\">{esc(reader(readers, people_names))}{until}</span></span>"
                    + button("/unshare", "Take back", (("item", x["item_id"]), ("audience", target))) + "</div>")
     if not overview["shared_by_me"]:
         out.append("<p class=\"soft\">Nothing.</p>")
     out.append("<h2>Shared with me</h2>")
-    out += [f"<div class=\"card\">{esc(x['item_id'])}<br><span class=\"soft\">from {esc(x['owner'])} · "
-            f"{esc(', '.join(x['audience']))}</span></div>" for x in overview["shared_with_me"]] or ["<p class=\"soft\">Nothing.</p>"]
+    out += [f"<div class=\"card\">{title_link(x['owner'], x['item_id'], titles.get((x['owner'], x['item_id'])))}<br>"
+            f"<span class=\"soft\">{esc(source(x['owner'], x['audience'], people_names, me))}</span></div>"
+            for x in overview["shared_with_me"]] or ["<p class=\"soft\">Nothing.</p>"]
     if mine:
         items = "".join(f"<option value=\"{esc(i['node_id'])}\">{esc(i['topic'] or i['node_id'])}</option>" for i in mine)
         people = "".join(f"<option value=\"person:{esc(m.id)}\">{esc(m.name)}</option>" for m in members if m.id != me)

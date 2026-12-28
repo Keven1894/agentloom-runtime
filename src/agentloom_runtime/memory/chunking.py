@@ -75,12 +75,12 @@ def hard_split(text: str, size: int) -> list[str]:
     return pieces
 
 
-def chunk_markdown(title: str, body: str) -> list[str]:
-    """Pack a document into title-prefixed chunks of at most CHUNK_MAX_CHARS."""
+def chunk_markdown(title: str, body: str, *, largest: int = CHUNK_MAX_CHARS) -> list[str]:
+    """Pack a document into title-prefixed chunks; ``largest`` is for the text of one, without title and tail."""
     units: list[str] = []
     for section in split_sections(body):
-        if len(section) > CHUNK_MAX_CHARS:
-            units.extend(hard_split(section, CHUNK_MAX_CHARS))
+        if len(section) > largest:
+            units.extend(hard_split(section, largest))
         else:
             units.append(section)
 
