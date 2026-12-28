@@ -7,12 +7,14 @@ from datetime import datetime
 from typing import Any, Iterable, Optional
 from urllib.parse import quote, urlencode
 
+from agentloom_runtime.session.store import ResumePack, SessionRecord, is_auto_checkpoint
+
 CSS = """
 :root{--bg:#f6f7f9;--card:#fff;--ink:#1c2330;--soft:#5b6575;--line:#dfe3ea;--accent:#1f5fbf;--on:#fff;--bad:#a3261c;--warn:#fff4d6}
 @media(prefers-color-scheme:dark){:root{--bg:#12161d;--card:#1b212b;--ink:#e8ebf0;--soft:#a2acbb;--line:#2e3744;--accent:#7fb0ff;--on:#10151d;--bad:#ff9d94;--warn:#3a3115}}
 *{box-sizing:border-box}
 body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
-main{max-width:44rem;margin:0 auto;padding:1rem 1rem 6rem}
+main{max-width:44rem;margin:0 auto;padding:1rem 1rem 6rem;overflow-wrap:break-word}
 header{max-width:44rem;margin:0 auto;padding:1rem 1rem 0}
 header p{margin:0;color:var(--soft);font-size:.9rem}
 h1{font-size:1.4rem;margin:.2rem 0 .8rem}
@@ -23,6 +25,7 @@ nav a{flex:1;max-width:8rem;text-align:center;padding:.9rem .2rem;text-decoratio
 nav a[aria-current]{color:var(--accent);font-weight:600;box-shadow:inset 0 2px 0 var(--accent)}
 .card{background:var(--card);border:1px solid var(--line);border-radius:.6rem;padding:.8rem 1rem;margin:.6rem 0}
 .card p{margin:.3rem 0}
+.card ul{margin:.3rem 0;padding-left:1.2rem}
 .soft{color:var(--soft);font-size:.9rem}
 .bad{color:var(--bad)}
 .note{background:var(--warn);border-radius:.6rem;padding:.7rem 1rem;margin:.6rem 0}
@@ -104,13 +107,18 @@ def thread_card(t: dict[str, Any], zone: Any, label: str = "") -> str:
             f"<p class=\"soft\">with {esc(t['with'])} · {esc(t['status'])} · {when(t.get('last_at') or t.get('created_at'), zone)}</p></div>")
 
 
-def home(check: dict[str, Any], status: dict[str, Any], zone: Any) -> str:
+def home(check: dict[str, Any], status: dict[str, Any], stops: list[ResumePack], zone: Any) -> str:
     out = [f"<div class=\"note\">{esc(n)}</div>" for n in check["notices"]] + [search_box()]
     out.append(f"<h2>New for you ({len(check['new']) + check['new_not_shown']})</h2>")
     out += [thread_card(t, zone) for t in check["new"]] or ["<p class=\"soft\">Nothing new.</p>"]
     if check["waiting_on_me"]:
         out.append("<h2>Waiting for your answer</h2>")
         out += [thread_card(t, zone) for t in check["waiting_on_me"]]
+    out.append("<h2>Where you stopped</h2>")
+    going_on = [s for s in stops if s.session.status == "open"]
+    out += [stop_card(s, zone, clip=280) for s in going_on] or [f"<p class=\"soft\">{'Nothing in progress.' if stops else NO_WORK}</p>"]
+    if stops:
+        out.append("<p><a href=\"/work\">All your work</a></p>")
     backup = status["backup"]
     look = "" if backup["state"] == "ok" else ' class="bad"'
     state = {"ok": "", None: " (none yet)"}.get(backup["state"], " (the latest try did not succeed)")
@@ -119,6 +127,75 @@ def home(check: dict[str, Any], status: dict[str, Any], zone: Any) -> str:
                f"<p{look}>Last good backup: {when(backup['last_good'], zone)}{state}</p></div>")
     out.append(button("/logout", "Sign out"))
     return "".join(out)
+
+
+# --- where work stopped ----------------------------------------------------------------------------------------------
+
+NO_WORK = "Nothing yet. When your agent saves where you stopped, it appears here, and only you see it."
+
+
+def lane_name(session: SessionRecord) -> str:
+    """A line of work as its owner knows it: by its title, by the computer it belongs to, or by its name."""
+    return session.title or session.lane.removeprefix("dev/") or session.lane
+
+
+def saved(checkpoint: Optional[dict[str, Any]], zone: Any) -> str:
+    """When and where a checkpoint was written: the computer's registered name, else what it calls itself."""
+    if not checkpoint:
+        return "nothing saved yet"
+    source = str((checkpoint.get("provenance") or {}).get("source") or "")
+    computer = source.removeprefix("device:") if source.startswith("device:") else checkpoint.get("host_hint")
+    return (when(checkpoint["created_at"], zone) + (f" on {computer}" if computer else "")
+            + (" · saved automatically" if is_auto_checkpoint(checkpoint) else ""))
+
+
+def next_step(checkpoint: Optional[dict[str, Any]], clip: int = 0) -> str:
+    text = str((checkpoint or {}).get("next_action") or "").strip()
+    if not text:
+        return "<p class=\"soft\">No next step was written.</p>"
+    if clip and len(text) > clip:
+        text = text[:clip].rstrip() + "…"
+    return f"<p class=\"text\"><strong>Next:</strong> {esc(text)}</p>"
+
+
+def stop_card(stop: ResumePack, zone: Any, clip: int = 0) -> str:
+    session = stop.session
+    return (f"<div class=\"card\"><p><a href=\"{esc(link('/work', id=session.session_id))}\">{esc(lane_name(session))}</a></p>"
+            f"{next_step(stop.checkpoint, clip)}<p class=\"soft\">{esc(saved(stop.checkpoint, zone))}</p></div>")
+
+
+def work(stops: list[ResumePack], shown: int, zone: Any) -> str:
+    if not stops:
+        return f"<p class=\"soft\">{NO_WORK}</p>"
+    out = ["<p class=\"soft\">Where your work stopped, on every computer. Only you see this.</p>"]
+    for status, label in (("open", "In progress"), ("parked", "Parked")):
+        here = [s for s in stops[:shown] if s.session.status == status]
+        if here:
+            out += [f"<h2>{label}</h2>", *(stop_card(s, zone) for s in here)]
+    if len(stops) > shown:
+        out.append(f"<p class=\"soft\">Only {shown} are shown. All of them, on a computer: <code>agentloom-session list --limit 1000</code></p>")
+    return "".join(out)
+
+
+def progress(session: SessionRecord, checkpoints: list[dict[str, Any]], shown: int, zone: Any) -> str:
+    """One line of work: how to go on with it, and what was saved, newest first."""
+    out = [f"<p class=\"soft\">In {esc(session.workspace_key.rstrip('/').rpartition('/')[2])} · "
+           f"{'in progress' if session.status == 'open' else esc(session.status)}</p>",
+           f"<p class=\"soft\">To continue on a computer: <code>agentloom-session resume --lane {esc(session.lane)}</code></p>"]
+    for c in checkpoints[:shown]:
+        plan = f"<p class=\"soft\">Plan: {esc(c['open_plan_path'])}</p>" if c.get("open_plan_path") else ""
+        decided = "".join(f"<li>{esc(d)}</li>" for d in c.get("decisions") or ())
+        out.append(f"<div class=\"card\"><p class=\"soft\">{esc(saved(c, zone))}</p>{next_step(c)}{plan}"
+                   + (f"<p>Decided:</p><ul>{decided}</ul>" if decided else "") + "</div>")
+    if not checkpoints:
+        out.append("<p>Nothing saved yet.</p>")
+    if len(checkpoints) > shown:
+        out.append(f"<p class=\"soft\">The last {shown}. All of them, on a computer: "
+                   f"<code>agentloom-session checkpoints --session {esc(session.session_id)} --limit 1000</code></p>")
+    return "".join(out)
+
+
+# --- knowledge -----------------------------------------------------------------------------------------------------------
 
 
 def reader(audience: str, names: dict[str, str], me: str = "") -> str:

@@ -17,8 +17,10 @@
   told about each new computer, and two weeks before its access ends.
 - **The server half of `agentloom-team`**: `messages/check`, `mark_seen`, `inbox`, `send`, `reply` and `directory/list`. 0.12
   had only the command.
-- **A web page for the phone**: sign in with an emailed code; search, messages, sharing, computers. No script, nothing loaded
-  from elsewhere.
+- **A web page for the phone**: sign in with an emailed code; search, where your work stopped, messages, sharing, computers.
+  No script, nothing loaded from elsewhere.
+- `session.store.stopping_points`, `session_progress`: an agent's own lines of work and what was saved in each, for a page that
+  shows them. The page shows each member their own only.
 - **Search by words** (`embedding_model = "keywords"`, `kg.words`): a team store that needs no provider and sends no text out.
   A question is cut into words in any script, and rare words count for more. `kg.team.reindex` changes between words and an
   embedding model; until it has run, `search_team` with `spaces` goes on by words instead of finding nothing.

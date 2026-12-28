@@ -14,7 +14,7 @@ This page is for people who read or change the code.
 | `codes` | Emailed codes: 8 digits, 15 minutes, five tries, once; limits per network and per name |
 | `devices` | Two tokens per computer (tools, sessions), renewed by registering the same name again |
 | `messages` | Messages, replies, and what each reader has seen |
-| `web`, `pages` | The web page. It calls the same tools as an agent, as the signed-in member |
+| `web`, `pages` | The web page. It calls the same tools as an agent, as the signed-in member, and reads where that member's own work stopped |
 | `backup` | Dump, verify, keep, copy away, test a restore, tell somebody |
 | `host`, `cli` | Everything that touches the machine, and the command |
 
@@ -28,6 +28,8 @@ problem that it sees twice.
 - **Nobody is the owner.** `team_tools` knows an owner instance whose items it treats specially. Here that is the team's id,
   which is nobody's, so every member is a partner and the administrator has no tool that reads another member's items. Admin
   tools are not offered at all.
+- **Where work stopped is its owner's alone.** The page asks for the sessions of the signed-in member and nobody else's. An
+  address with another person's session gets the same answer as one that does not exist, and the try is on record.
 - **A member's id is the id of their instance.** Knowledge, shares, messages and sessions are kept under it. It must not go to
   another person later; `member add` refuses an id with a past unless told that it is the same person.
 - **A slip in `team.toml` stops nothing that runs.** While the file cannot be read, the services go on with the settings they

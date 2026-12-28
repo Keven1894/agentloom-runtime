@@ -13,6 +13,7 @@ import socket
 import threading
 import urllib.error
 import urllib.request
+import uuid
 from datetime import datetime
 
 import pytest
@@ -20,6 +21,8 @@ import pytest
 from agentloom_runtime.db.migrate import apply_migrations
 from agentloom_runtime.service.auth import MemoryAuditSink
 from agentloom_runtime.service.mcp_http import Unauthorized, client_address, serve
+from agentloom_runtime.session import store as sessions
+from agentloom_runtime.session.identity import HostContext
 from agentloom_runtime.session.tokens import MemoryTokenStore as MemorySessionTokens
 from agentloom_runtime.teamserver import config as settings
 from agentloom_runtime.teamserver import mail, pages
@@ -76,14 +79,13 @@ def path(tmp_path):
 @pytest.fixture
 def acme(db, conn, path, tmp_path, monkeypatch):  # noqa: F811
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
-    for group in ("service", "team", "events", "business", "server"):
-        apply_migrations(group, conn=conn)
     mysql = conn.dialect == "mysql"
+    for group in (*(("core",) if mysql else ()), "service", "team", "events", "business", "server", "session"):
+        apply_migrations(group, conn=conn)
     if mysql:
-        apply_migrations("core", conn=conn)
-        apply_migrations("session", conn=conn)
         conn.execute("DELETE FROM session_service_tokens")
-    for table in ("messages", "message_replies", "message_reads", "team_codes", "team_web_sessions", "service_tokens",
+    for table in ("session_checkpoints", "session_hosts", "agent_sessions",
+                  "messages", "message_replies", "message_reads", "team_codes", "team_web_sessions", "service_tokens",
                   "sharing_label", "sharing_member", "sharing_space", "business_mutations", "business_versions"):
         conn.execute(f"DELETE FROM {table}")
     conn.commit()
@@ -110,11 +112,14 @@ def code_in(message):
     return re.search(r"\n    (\d{8})\n", message[2]).group(1)
 
 
-def register(team, who, device="laptop"):
-    """The two steps a new computer takes; returns its tool token."""
+def enroll(team, who, device="laptop"):
+    """The two steps a new computer takes; returns what it gets."""
     started = ok(team, "device/enroll_start", {"agent_id": who, "device": device})
-    out = ok(team, "device/enroll_finish", {"enroll_id": started["enroll_id"], "code": code_in(team.box[-1])})
-    return out["mcp_token"]
+    return ok(team, "device/enroll_finish", {"enroll_id": started["enroll_id"], "code": code_in(team.box[-1])})
+
+
+def register(team, who, device="laptop"):
+    return enroll(team, who, device)["mcp_token"]
 
 
 # --- the settings file ------------------------------------------------------------------------------------------
@@ -730,7 +735,6 @@ def test_code_requests_at_the_same_moment_are_counted_too(acme):
 
 def test_everybody_at_once(acme, db):  # noqa: F811
     """On the first morning the whole team registers, writes and shares in the same minute."""
-    import uuid
     from concurrent.futures import ThreadPoolExecutor
 
     from agentloom_runtime.teamserver import codes
@@ -806,3 +810,95 @@ def test_the_phone_lists_names_that_differ_only_in_capitals(acme):
     assert ">Summer plan</option>" in listed and ">Winter plan</option>" in listed
     preview = ana("POST", "/share", item="x:Plan", audience="company").body
     assert "Text Summer." in preview and "Winter" not in preview
+
+
+# --- where work stopped ------------------------------------------------------------------------------------------------------
+
+
+def save(who, lane, text, title=None, token=None, late=False, **more):
+    """What a computer's agent does when its person stops for the day; returns the session's id."""
+    host = HostContext("host-7.example", "editor", "/work")
+    session, _ = sessions.open_session(who, who, f"git.example.com/{who}/agent", title=title, lane=lane, host=host)
+    before = None if late else next(iter(sessions.list_checkpoints(session.session_id, 1)), None)
+    sessions.checkpoint(session.session_id, next_action=text, host=host, source_token_id=token, check_previous=True,
+                        event_id=str(uuid.uuid4()), occurred_at="2026-12-28T10:00:00+00:00",
+                        expected_checkpoint_id=before and before["checkpoint_id"], **more)
+    return session.session_id
+
+
+def put_aside(acme, session_id, when):
+    sessions.park_session(session_id)
+    conn = acme.connect()
+    conn.execute("UPDATE agent_sessions SET updated_at = ? WHERE session_id = ?", [when, session_id])
+    conn.commit()
+    conn.close()
+
+
+def test_the_phone_shows_where_work_stopped_and_only_to_its_owner(acme):
+    laptop = enroll(acme, "ana")
+    ana, ben = (Browser(acme).sign_in(f"{who}@example.com") for who in ("ana", "ben"))
+    for page in (ana("GET", "/").body, ana("GET", "/work").body):
+        assert "Nothing yet. When your agent saves where you stopped" in page
+    save("ana", "dev/laptop", "Count the pumps", token=laptop["session_token_id"])
+    mine = save("ana", "dev/laptop", "Send <b>the</b> price list to Ben", token=laptop["session_token_id"],
+                open_plan_path="docs/plan/prices.md", decisions=["Two decimals & no cents"])
+    his = save("ben", "dev/desk", "Order flour")
+
+    home = ana("GET", "/").body
+    assert "Send &lt;b&gt;the&lt;/b&gt; price list to Ben" in home and "<b>the" not in home
+    assert "Count the pumps" not in home and "Order flour" not in home, "the last one of each line, and her own"
+    computer = "laptop" if acme.connect().dialect == "mysql" else "host-7.example"  # without a table of tokens: what it calls itself
+    assert f" on {computer}</p>" in home and f'href="/work?id={mine}">laptop</a>' in home
+    whole = ana("GET", f"/work?id={mine}").body
+    assert whole.index("price list") < whole.index("Count the pumps") and "In agent · in progress" in whole
+    assert "Plan: docs/plan/prices.md" in whole and "<li>Two decimals &amp; no cents</li>" in whole
+    assert "agentloom-session resume --lane dev/laptop</code>" in whole
+
+    assert "price list" not in ben("GET", "/").body + ben("GET", "/work").body and "Order flour" in ben("GET", "/").body
+    refused, unknown = ben("GET", f"/work?id={mine}"), ben("GET", "/work?id=nothing-like-it")
+    assert refused.status == unknown.status == 404 and refused.body == unknown.body, "asking does not tell which"
+    assert ana("GET", f"/work?id={his}").status == 404 and Browser(acme)("GET", f"/work?id={mine}").to == "/login"
+    looked = [(e["agent"], e["reason"]) for e in acme.service.policy.audit.entries if e["tool"] == "web/work"]
+    assert ("ana", "ok") in looked and ("ben", "not_yours") in looked and "price" not in str(acme.service.policy.audit.entries)
+
+
+def test_each_line_of_work_is_listed_once_and_a_cut_list_says_so(acme, monkeypatch):
+    from agentloom_runtime.teamserver import web
+
+    ana = Browser(acme).sign_in("ana@example.com")
+    put_aside(acme, save("ana", "prices", "Old prices"), "2036-01-01 00:00:00")
+    save("ana", "prices", "New prices")  # the lane was taken up again
+    put_aside(acme, save("ana", "pump", "Pump: last", title="The pump"), "2026-03-02 00:00:00")
+    put_aside(acme, save("ana", "pump", "Pump: first", title="The pump"), "2026-03-01 00:00:00")
+    assert sessions.resume("ana", "ana", "git.example.com/ana/agent", lane="pump").checkpoint["next_action"] == "Pump: last"
+    sessions.close_session(save("ana", "pump", "Pack the bag"))  # over, though it is the newest of its lane
+    empty, _ = sessions.open_session("ana", "ana", "git.example.com/ana/other", lane="dev/desk")
+    conn = acme.connect()  # to the database "Ana" and "ana" are one name
+    conn.execute("UPDATE agent_sessions SET agent_id = 'Ana' WHERE session_id = ?", [save("ana", "old", "Of somebody before her")])
+    conn.commit()
+    conn.close()
+    page = ana("GET", "/work").body
+    going_on, _, parked = page.partition("<h2>Parked</h2>")
+    assert "New prices" in going_on and "Pump: last" in parked and ">The pump</a>" in parked
+    assert not [old for old in ("Old prices", "Pump: first", "Pack the bag", "somebody before her") if old in page]
+    assert "nothing saved yet" in going_on and "Nothing saved yet" in ana("GET", f"/work?id={empty.session_id}").body
+    assert "Pump" not in ana("GET", "/").body and "All your work" in ana("GET", "/").body
+    assert "are shown" not in page
+    monkeypatch.setattr(web, "LANES", 2)
+    assert "Only 2 are shown" in ana("GET", "/work").body
+
+    long = save("ana", "prices", "word " * 200)
+    assert ana("GET", "/").body.count("word") < 60 and ana("GET", "/work").body.count("word") == 200
+    monkeypatch.setattr(web, "CHECKPOINTS", 1)
+    assert "The last 1." in ana("GET", f"/work?id={long}").body and "New prices" not in ana("GET", f"/work?id={long}").body
+
+
+def test_a_checkpoint_that_came_too_late_is_not_shown_as_the_last(acme):
+    """Two computers saved from the same point; the store keeps the second, but it is not where the work is."""
+    ana = Browser(acme).sign_in("ana@example.com")
+    mine = save("ana", "prices", "What counts")
+    save("ana", "prices", "Came too late", late=True)
+    sessions.checkpoint(mine, payload=dict(sessions.AUTO_CHECKPOINT_PAYLOAD), next_action="What counts")
+    for url in ("/", "/work", f"/work?id={mine}"):
+        body = ana("GET", url).body
+        assert "What counts" in body and "Came too late" not in body and "saved automatically" in body, url

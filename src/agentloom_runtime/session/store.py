@@ -68,6 +68,8 @@ __all__ = [
     "list_workspace_aliases",
     "resolve_workspace_key",
     "list_checkpoints",
+    "session_progress",
+    "stopping_points",
     "list_decisions",
     "list_transcripts",
     "load_transcript",
@@ -866,6 +868,54 @@ def list_checkpoints(session_id: str, limit: int = 10, *, include_history: bool 
         return [_checkpoint_from_row(row) for row in rows]
     finally:
         conn.close()
+
+
+def stopping_points(agent_id: str, limit: int = 20) -> list[ResumePack]:
+    """Where an agent's work stopped, in every repository and on every computer: one entry for each lane.
+
+    A lane's open session speaks for it, else the one parked last, which is what ``resume`` would continue. Open
+    lanes come first, then the newest. Closed sessions are over and left out. Reading this marks no computer as active.
+    """
+    conn = connect()
+    try:
+        rows = conn.execute(
+            f"SELECT {_SESSION_COLUMNS} FROM agent_sessions WHERE agent_id = ? AND status IN ('open', 'parked') "
+            "ORDER BY CASE status WHEN 'open' THEN 0 ELSE 1 END, updated_at DESC, session_id LIMIT 500",
+            [agent_id],
+        ).fetchall()
+        lanes: dict[tuple[str, str, str], SessionRecord] = {}
+        for row in rows:
+            if row["agent_id"] == agent_id:  # to MySQL "Ana" and "ana" are one name
+                record = SessionRecord.from_row(row)
+                lanes.setdefault((record.operator_id, record.workspace_key, record.lane), record)
+        return [ResumePack(record, next(iter(_checkpoints_with_origin(conn, record, 1)), None))
+                for record in list(lanes.values())[:int(limit)]]
+    finally:
+        conn.close()
+
+
+def session_progress(agent_id: str, session_id: str, limit: int = 20) -> Optional[tuple[SessionRecord, list[dict[str, Any]]]]:
+    """An agent's own session with its checkpoints, newest first; ``None`` when there is no such session or it is
+    another agent's, so that asking tells nobody which."""
+    conn = connect()
+    try:
+        record = _fetch_session(conn, session_id)
+        if record is None or record.agent_id != agent_id:
+            return None
+        return record, _checkpoints_with_origin(conn, record, limit)
+    finally:
+        conn.close()
+
+
+def _checkpoints_with_origin(conn: Any, session: SessionRecord, limit: int) -> list[dict[str, Any]]:
+    """A session's checkpoints, newest first, each with the computer that wrote it (``provenance``)."""
+    rows = conn.execute(
+        f"SELECT {_CHECKPOINT_COLUMNS} FROM session_checkpoints WHERE session_id = ? "
+        f"AND {_current_checkpoint_filter(conn)} ORDER BY {_checkpoint_order(conn)} LIMIT ?",
+        [session.session_id, int(limit)],
+    ).fetchall()
+    return [{**_checkpoint_from_row(row), "provenance": _checkpoint_provenance(conn, row["checkpoint_id"], session.agent_id)}
+            for row in rows]
 
 
 def get_checkpoint(session_id: str, checkpoint_id: str) -> Optional[dict[str, Any]]:

@@ -3,7 +3,8 @@
     python -m agentloom_runtime.teamserver.web        (the systemd unit agentloom-team-web)
 
 The page calls the same tools as a member's computer, as that member, through the same policy and audit, so
-it cannot show more than the tools do. A sign-in code works only in the browser that asked for it. Cookies
+it cannot show more than the tools do. Where work stopped is read by the member's own id; nobody sees another
+person's, whoever runs the server included. A sign-in code works only in the browser that asked for it. Cookies
 are ``__Host-`` cookies, only a hash of them is stored, and a session ends when the member leaves the team.
 Changes need a POST from this site. Pages carry no script; page content is never logged.
 """
@@ -28,6 +29,7 @@ from zoneinfo import ZoneInfo
 from agentloom_runtime.kg.team import TEAM_TABLE
 from agentloom_runtime.service.mcp_http import client_address
 from agentloom_runtime.service.policy import Decision
+from agentloom_runtime.session import store
 from agentloom_runtime.teamserver import pages
 from agentloom_runtime.teamserver.app import Team, member_principal
 from agentloom_runtime.teamserver.codes import SECONDS, CodeError, network_of
@@ -40,6 +42,7 @@ COOKIE, PENDING = "__Host-team", "__Host-team-code"
 IDLE, ABSOLUTE = 2 * 3600, 12 * 3600   # a computer someone else may use
 OWN_PHONE = 30 * 86400                 # "this is my own phone"
 MAX_FORM = 12 * MAX_BODY + 10_000      # a character can take twelve bytes in a form
+LANES, CHECKPOINTS = 50, 20            # shown of a member's work, and of one line of it
 _BROWSERS = ("iPhone", "iPad", "Android", "Macintosh", "Windows", "Linux")
 
 
@@ -149,6 +152,18 @@ class Web:
         items = {r["node_id"]: r for r in rows}  # here, not in SQL: to MySQL "Plan" and "plan" are one name
         return sorted(items.values(), key=lambda r: ((r["topic"] or "").casefold(), r["node_id"]))[:500]
 
+    def stops(self, member: Member, sha: str, limit: int) -> list[store.ResumePack]:
+        """Where this member's work stopped. That somebody looked is on record, not what was there."""
+        self._note(member.id, "web/work", "ok", True, sha)
+        return store.stopping_points(member.id, limit)
+
+    def progress(self, member: Member, sha: str, session_id: str) -> tuple[store.SessionRecord, list[dict[str, Any]]]:
+        found = store.session_progress(member.id, session_id, CHECKPOINTS + 1)
+        self._note(member.id, "web/work", "not_yours" if found is None else "ok", found is not None, sha)
+        if found is None:
+            raise self._missing(member)
+        return found
+
     def read(self, member: Member, sha: str, owner: str, item: str) -> dict[str, Any]:
         got = self.call(member, sha, "kg/read", item=item, **{"from": owner})
         if not got["success"]:
@@ -210,7 +225,12 @@ class Web:
         zone, names = ZoneInfo(config.timezone), {m.id: m.name for m in config.members}
         if path == "/":
             return "Home", "/", pages.home(self.call(member, sha, "messages/check"),
-                                           self.call(member, sha, "team/status"), zone)
+                                           self.call(member, sha, "team/status"), self.stops(member, sha, 3), zone)
+        if path == "/work" and query.get("id"):
+            session, checkpoints = self.progress(member, sha, query["id"])
+            return pages.lane_name(session), "/", pages.progress(session, checkpoints, CHECKPOINTS, zone)
+        if path == "/work":
+            return "Your work", "/", pages.work(self.stops(member, sha, LANES + 1), LANES, zone)
         if path == "/search":
             text = query.get("q", "").strip()[:500]
             hits = self.call(member, sha, "kg/search", query=text, top_k=10, max_content_chars=2000).get("results", []) if text else []
