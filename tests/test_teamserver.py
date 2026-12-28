@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import socket
 import threading
 import urllib.error
 import urllib.request
@@ -624,13 +625,14 @@ def test_mail_errors_do_not_quote_the_login(monkeypatch):
         mail.send(config, "ana@example.com", "s", "b")
     assert "hunter2" not in str(exc.value) and "535" in str(exc.value) and "app password" in str(exc.value)
 
-    def blocked(self, message):
-        raise TimeoutError("timed out")
-
-    monkeypatch.setattr(Fake, "login", lambda *a: None)
-    monkeypatch.setattr(Fake, "send_message", blocked, raising=False)
-    with pytest.raises(mail.MailError, match="block outgoing mail"):
-        mail.send(config, "ana@example.com", "s", "b")
+    for raised, says, blocked in ((TimeoutError("timed out"), "timed out", True), (OSError(101, "Network is unreachable"), "unreachable", True),
+                                  (socket.gaierror(-2, "Name or service not known"), "not known", False)):
+        def connect(*a, _raised=raised, **k):
+            raise _raised
+        monkeypatch.setattr(mail.smtplib, "SMTP", connect)
+        with pytest.raises(mail.MailError, match=says) as exc:
+            mail.send(config, "ana@example.com", "s", "b")
+        assert ("block outgoing mail" in str(exc.value)) is blocked
 
 
 def test_every_time_on_the_page_is_in_the_teams_zone():

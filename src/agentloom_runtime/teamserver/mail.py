@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import smtplib
+import socket
 import ssl
 import sys
 import threading
@@ -44,14 +45,18 @@ def send(config: TeamConfig, to: str, subject: str, body: str) -> None:
                 smtp.login(mail.account, password)
             smtp.send_message(message)
     except (OSError, smtplib.SMTPException) as exc:
-        # the server's reply can quote the login; its type and code are enough to act on
-        code = getattr(exc, "smtp_code", None)
-        hint = (". The account or its password was refused; Google wants an app password"
-                if isinstance(exc, smtplib.SMTPAuthenticationError) else
-                ". Many providers of machines block outgoing mail: ask yours to open the port, or use a mail service that "
-                "offers another one" if isinstance(exc, TimeoutError) else "")
-        raise MailError(f"{mail.server}:{mail.port} did not take the message: {type(exc).__name__}"
-                        + (f" {code}" if code else "") + hint) from None
+        why = type(exc).__name__
+        if isinstance(exc, smtplib.SMTPAuthenticationError):
+            why += f" {exc.smtp_code}. The account or its password was refused; Google wants an app password"
+        elif isinstance(exc, smtplib.SMTPException):  # the server's reply can quote the login: only its code
+            why += f" {getattr(exc, 'smtp_code', '')}"
+        else:
+            why += f" ({exc.strerror or exc})"
+            # a server has several addresses, and the last one to fail is reported: often IPv6, which the machine has not
+            if not isinstance(exc, (ssl.SSLError, socket.gaierror)):
+                why += (". Nothing answers there. Many providers of machines block outgoing mail: ask yours to open the port, "
+                        "or use a mail service that offers another one")
+        raise MailError(f"{mail.server}:{mail.port} did not take the message: {why}") from None
 
 
 def in_background(send_one: Send) -> Send:

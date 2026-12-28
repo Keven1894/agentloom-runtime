@@ -22,6 +22,7 @@ never be used as a lookup key.
 
 from __future__ import annotations
 
+import locale
 import os
 import platform
 import re
@@ -132,10 +133,15 @@ def detect_workspace_key(path: Optional[Path] = None, remote: str = "origin") ->
     return normalize_workspace_key(url) if url else folder_workspace_key(root)
 
 
-def folder_workspace_key(path: Optional[Path] = None) -> str:
-    """The key of a checkout without a remote, which is also what one had before it got its remote."""
+def folder_workspace_key(path: Optional[Path] = None, misread: bool = False) -> str:
+    """The key of a checkout without a remote, which is also what one had before it got its remote.
+
+    ``misread``: the key it had in 0.12, which read Git's UTF-8 in the encoding of the system (Windows).
+    """
     root = Path(path or Path.cwd()).resolve()
     toplevel = _git(["rev-parse", "--show-toplevel"], root)
+    if toplevel and misread:
+        toplevel = toplevel.encode("utf-8").decode(locale.getencoding(), "replace")
     return f"local:{Path(toplevel).name if toplevel else root.name}".lower()
 
 

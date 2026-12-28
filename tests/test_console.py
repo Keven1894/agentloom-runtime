@@ -30,8 +30,12 @@ def test_pipes_carry_utf8_unless_another_encoding_was_asked_for(monkeypatch, ask
     assert sys.stderr.errors == "backslashreplace"  # a message about an error must not cause another one
 
 
-def test_a_stream_that_is_not_there_or_not_text_is_left_alone(monkeypatch):
+def test_a_terminal_and_a_stream_that_is_not_there_or_not_text_are_left_alone(monkeypatch):
     monkeypatch.delenv("PYTHONIOENCODING", raising=False)
+    pipes(monkeypatch, "gb18030")
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: True, raising=False)
+    console.use_utf8()
+    assert (sys.stdout.encoding, sys.stderr.encoding) == ("gb18030", "utf-8")
     monkeypatch.setattr(sys, "stdin", None)  # pythonw, a service
     monkeypatch.setattr(sys, "stdout", io.StringIO())
     console.use_utf8()
@@ -39,10 +43,9 @@ def test_a_stream_that_is_not_there_or_not_text_is_left_alone(monkeypatch):
 
 def test_a_session_in_any_language_on_a_system_with_another_encoding(tmp_path):
     """The whole programs, started the way an editor starts them, where the pipes are Latin-1."""
-    plain = {**os.environ, "PYTHONUTF8": "1", "AGENTLOOM_DB_DRIVER": "sqlite", "AGENTLOOM_AGENT_ID": "ana",
-             "AGENTLOOM_OPERATOR_ID": "ana", "AGENTLOOM_ENV_FILE": os.devnull}
-    for name in ("PYTHONIOENCODING", "AGENTLOOM_SESSION_URL", "DATABASE_URL", "AGENTLOOM_DB_PATH"):
-        plain.pop(name, None)
+    plain = {k: v for k, v in os.environ.items() if not k.startswith("AGENTLOOM_") and k not in ("DATABASE_URL", "PYTHONIOENCODING")}
+    plain |= {"PYTHONUTF8": "1", "AGENTLOOM_DB_DRIVER": "sqlite", "AGENTLOOM_DB_PATH": str(tmp_path / "local.db"),
+              "AGENTLOOM_AGENT_ID": "ana", "AGENTLOOM_OPERATOR_ID": "ana", "AGENTLOOM_ENV_FILE": os.devnull}
     other = {**plain, "PYTHONUTF8": "0", "PYTHONCOERCECLOCALE": "0", "LC_ALL": "en_US.ISO8859-1"}
     subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
 

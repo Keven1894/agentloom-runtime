@@ -52,8 +52,10 @@
 ### Fixed
 - **Windows: all commands and the session MCP server read and write UTF-8 through pipes.** They used the encoding of the
   country, and assistants and editors talk to them through pipes: when a checkpoint held one character outside it, such as
-  `→` or Chinese, `agentloom-session resume` ended with an error and the MCP server gave no answer. What Git prints (branch and
-  file names) is read as UTF-8 too. Commands that the runtime prints say `py -3` there, not `python3`.
+  `→` or Chinese, `agentloom-session resume` ended with an error and the MCP server gave no answer. A terminal keeps its own
+  encoding. What Git prints (branch and file names) is read as UTF-8 too. So a folder without a remote whose name is not plain
+  ASCII gets another key there; `resume` finds the work under the old one and prints the command that brings it over. Commands
+  that the runtime prints say `py -3` there, not `python3`.
 - `agentloom-team` says why it cannot reach the server; it named only the kind of error.
 - **A partner's pages arrive whole.** `collect_partner_chunks` sent the first 6,000 characters of a page and dropped the rest
   without a word, and for a page of fewer than 30 characters (a full sentence in Chinese) it sent the node's description

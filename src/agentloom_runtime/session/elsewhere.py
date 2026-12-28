@@ -25,7 +25,8 @@ def render_empty_lane(store: Any, agent_id: str, operator_id: str, workspace_key
                       named: bool = False, folder: Optional[Path] = None) -> str:
     """Where else the work may be, or ``""``. ``named``: somebody asked for this very lane by name, so what this
     computer did before it had a service is not meant. ``folder``: where the workspace was detected, if it was."""
-    parts = [render_elsewhere(store, agent_id, operator_id, workspace_key, guessed=guessed)]
+    parts = [render_elsewhere(store, agent_id, operator_id, workspace_key, guessed=guessed),
+             render_misread(store, agent_id, workspace_key, folder) if folder else ""]
     if store.mode == "remote" and not named:
         parts.append(render_before(agent_id, workspace_key, folder))
     return "\n\n".join(filter(None, parts))
@@ -57,6 +58,17 @@ def render_before(agent_id: str, workspace_key: str, folder: Optional[Path] = No
     lines += [f"  plan:    {row[2]}"] if row[2] else []
     lines += [f"  decided: {item}" for item in decisions or ()]
     return "\n".join(lines + ["What still holds goes into the first checkpoint:  agentloom-session checkpoint --next \"...\""])
+
+
+def render_misread(store: Any, agent_id: str, workspace_key: str, folder: Path) -> str:
+    """Work that 0.12 saved under a misread name of this folder, with the command that brings it here, or ``""``."""
+    if workspace_key.isascii() or workspace_key != folder_workspace_key(folder):
+        return ""
+    old = folder_workspace_key(folder, misread=True)
+    if old == workspace_key or not store.search_sessions(agent_id=agent_id, workspace_key=old, limit=1):
+        return ""
+    return ("Earlier work in this folder was saved under a misread name. To bring it here:\n"
+            f"  agentloom-session alias --add \"{old}\" --to \"{workspace_key}\" --migrate")
 
 
 def render_elsewhere(store: Any, agent_id: str, operator_id: str, workspace_key: str, *, guessed: bool = False) -> str:
