@@ -264,10 +264,11 @@ def cmd_watch(a: argparse.Namespace) -> int:
 def cmd_reindex(a: argparse.Namespace) -> int:
     config = settings.load()
     by_words = config.embedding_model == knowledge.KEYWORDS
-    if not by_words and not host.read_env().get(host.MODEL_KEY):
-        raise ConfigError(f"search by meaning needs a key; run: agentloom-team-server set-secret {host.MODEL_KEY}")
-    host.install(config)  # the services search with the new setting; by words until the rows have their vectors
     host.use_env()
+    problem = None if by_words else host.model_problem(config)
+    if problem:
+        raise ConfigError(f"nothing was changed, because search by meaning would not work. {problem}")
+    host.install(config)  # the services search with the new setting; by words until the rows have their vectors
     from agentloom_runtime.db import connect
 
     conn = connect()

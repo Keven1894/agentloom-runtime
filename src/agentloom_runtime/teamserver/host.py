@@ -555,8 +555,7 @@ def check(config: TeamConfig, strangers: Callable[[], dict[str, int]]) -> list[F
 
     attempt("database", schema)
     attempt("domain", address)
-    env = read_env()
-    ready = bool(env.get(mail.PASSWORD_ENV)) or config.mail.security == "none"
+    ready = bool(values.get(mail.PASSWORD_ENV)) or config.mail.security == "none"
     add(ready, "mail", "configured; test it with: agentloom-team-server test-mail",
         f"no password, so nobody can sign in; run: agentloom-team-server set-secret {mail.PASSWORD_ENV}")
 
@@ -573,8 +572,9 @@ def check(config: TeamConfig, strangers: Callable[[], dict[str, int]]) -> list[F
         elif config.embedding_model == KEYWORDS:
             add(True, "search", "by words; no text leaves this server", "")
         else:
-            add(bool(env.get("OPENAI_API_KEY")), "search", f"by meaning, {config.embedding_model}; text is sent to OpenAI",
-                "OPENAI_API_KEY is not set: searches fall back to words and new knowledge is refused")
+            why = model_problem(config)
+            add(why is None, "search", f"by meaning, {config.embedding_model}; text is sent to OpenAI",
+                f"by words for now, and new knowledge is refused. {why}")
 
     attempt("search", search)
     out += backup_findings(config)
@@ -584,6 +584,18 @@ def check(config: TeamConfig, strangers: Callable[[], dict[str, int]]) -> list[F
                                   "tokens of people who are not in team.toml: " + ", ".join(sorted(strangers()))
                                   + "; run: agentloom-team-server member remove <id>"))
     return out
+
+
+def model_problem(config: TeamConfig) -> Optional[str]:
+    """Why search by meaning would not work, found out by embedding one word; None when it works."""
+    if not os.environ.get(MODEL_KEY):
+        return f"{MODEL_KEY} is not set; run: agentloom-team-server set-secret {MODEL_KEY}"
+    from agentloom_runtime.memory.embedding_provider import embed_texts
+
+    try:
+        return None if embed_texts(["test"], model=config.embedding_model) else "the provider returned nothing"
+    except Exception as exc:  # noqa: BLE001 - a wrong key, a misspelt model, no credit, no network
+        return f"{type(exc).__name__}: {str(exc)[:200]}"
 
 
 def backup_findings(config: TeamConfig, now: Optional[float] = None) -> list[Finding]:

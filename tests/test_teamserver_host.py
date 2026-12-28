@@ -447,6 +447,25 @@ def test_searching_by_words_keeps_the_key_from_the_services():
     assert not any("UnsetEnvironment" in t for t in units(TOML + '\n[search]\nembedding_model = "text-embedding-3-small"\n'))
 
 
+def test_a_key_that_does_not_work_is_found_out_before_anything_changes(tmp_path, monkeypatch, capsys):
+    from agentloom_runtime.memory import embedding_provider
+
+    path, installed = tmp_path / "team.toml", []
+    path.write_text(TOML + '\n[search]\nembedding_model = "text-embedding-3-small"\n')
+    monkeypatch.setenv(settings.PATH_ENV, str(path))
+    monkeypatch.setattr(host, "ENV_FILE", tmp_path / "server.env")
+    monkeypatch.setattr(host, "install", installed.append)
+    monkeypatch.delenv(host.MODEL_KEY, raising=False)
+    assert cli.main(["reindex"]) == 2 and "set-secret OPENAI_API_KEY" in capsys.readouterr().err
+
+    def refuse(texts, model=None):
+        raise ValueError(f"no access to {model}")
+    monkeypatch.setenv(host.MODEL_KEY, "x")
+    monkeypatch.setattr(embedding_provider, "embed_texts", refuse)
+    assert cli.main(["reindex"]) == 2 and not installed
+    assert "nothing was changed" in (said := capsys.readouterr().err) and "no access to text-embedding-3-small" in said
+
+
 def test_members_from_the_command_line(tmp_path, monkeypatch, capsys):
     path = tmp_path / "team.toml"
     path.write_text(TOML)

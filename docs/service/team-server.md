@@ -58,7 +58,7 @@ not pass unnoticed.
 | `[team]` | `id`, `name`, `contact` (a member's id), `timezone` |
 | `[server]` | `domain`, `tls` (`auto`, or `internal` for Caddy's own authority), `web` (`true`), `device_days` (180), `port_base` (8840) |
 | `[mail]` | `account`, `server`, `port`, `security` (`starttls`, `tls`, or `none` for a relay on this machine), `sender` |
-| `[search]` | `embedding_model`: absent means by words; a model name sends text to OpenAI. After changing it: `reindex`, which also applies the settings. Until it is done, search goes on by words |
+| `[search]` | `embedding_model`: absent means by words; a model name sends text to OpenAI. After changing it: `reindex`, which first tries the key, then applies the settings. Until it is done, search goes on by words |
 | `[backup]` | `copy_command`, `keep_daily` (14), `keep_weekly` (8), `keep_monthly` (12) |
 | `[[member]]` | `id`, `name`, `email` |
 
