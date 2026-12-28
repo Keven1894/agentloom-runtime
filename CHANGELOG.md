@@ -57,6 +57,8 @@
   ASCII gets another key there; `resume` finds the work under the old one and prints the command that brings it over. Commands
   that the runtime prints say `py -3` there, not `python3`.
 - `agentloom-team` says why it cannot reach the server; it named only the kind of error.
+- **`agentloom-session doctor` on a computer that uses a session service asks the service.** It looked for a database, which
+  such a computer does not have, and called that the cause. It is the command that rule files name for a `resume` that fails.
 - **A partner's pages arrive whole.** `collect_partner_chunks` sent the first 6,000 characters of a page and dropped the rest
   without a word, and for a page of fewer than 30 characters (a full sentence in Chinese) it sent the node's description
   instead. Now a long page goes in parts that share its `node_id` and are the page again when they are joined

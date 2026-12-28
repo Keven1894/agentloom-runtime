@@ -386,6 +386,58 @@ def test_an_unreachable_service_is_an_outage_not_an_auth_error():
         remote.resume("a", "op", "w")
 
 
+@pytest.fixture()
+def doctor(live, monkeypatch, tmp_path):
+    """Run the command the bootstrap names when `resume` fails, on a member's computer: it has no database."""
+    live.store.checkpoint_storage_ready = lambda: True
+    for name in ("DATABASE_URL", "AGENTLOOM_DB_HOST", "AGENTLOOM_DB_DRIVER", "AGENTLOOM_SESSION_LANE", "OPENAI_API_KEY"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("AGENTLOOM_SESSION_URL", live.url)
+    monkeypatch.setenv("AGENTLOOM_SESSION_TOKEN", live.alice)
+    monkeypatch.setenv("AGENTLOOM_AGENT_ID", "alice")
+
+    def run(capsys):
+        code = cli.main(["doctor", "--json"])
+        return code, {c["check"]: c for c in json.loads(capsys.readouterr().out)}
+
+    return run
+
+
+def test_doctor_asks_the_service_and_no_database(live, doctor, capsys):
+    code, checks = doctor(capsys)
+    assert code == 0 and checks["session service"]["status"] == "ok" and live.url in checks["session service"]["detail"]
+    assert not {"db config", "db connect", "migrations", "embeddings", "vector sidecar"} & set(checks)
+    assert not live.store.calls  # it only asked
+
+
+@pytest.mark.parametrize("change,says", [
+    ({"AGENTLOOM_SESSION_TOKEN": "als_000000000000_" + "0" * 64}, "scripts/enroll_device.py --device"),
+    ({"AGENTLOOM_SESSION_TOKEN": ""}, "AGENTLOOM_SESSION_TOKEN"),
+    ({"AGENTLOOM_SESSION_URL": "http://127.0.0.1:1"}, "unreachable at http://127.0.0.1:1"),
+    ({"AGENTLOOM_AGENT_ID": "bob"}, "does not match"),
+])
+def test_doctor_names_why_the_service_would_not_take_the_work(live, doctor, capsys, monkeypatch, change, says):
+    for name, value in change.items():
+        monkeypatch.setenv(name, value)
+    code, checks = doctor(capsys)
+    assert code == 1 and checks["session service"]["status"] == "fail" and says in checks["session service"]["detail"]
+    assert "0" * 64 not in json.dumps(checks)
+
+
+def test_doctor_without_an_agent_id_blames_only_that(doctor, capsys, monkeypatch):
+    monkeypatch.delenv("AGENTLOOM_AGENT_ID")
+    code, checks = doctor(capsys)
+    assert code == 1 and [c for c in checks if checks[c]["status"] == "fail"] == ["agent id"]
+
+
+def test_doctor_says_when_the_access_names_no_computer(world, live, doctor, capsys, monkeypatch):
+    world.service.device_lane_agents = frozenset({"*"})
+    assert "names no computer" in doctor(capsys)[1]["session service"]["detail"]
+    monkeypatch.setenv("AGENTLOOM_SESSION_LANE", "main")
+    assert doctor(capsys)[0] == 0
+
+
 def test_old_spooled_checkpoints_are_preserved_for_review(live, tmp_path):
     spool = Spool(tmp_path)
     spool.add({

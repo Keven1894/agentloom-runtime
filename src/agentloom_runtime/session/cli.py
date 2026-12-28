@@ -22,7 +22,7 @@ from agentloom_runtime.db.migrate import GROUPS as MIGRATION_GROUPS
 from agentloom_runtime.session.backend import RemoteUnsupported, store
 from agentloom_runtime.session.codec import CheckpointCompatibilityError, RemoteAuthError, RemoteError, RemoteUnavailable
 from agentloom_runtime.session.elsewhere import render_empty_lane
-from agentloom_runtime.session.remote import Spool, checkpoint_event, checkpoint_receipt
+from agentloom_runtime.session.remote import RemoteStore, Spool, checkpoint_event, checkpoint_receipt, remote_configured
 from agentloom_runtime.session import mode as session_modes
 from agentloom_runtime.session.identity import (
     DEFAULT_LANE,
@@ -39,6 +39,8 @@ from agentloom_runtime.session.transcript import render_markdown, render_text
 from agentloom_runtime.session.vcs import VcsState, collect_vcs_state
 
 DEFAULT_AGENT_ENV = "AGENTLOOM_AGENT_ID"
+REGISTER_AGAIN = ("This computer's access is wrong, stopped or over. On a team server, register it again: "
+                  f"{PYTHON} scripts/enroll_device.py --device <a short name>")
 
 
 def _named_workspace(args: argparse.Namespace) -> Optional[str]:
@@ -936,28 +938,27 @@ def cmd_init(args: argparse.Namespace) -> int:
     return 0
 
 
-def _doctor_checks(args: argparse.Namespace) -> list[tuple[str, str, str]]:
-    """Run every self-check. Returns ``(name, status, detail)`` triples.
+def _service_check(agent_id: Optional[str], lane: Optional[str]) -> tuple[str, str, str]:
+    """Ask the session service, as this computer, whether it takes its checkpoints. Changes nothing there."""
+    service, name = RemoteStore.from_env(), "session service"
+    if not agent_id:
+        return name, "warn", f"{service.url}: not asked, because there is no agent id"
+    try:
+        can = service.require_checkpoint_events(agent_id)
+    except RuntimeError as exc:  # no answer, no access, or a service without guarded checkpoints
+        detail = str(exc) if service.url in str(exc) else f"{service.url}: {exc}"
+        if isinstance(exc, RemoteAuthError) and exc.code == "invalid_token":
+            detail += f". {REGISTER_AGAIN}"
+        return name, "fail", detail
+    if can.get("default_lane_policy") == "device" and not can.get("default_lane") and explicit_lane(lane) is None:
+        return name, "fail", (f"{service.url}: every computer has its own lane there, and this one's access names no "
+                              "computer; register the computer, or set AGENTLOOM_SESSION_LANE")
+    return name, "ok", f"{service.url} takes this computer's checkpoints"
 
-    Ordered so the first failure is the most upstream cause: an unreachable
-    database explains a migration check that could not run, and there is no
-    point reporting identity if nothing can be stored.
-    """
-    import os
 
+def _database_checks(args: argparse.Namespace) -> list[tuple[str, str, str]]:
+    """The database of this machine: its settings, whether it answers, and its schema."""
     checks: list[tuple[str, str, str]] = []
-
-    import agentloom_runtime
-
-    checks.append(("package", "ok", str(Path(agentloom_runtime.__file__).parent)))
-
-    from agentloom_runtime.config import find_env_file
-
-    env_file = find_env_file()
-    checks.append(("config", "ok" if env_file else "warn",
-                   str(env_file) if env_file else "no .env found; relying on the process environment"))
-
-    settings = None
     try:
         from agentloom_runtime.db import get_database_settings
 
@@ -975,66 +976,48 @@ def _doctor_checks(args: argparse.Namespace) -> list[tuple[str, str, str]]:
                 f"{settings.user}@{settings.host}:{settings.port}/{settings.database} (password: {secret})",
             ))
     except Exception as exc:  # noqa: BLE001 - a config error is a reportable result
-        checks.append(("db config", "fail", str(exc)))
-
-    conn = None
-    if settings is not None:
-        try:
-            from agentloom_runtime.db import connect
-
-            conn = connect()
-            conn.execute("SELECT 1").fetchone()
-            checks.append(("db connect", "ok", "reachable"))
-        except Exception as exc:  # noqa: BLE001
-            checks.append(("db connect", "fail", str(exc)))
-            conn = None
-
-    if conn is not None:
-        try:
-            from agentloom_runtime.db import migrate
-
-            group = None if args.group == "all" else args.group
-            states = migrate.status(group, conn=conn)
-            blocked = [s for s in states if s.state in ("pending", "changed", "missing")]
-            summary = ", ".join(
-                f"{state}={sum(1 for s in states if s.state == state)}"
-                for state in ("applied", "pending", "changed", "missing")
-                if any(s.state == state for s in states)
-            )
-            checks.append(("migrations", "fail" if blocked else "ok", summary))
-            for item in blocked:
-                checks.append((
-                    f"  {item.migration.filename}", "fail",
-                    {
-                        "pending": "not applied - run 'agentloom-session init'",
-                        "changed": "file differs from what was applied",
-                        "missing": "recorded/expected but the SQL file is absent",
-                    }[item.state],
-                ))
-        except Exception as exc:  # noqa: BLE001
-            checks.append(("migrations", "fail", str(exc)))
-        finally:
-            conn.close()
-
-    agent_id = args.agent or os.environ.get(DEFAULT_AGENT_ENV)
-    checks.append((
-        "agent id", "ok" if agent_id else "fail",
-        agent_id or f"unset - export {DEFAULT_AGENT_ENV}=<your-agent>",
-    ))
-    checks.append(("operator id", "ok", resolve_operator_id(args.operator)))
+        return [("db config", "fail", str(exc))]
 
     try:
-        workspace_key = args.workspace or detect_workspace_key(
-            Path(args.path) if args.path else None
-        )
-        local = workspace_key.startswith("local:")
-        checks.append((
-            "workspace key", "warn" if local else "ok",
-            workspace_key + (" (no VCS remote; will not match another machine)" if local else ""),
-        ))
-    except Exception as exc:  # noqa: BLE001
-        checks.append(("workspace key", "fail", str(exc)))
+        from agentloom_runtime.db import connect
 
+        conn = connect()
+        conn.execute("SELECT 1").fetchone()
+        checks.append(("db connect", "ok", "reachable"))
+    except Exception as exc:  # noqa: BLE001
+        return [*checks, ("db connect", "fail", str(exc))]
+
+    try:
+        from agentloom_runtime.db import migrate
+
+        group = None if args.group == "all" else args.group
+        states = migrate.status(group, conn=conn)
+        blocked = [s for s in states if s.state in ("pending", "changed", "missing")]
+        summary = ", ".join(
+            f"{state}={sum(1 for s in states if s.state == state)}"
+            for state in ("applied", "pending", "changed", "missing")
+            if any(s.state == state for s in states)
+        )
+        checks.append(("migrations", "fail" if blocked else "ok", summary))
+        for item in blocked:
+            checks.append((
+                f"  {item.migration.filename}", "fail",
+                {
+                    "pending": "not applied - run 'agentloom-session init'",
+                    "changed": "file differs from what was applied",
+                    "missing": "recorded/expected but the SQL file is absent",
+                }[item.state],
+            ))
+    except Exception as exc:  # noqa: BLE001
+        checks.append(("migrations", "fail", str(exc)))
+    finally:
+        conn.close()
+    return checks
+
+
+def _search_checks(workspace_key: Optional[str]) -> list[tuple[str, str, str]]:
+    """Whether this machine can search by meaning, and how far its copy of the vectors is behind."""
+    checks: list[tuple[str, str, str]] = []
     # The documented silent failure: an archive that embeds fine at index time
     # while every query quietly falls back to lexical-only ranking.
     try:
@@ -1058,12 +1041,13 @@ def _doctor_checks(args: argparse.Namespace) -> list[tuple[str, str, str]]:
 
     try:
         from agentloom_runtime.db import connect as _connect
+        from agentloom_runtime.db import get_database_settings
         from agentloom_runtime.memory.embedding_provider import get_embedding_model
         from agentloom_runtime.session.sidecar import VectorSidecar
 
-        if settings is not None and settings.driver == "sqlite":
+        if get_database_settings().driver == "sqlite":
             checks.append(("vector sidecar", "ok", "not used by the local SQLite store"))
-        elif "workspace_key" in locals():
+        elif workspace_key:
             sidecar_status = VectorSidecar(
                 workspace_key, get_embedding_model(), connect=_connect
             ).status()
@@ -1077,6 +1061,57 @@ def _doctor_checks(args: argparse.Namespace) -> list[tuple[str, str, str]]:
             ))
     except Exception as exc:  # noqa: BLE001
         checks.append(("vector sidecar", "warn", f"not checked ({exc})"))
+    return checks
+
+
+def _doctor_checks(args: argparse.Namespace) -> list[tuple[str, str, str]]:
+    """Run every self-check. Returns ``(name, status, detail)`` triples.
+
+    Ordered so the first failure is the most upstream cause: an unreachable
+    database explains a migration check that could not run, and there is no
+    point reporting identity if nothing can be stored. Where work goes to a
+    session service, this machine has no database and no search of its own to
+    check: the service is asked instead.
+    """
+    import os
+
+    checks: list[tuple[str, str, str]] = []
+
+    import agentloom_runtime
+
+    checks.append(("package", "ok", str(Path(agentloom_runtime.__file__).parent)))
+
+    from agentloom_runtime.config import find_env_file
+
+    env_file = find_env_file()
+    checks.append(("config", "ok" if env_file else "warn",
+                   str(env_file) if env_file else "no .env found; relying on the process environment"))
+
+    agent_id = args.agent or os.environ.get(DEFAULT_AGENT_ENV)
+    remote = remote_configured()
+    checks += [_service_check(agent_id, getattr(args, "lane", None))] if remote else _database_checks(args)
+
+    checks.append((
+        "agent id", "ok" if agent_id else "fail",
+        agent_id or f"unset - export {DEFAULT_AGENT_ENV}=<your-agent>",
+    ))
+    checks.append(("operator id", "ok", resolve_operator_id(args.operator)))
+
+    workspace_key = None
+    try:
+        workspace_key = args.workspace or detect_workspace_key(
+            Path(args.path) if args.path else None
+        )
+        local = workspace_key.startswith("local:")
+        checks.append((
+            "workspace key", "warn" if local else "ok",
+            workspace_key + (" (no VCS remote; will not match another machine)" if local else ""),
+        ))
+    except Exception as exc:  # noqa: BLE001
+        checks.append(("workspace key", "fail", str(exc)))
+
+    if not remote:
+        checks += _search_checks(workspace_key)
 
     from agentloom_runtime.session.readers import READERS
 
@@ -1431,9 +1466,8 @@ def main(argv: Optional[list[str]] = None) -> int:
     except RemoteAuthError as exc:
         # An authority failure is not an outage; it must stop, not be ignored.
         print(f"error: session service refused the request: {exc}", file=sys.stderr)
-        if "invalid_token" in str(exc):
-            print("This computer's access is wrong, stopped or over. On a team server, register it again: "
-                  f"{PYTHON} scripts/enroll_device.py --device <a short name>", file=sys.stderr)
+        if exc.code == "invalid_token":
+            print(REGISTER_AGAIN, file=sys.stderr)
         return 1
     except RemoteUnsupported as exc:
         print(f"error: {exc}", file=sys.stderr)

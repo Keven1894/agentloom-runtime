@@ -157,6 +157,8 @@ One command, and it exits non-zero if anything is actually broken. It reports
 the imported package path, which `.env` was used, the database target (never the
 password), connectivity, migration state, the resolved identity, whether
 embeddings really work, and which hosts' transcripts are visible from here.
+With a session service it asks the service, as this computer, instead of looking
+for a database.
 
 Those are the checks worth automating because each one has a failure mode that
 does not announce itself:
