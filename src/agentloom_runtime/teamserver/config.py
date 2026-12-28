@@ -269,9 +269,9 @@ class Live:
                 st = self.path.stat()
                 stamp = (st.st_mtime_ns, st.st_size, st.st_ino)
                 if stamp != self._stamp:
-                    read = self.path.read_bytes()  # when this fails (a mode, a passing error), the next request tries again
-                    self._stamp = stamp
-                    self._config = parse(read.decode("utf-8"))
+                    text = self.path.read_text(encoding="utf-8")  # if this fails (a mode, a passing error), the next request
+                    self._stamp = stamp                           # tries again; what was read is not parsed twice
+                    self._config = parse(text)
             except (OSError, UnicodeDecodeError, ConfigError) as exc:
                 problem = f"{self.path}: {exc}"
             if problem and problem != self._said:

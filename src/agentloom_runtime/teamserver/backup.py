@@ -274,6 +274,7 @@ class Backups:
         try:
             path = self.dump()
         except Exception as exc:
+            failed.append(("failed", exc))
             self._failed("failed", exc)
             raise
         self._write(state="ok", at=int(self.now()), last_good=int(self.now()), file=path.name, bytes=path.stat().st_size,

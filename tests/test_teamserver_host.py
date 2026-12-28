@@ -222,6 +222,13 @@ def test_a_backup_that_is_stopped_is_told(work, monkeypatch, capsys, tmp_path):
     work.now.t += 30 * 86400
     assert cli.main(["backup"]) == 2 and "token expired; it was stopped" in work.sent[-1][2]
 
+    def no_dump():
+        raise backup.BackupError("mysqldump failed: disk full")
+
+    monkeypatch.setattr(work, "dump", no_dump)  # stopped while the mail server keeps the first message waiting
+    monkeypatch.setattr(work, "send", lambda *m, first=[slow]: first.pop()() if first else work.sent.append(m))
+    assert cli.main(["backup"]) == 2 and "disk full; it was stopped" in work.sent[-1][2]
+
 
 def test_a_restore_test_that_is_stopped_asks_nothing_more_of_the_database(work, monkeypatch):
     path, asked = work.dump(), []

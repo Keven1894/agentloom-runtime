@@ -165,6 +165,8 @@ def test_a_new_member_needs_no_restart_and_a_broken_file_keeps_the_last_good_one
     assert live().member("dee")
     path.write_text("[team\n")
     assert live().member("dee")
+    path.write_bytes(TOML.replace("\n", "\r").encode())  # line ends that `install` accepts are accepted here too
+    assert settings.load(path) == parse(TOML) == live()
 
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="root reads everything")
@@ -181,11 +183,11 @@ def test_a_passing_read_error_does_not_keep_the_old_settings_for_good(path, monk
     live = Live(path)
     path.write_text(settings.without_member(TOML, "ben"))
 
-    def no_more_files(self):
+    def no_more_files(self, encoding=None):
         raise OSError(24, "Too many open files")
 
     with monkeypatch.context() as m:
-        m.setattr(type(path), "read_bytes", no_more_files)
+        m.setattr(type(path), "read_text", no_more_files)
         assert live().member("ben") and live().member("ben")
     assert capsys.readouterr().out.count("Too many open files") == 1  # said once, not at every request
     assert live().member("ben") is None
