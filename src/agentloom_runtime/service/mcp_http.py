@@ -75,11 +75,11 @@ class ToolService:
         return ANONYMOUS
 
     def max_body(self, length: int, bearer: Optional[str]) -> int:
-        """How large a request may be. A large one is read only from a caller with a valid token in the header."""
-        if length <= MAX_BODY or not bearer or self.store is None:
+        """How large a request may be. More than ``MAX_BODY`` is read only from a caller whose token in the header
+        ``principal`` accepts; ``Unauthorized`` as for a small request."""
+        if length <= MAX_BODY or not bearer or self.principal(bearer, {}, "a large request").is_anonymous:
             return MAX_BODY
-        principal, _ = authenticate(self.store, bearer, self.policy.audience, allow_legacy=self.allow_legacy)
-        return MAX_BODY if principal is None else MAX_BODY_KNOWN_CALLER
+        return MAX_BODY_KNOWN_CALLER
 
     # -- MCP ----------------------------------------------------------------------------------
 
@@ -182,38 +182,37 @@ def make_handler(service: ToolService):
                 self._send(404, {"ok": False})
 
         def do_POST(self):  # noqa: N802
-            if self.path.rstrip("/") != "/mcp":
+            if self.path.rstrip("/") == "/mcp":
+                self._send(*self._answer())
+            else:
                 self._send(404, {"ok": False})
-                return
+
+        def _answer(self) -> tuple[int, Optional[dict], Optional[dict]]:
+            """Status, body and extra headers for one request."""
+            rid = None
+
+            def error(status: int, code: int, message: str, headers: Optional[dict] = None):
+                return status, {"jsonrpc": "2.0", "id": rid, "error": {"code": code, "message": message}}, headers
+
             length = int(self.headers.get("Content-Length") or 0)
             auth = self.headers.get("Authorization") or ""
             bearer = auth[7:].strip() if auth[:7].lower() == "bearer " else None
-            if length <= 0 or length > service.max_body(length, bearer):
-                self._send(413 if length > 0 else 400, {"jsonrpc": "2.0", "id": None,
-                                                        "error": {"code": -32600, "message": "bad body"}})
-                return
-            try:
-                request = json.loads(self.rfile.read(length).decode("utf-8"))
-            except ValueError:
-                self._send(400, {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "parse error"}})
-                return
             CLIENT_ADDRESS.set(client_address(self.client_address[0], self.headers.get("X-Forwarded-For")))
             try:
+                if length <= 0 or length > service.max_body(length, bearer):
+                    return error(413 if length > 0 else 400, -32600, "bad body")
+                try:
+                    request = json.loads(self.rfile.read(length).decode("utf-8"))
+                except ValueError:
+                    return error(400, -32700, "parse error")
+                rid = request.get("id")
                 response = service.handle(request, bearer)
             except Unauthorized:
-                self._send(401, {"jsonrpc": "2.0", "id": request.get("id"),
-                                 "error": {"code": -32001, "message": "unauthorized"}},
-                           {"WWW-Authenticate": 'Bearer realm="agentloom"'})
-                return
+                return error(401, -32001, "unauthorized", {"WWW-Authenticate": 'Bearer realm="agentloom"'})
             except Exception:  # noqa: BLE001
                 traceback.print_exc(file=sys.stderr)
-                self._send(500, {"jsonrpc": "2.0", "id": request.get("id"),
-                                 "error": {"code": -32603, "message": "internal error"}})
-                return
-            if response is None:
-                self._send(202, None)
-            else:
-                self._send(200, response)
+                return error(500, -32603, "internal error")
+            return (202, None, None) if response is None else (200, response, None)
 
     return Handler
 

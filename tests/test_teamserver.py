@@ -732,6 +732,18 @@ def test_the_phone_shows_titles_and_the_whole_item(acme):
     assert "only the beginning" in ben("GET", "/item?of=ana&id=knowledge%3Adomain%3Ahandbook").body, "sent by an older AgentLoom"
 
 
+def test_a_large_request_is_read_only_from_a_member(acme, path, monkeypatch):
+    from agentloom_runtime.service import mcp_http
+
+    token, size = register(acme, "ben"), mcp_http.MAX_BODY + 1
+    assert acme.service.max_body(size, token) == mcp_http.MAX_BODY_KNOWN_CALLER
+    assert acme.service.max_body(size, None) == acme.service.max_body(100, "als_nobody_nothing") == mcp_http.MAX_BODY
+    left = type("Settings", (), {"member": lambda self, who: None})()
+    monkeypatch.setattr(acme.service, "config", lambda: left)  # taken out of the settings, the token still there
+    with pytest.raises(Unauthorized):
+        acme.service.max_body(size, token)
+
+
 def test_the_phone_lists_names_that_differ_only_in_capitals(acme):
     token = register(acme, "ana")
     chunks = [{"chunk_id": f"{g}:{n}", "source_file": "g.json", "node_id": n, "topic": f"{t} plan", "content": f"{t} plan\n\nText {t}."}

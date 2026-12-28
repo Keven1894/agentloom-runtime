@@ -57,6 +57,7 @@ import numpy as np
 from agentloom_runtime.db import dialect as sql_dialect
 from agentloom_runtime.kg import words
 from agentloom_runtime.memory import embedding_sync
+from agentloom_runtime.memory.chunking import CLIPPED
 from agentloom_runtime.memory.partition import VISIBILITY_ORDER
 
 if TYPE_CHECKING:
@@ -192,7 +193,7 @@ def parse_chunks(raw: Sequence[Mapping[str, Any]], instance: str, settings: Team
             continue
         out[chunk_id] = TeamChunk(instance, chunk_id, _clip(source_file, 191), _clip(item.get("node_id"), 191),
                                   _clip(item.get("node_type"), 64), topic, content)
-    for page in _pages([{"chunk_id": c.chunk_id, "content": c.content} for c in out.values()]):
+    for page in _pages([{"chunk_id": c.chunk_id, "node_id": c.node_id, "content": c.content} for c in out.values()]):
         found = find_secrets(_page_text(page)) if len(page) > 1 else []  # one that a cut goes through
         if found:
             leaks.append(f"{page[0]['chunk_id']} ({', '.join(found)})")
@@ -493,12 +494,12 @@ def collect_partner_chunks(only: Optional[str] = None, *, verbose: bool = False)
             topic = titles[c.node_id]
             heading = heading.replace(c.node_id, topic)
         if len(heading) > MAX_HEADING_CHARS:  # a whole paragraph as the name: keep all of it, as text
-            heading, body = heading[:MAX_HEADING_CHARS], f"{heading}\n\n{body}".strip()
+            heading, body = heading[:MAX_HEADING_CHARS].rstrip(), f"{heading}\n\n{body}".strip()
         found = find_secrets(f"{topic}\n{heading}\n{body}")
         if found:
             leaks.append(f"{c.node_id or c.id} ({', '.join(found)})")
             continue
-        parts = split_exact(body, DEFAULT_MAX_CONTENT_CHARS - len(heading) - MIN_TAIL_CHARS - 3)  # blank line; never full
+        parts = split_exact(body, DEFAULT_MAX_CONTENT_CHARS - len(heading) - 2 * MIN_TAIL_CHARS - 2)  # never full
         base = c.id
         if len(parts) > 1 and len(chunk_id(base, 1)) > MAX_ID_CHARS:
             base = f"{base[:MAX_ID_CHARS - 20]}~{hashlib.sha256(base.encode()).hexdigest()[:12]}"
@@ -511,9 +512,13 @@ def collect_partner_chunks(only: Optional[str] = None, *, verbose: bool = False)
 
 def _pages(rows: Iterable[Mapping[str, Any]]) -> list[list[Mapping[str, Any]]]:
     """Rows of the team table by page: the parts of one page are one list, in order."""
-    pages: dict[str, list[Mapping[str, Any]]] = {}
-    for row in sorted(rows, key=lambda r: r["chunk_id"]):
-        pages.setdefault(_PART_RE.sub("", row["chunk_id"]), []).append(row)
+    rows = sorted(rows, key=lambda r: r["chunk_id"])
+    first = {(r["node_id"], r["chunk_id"]) for r in rows}
+    pages: dict[tuple[Optional[str], str], list[Mapping[str, Any]]] = {}
+    for row in rows:
+        page = (row["node_id"], _PART_RE.sub("", row["chunk_id"]))
+        # an id may end like the number of a part, as in "issue#1234"
+        pages.setdefault(page if page in first else (row["node_id"], row["chunk_id"]), []).append(row)
     return list(pages.values())
 
 
@@ -525,15 +530,15 @@ def _page_text(parts: Sequence[Mapping[str, Any]]) -> str:
 
 def read_item(conn: Any, instance: str, node_id: str, *,
               longest: int = DEFAULT_MAX_CONTENT_CHARS) -> Optional[dict[str, Any]]:
-    """One item of ``instance`` with its whole text; None when the store has no such item. ``truncated``: a row is as
-    long as the store lets it be (``longest``), so an older client sent more than was kept."""
+    """One item of ``instance`` with its whole text; None when the store has no such item. ``truncated``: an older
+    client clipped it, or sent more than the ``longest`` row that the store keeps."""
     rows = conn.execute(f"SELECT chunk_id, node_id, node_type, topic, content FROM {TEAM_TABLE} WHERE instance_id = ? "
                         "AND node_id = ?", [instance, node_id]).fetchall()
     pages = _pages(r for r in rows if r["node_id"] == node_id)  # to MySQL "Plan" and "plan" are one name
     if not pages:
         return None
     return {"node_type": pages[0][0]["node_type"], "topic": pages[0][0]["topic"], "text": "\n\n".join(map(_page_text, pages)),
-            "truncated": any(len(row["content"] or "") >= longest for page in pages for row in page)}
+            "truncated": any(len(row["content"]) >= longest or row["content"].endswith(CLIPPED) for page in pages for row in page)}
 
 
 # --- sharing -------------------------------------------------------------------------------------

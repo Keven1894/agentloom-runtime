@@ -677,12 +677,13 @@ def test_a_page_is_sent_whole_however_short_or_long(own_pages):
     "https://example.com/" + "a" * 13000 + " end",
     "\n\n\n## One\n\n" + "x\n\n\n\n" * 2500 + "## Two\n\nshort",
     "```\n" + "## not a heading\n" * 800 + "```\n\n\n",
-], ids=["table", "chinese line", "address", "blank lines", "code"])
+    "## A\n" + "| a | b |\n" * 589 + "| abc |\n" + "\n" + "## B\n" + "word " * 900,
+], ids=["table", "chinese line", "address", "blank lines", "code", "one line break too long"])
 def test_parts_joined_are_the_page_again(body):
     from agentloom_runtime.memory.chunking import MIN_TAIL_CHARS, split_exact
 
     parts = split_exact(body, 5900)
-    assert "".join(parts) == body and len(parts) > 1 and all(0 < len(p) <= 5900 + MIN_TAIL_CHARS for p in parts)
+    assert "".join(parts) == body and len(parts) > 1 and all(p.strip() and len(p) < 5900 + 2 * MIN_TAIL_CHARS for p in parts)
     for before, after in zip(parts, parts[1:]):
         assert "a" * 100 in before or before[-1] in " \n\u3002", "not inside a word when there is another place"
 
@@ -711,6 +712,10 @@ def test_a_long_id_leaves_room_for_the_numbers_of_the_parts(own_pages, tmp_path)
     for node, path in ((f"knowledge:domain:{slug}a", "handbook.md"), (f"knowledge:domain:{slug}b", "one-line.md"),
                        (f"knowledge:domain:{slug}c", "wifi.md")):
         data["nodes"].append({"id": node, "type": "concept", "data": {"title": "Long", "path": path}})
+    numbered, lines = "knowledge:domain:issue#1234", "knowledge:domain:lines"  # the first ends like the number of a part
+    name = "n" * 490 + "\nand more"  # cut right after a line break
+    data["nodes"] += [{"id": numbered, "type": "concept", "data": {"title": "Issue", "path": "one-line.md"}},
+                      {"id": lines, "type": "concept", "name": name, "data": {"name": name, "path": "one-line.md"}}]
     graph.write_text(json.dumps(data), encoding="utf-8")
     chunks_ = team.collect_partner_chunks()
     longest = max(len(c["chunk_id"]) for c in chunks_ if c["node_id"].endswith(slug + "c"))
@@ -718,6 +723,10 @@ def test_a_long_id_leaves_room_for_the_numbers_of_the_parts(own_pages, tmp_path)
     assert len(team.parse_chunks(chunks_, "alice", SETTINGS)) == len(chunks_) == len({c["chunk_id"] for c in chunks_})
     parts = [c for c in chunks_ if c["node_id"] == f"knowledge:domain:{slug}a"]
     assert len(parts) > 1 and team._page_text(team._pages(reversed(parts))[0]) == own_pages["handbook"]
+    for node, text in ((numbered, own_pages["one-line"]), (lines, f"Concept: {name}\n\n{own_pages['one-line']}")):
+        (page,) = team._pages(c for c in chunks_ if c["node_id"] == node)
+        assert len(page) > 1 and team._page_text(page) == text
+    assert len(team._pages(chunks_)) == len({c["node_id"] for c in chunks_})
 
 
 def test_the_owners_own_store_is_built_as_before(own_pages):
@@ -762,3 +771,6 @@ def test_an_item_that_an_older_client_cut_says_so(conn):
                        settings=keywords, commit_sha=C1)
     got = team.read_item(conn, "alice", "k", longest=keywords.max_content_chars)
     assert got["truncated"] and len(got["text"]) == keywords.max_content_chars - 3
+    clipped = [{"chunk_id": "k", "source_file": "g.json", "node_id": "k", "content": "K\n\nThe beginning\n\n...(truncated)"}]
+    team.sync_instance(conn, "alice", clipped, settings=keywords, commit_sha=C1, expected_last_commit=C1)
+    assert team.read_item(conn, "alice", "k", longest=9000)["truncated"], "a server that keeps longer rows"

@@ -25,6 +25,9 @@ CHUNK_MAX_CHARS = 6000
 # which is that pipeline's policy about whole documents.
 MIN_TAIL_CHARS = 30
 
+#: What a pipeline that clips a document writes where it stopped, so that a reader can tell.
+CLIPPED = "...(truncated)"
+
 
 def split_sections(body: str) -> list[str]:
     """Split a Markdown body on top-level '##' headings.
@@ -110,17 +113,22 @@ def split_exact(body: str, largest: int = CHUNK_MAX_CHARS) -> list[str]:
     """Cut like ``chunk_markdown``, but the parts joined are ``body`` again, for a page that is read whole later.
 
     A section longer than ``largest`` ends after a paragraph, else a line, a sentence or a word, else anywhere.
-    The last part may be ``MIN_TAIL_CHARS`` longer.
+    What is left of a section, or of the page, stays with the part before it when it is shorter than
+    ``MIN_TAIL_CHARS``, so a part has less than ``largest + 2 * MIN_TAIL_CHARS`` characters.
     """
     sections = split_sections(body) or [""]
     sections[0] = body[:len(body) - sum(map(len, sections))] + sections[0]  # blank lines before the first heading
     units: list[str] = []
     for section in sections:
+        cut = len(section) > largest
         while len(section) > largest:
             end = _last_break(section[:largest])
             units.append(section[:end])
             section = section[end:]
-        units.append(section)
+        if cut and len(section) < MIN_TAIL_CHARS:
+            units[-1] += section
+        else:
+            units.append(section)
     parts: list[str] = []
     for unit in units:
         if parts and len(parts[-1]) + len(unit) <= min(CHUNK_TARGET_CHARS, largest):

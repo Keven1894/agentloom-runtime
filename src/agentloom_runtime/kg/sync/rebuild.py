@@ -72,7 +72,7 @@ from agentloom_runtime.db import dialect as sql_dialect
 from agentloom_runtime.kg.paths import get_instance_id, get_kg_dir, get_repo_root, get_sync_report_path, kg_files
 from agentloom_runtime.kg.store_owner import StoreOwnedByAnotherInstance, check_owner, claim, guard_legacy_catalog
 from agentloom_runtime.kg.sync.graph_sync import run_graph_sync
-from agentloom_runtime.memory.chunking import chunk_id, chunk_markdown
+from agentloom_runtime.memory.chunking import CLIPPED, chunk_id, chunk_markdown
 from agentloom_runtime.memory.release_validation import CandidateError, CandidateSources, validate_candidate_ids
 
 # Legacy sync callers may override these locations. Preview never resolves them.
@@ -203,7 +203,7 @@ def _read_md(md: Path, max_chars: int = MAX_CONTENT_CHARS) -> str:
         return ""
     text = _strip_frontmatter(text).strip()
     if len(text) > max_chars:
-        text = text[:max_chars] + "\n\n...(truncated)"
+        text = f"{text[:max_chars]}\n\n{CLIPPED}"
     return text
 
 

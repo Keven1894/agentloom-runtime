@@ -39,12 +39,12 @@ from typing import Any, Callable, Optional
 
 from agentloom_runtime.kg import spaces as sharing
 from agentloom_runtime.kg import team, words
+from agentloom_runtime.memory.chunking import CLIPPED
 from agentloom_runtime.memory.release_reader import owner_release_request, release_rows, released_query_vector
 from agentloom_runtime.memory.release_store import ReleaseStore
 from agentloom_runtime.service.auth import Principal
 from agentloom_runtime.service.policy import Tool
 
-TRUNCATED = "...(truncated)"  # what ``kg.sync.rebuild`` writes where it cuts a page of the owner
 SCOPE_SYNC = "kg:sync"
 SCOPE_READ = "kg:read"
 SCOPE_ADMIN = "admin"
@@ -148,7 +148,7 @@ def team_tools(
             text = h.get("content") or ""
             if h["store"] == "l1.team":  # without the heading, which says what ``topic`` says
                 heading, _, body = text.partition("\n\n")
-                text = body or heading
+                text = body if body.strip() else heading
             results.append({"instance_id": h["instance_id"], "store": h["store"], "id": h.get("id"),
                             "node_id": h.get("node_id"), "node_type": h.get("node_type"), "topic": h.get("topic"),
                             "score": h.get("score"), "excerpt": words.excerpt(query, text, limit),
@@ -265,7 +265,7 @@ def team_tools(
         first, parts = dict(rows[0]), [str(r["content"] or "").partition("\n\n") for r in rows]
         return {"node_type": first.get("node_type") or "plan", "topic": first.get(title),
                 "text": "\n\n".join(body or heading for heading, _, body in parts),
-                "truncated": parts[-1][2].endswith(TRUNCATED)}
+                "truncated": parts[-1][2].endswith(CLIPPED)}
 
     def read(args: dict, me: str) -> dict:
         """The caller's own item comes first; the same answer for an item that is not there and one that is not shared."""

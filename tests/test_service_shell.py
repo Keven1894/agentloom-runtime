@@ -344,8 +344,15 @@ def test_http_a_large_request_is_read_only_from_a_known_caller(http_service, mon
     monkeypatch.setattr(mcp_http, "MAX_BODY_KNOWN_CALLER", 3000)
     alice, _ = store.issue("alice", "worker", AUD)
     ping = {"jsonrpc": "2.0", "id": 1, "method": "ping", "params": {"text": "x" * 1500}}
-    assert [post(url, ping, bearer)[0] for bearer in (alice, None, "als_nobody_nothing")] == [200, 413, 413]
+    assert [post(url, ping, bearer)[0] for bearer in (alice, None, "als_nobody_nothing")] == [200, 413, 401]
     assert post(url, {**ping, "params": {"text": "x" * 4000}}, alice)[0] == 413
+
+    def gone(token_id):
+        raise ConnectionError("the database is restarting")
+
+    monkeypatch.setattr(store, "get", gone)
+    assert post(url, ping, alice)[0] == 500, "an answer, not a closed connection"
+    assert post(url, ["not", "an", "object"])[0] == 500
 
 
 def test_http_invalid_token_is_401_without_a_reason(http_service):
