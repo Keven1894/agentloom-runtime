@@ -78,7 +78,7 @@ not pass unnoticed.
 disposable database. `tests/test_teamserver_host.py` runs backups and restores against stand-ins for the MySQL programs,
 the order of an installation on a machine made of folders, the hourly check and the command line.
 
-`tests/from_zero/run.sh` tests the installer by installing: on an empty Ubuntu 24.04 (a container with systemd), by the steps
+`tests/from_zero/run.sh` tests the installer by installing: on an empty Ubuntu 24.04 and 26.04 (containers with systemd), by the steps
 of the manual, with the committed code. It then gets a certificate from a local ACME authority, lets two members register and
 write to each other, installs again, restores a backup and upgrades. It needs Docker, takes about two minutes, and runs for
 every pull request. Let's Encrypt and a mail provider themselves are the only parts it replaces.

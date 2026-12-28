@@ -1,10 +1,11 @@
 #!/bin/bash
-# Installs the team server on an empty Ubuntu 24.04 by the steps of the manual, with the committed code of this checkout,
-# and uses it: two members, a public certificate, a second install, a restore, an upgrade. Needs Docker; about two minutes.
+# Installs the team server on an empty Ubuntu by the steps of the manual, with the committed code of this checkout, and uses
+# it: two members, a public certificate, a second install, a restore, an upgrade. Needs Docker; about two minutes.
+#   run.sh [24.04 | 26.04]
 # Pebble stands in for Let's Encrypt and mailbox.py for the mail server; only those two real ones are not tried here.
 set -euo pipefail
 cd "$(dirname "$0")"
-ME=from-zero-$$ DOMAIN=team.from-zero.test KIT=/opt/agentloom-team/versions WORK=$(mktemp -d)
+UBUNTU=${1:-24.04} ME=from-zero-$$ DOMAIN=team.from-zero.test KIT=/opt/agentloom-team/versions WORK=$(mktemp -d)
 V=$(sed -n 's/^version = "\(.*\)"/\1/p' ../../pyproject.toml)
 
 step() { echo "== $* ($((SECONDS / 60))m$((SECONDS % 60))s)"; }
@@ -21,11 +22,11 @@ finish() {
 }
 trap finish EXIT
 
-step "an empty machine"
-docker build -q -t agentloom-from-zero . >/dev/null
+step "an empty machine, Ubuntu $UBUNTU"
+docker build -q --build-arg UBUNTU="$UBUNTU" -t "agentloom-from-zero:$UBUNTU" . >/dev/null
 docker network create "$ME" >/dev/null
 docker run -d --name "$ME" --network "$ME" --network-alias $DOMAIN --privileged --cgroupns=private --tmpfs /run --tmpfs /tmp \
-  agentloom-from-zero >/dev/null
+  "agentloom-from-zero:$UBUNTU" >/dev/null
 git -C ../.. archive --format=tar --prefix=kit/ HEAD | tar x -C "$WORK"
 package() { COPYFILE_DISABLE=1 tar czf "$WORK/$1.tar.gz" -C "$WORK" kit && docker cp -q "$WORK/$1.tar.gz" "$ME:/root/"; }
 package "$V"

@@ -3,7 +3,7 @@
 ## 0.13.0 — 2026-12-28
 
 ### Added
-- **`agentloom-team-server`: a team's server on an empty Ubuntu 24.04 machine**, new package `agentloom_runtime.teamserver`,
+- **`agentloom-team-server`: a team's server on an empty Ubuntu machine** (24.04 or 26.04), new package `agentloom_runtime.teamserver`,
   new extra `server`. One settings file (`team.toml`) names the team, the domain, the mailbox and the members; `install` adds
   MySQL and Caddy, creates the database, starts the tool service, the session service and the web page behind HTTPS, and
   schedules backups and an hourly check that mails the contact when something needs attention; a slip in `team.toml` stops
