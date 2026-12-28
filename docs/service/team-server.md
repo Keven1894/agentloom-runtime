@@ -44,6 +44,10 @@ problem that it sees twice.
 - **`install` finishes what an earlier one left.** What each service was last started with is noted (`applied.json`, digests
   only) after everything answered, not before. So a secret set later, or a run that broke off, is applied by the next
   `install`, whatever is already on disk. Caddy reads the new site before anything is started or switched.
+- **`install` tells a problem from a wait.** A public certificate takes seconds to come, so it is waited for. After a request
+  that failed (closed ports, no DNS record) Caddy asks again only after minutes; `install` starts it anew, so that running it
+  again is all there is to do. It does so only when the domain is reachable and has no certificate, because Let's Encrypt
+  allows few failures an hour. On a machine that is installing updates of its own it waits for the package lock.
 - **An upgrade changes nothing it cannot take back**: a new folder, a backup, then the `current` link. When the new version
   does not answer, the units, the web server's site, `server.env` and the link are those of the version before. Migrations
   only add, so that version runs on the newer schema.
@@ -72,5 +76,9 @@ not pass unnoticed.
 
 `tests/test_teamserver.py` runs the tools, codes and page on SQLite, and on MySQL when `AGENTLOOM_TEST_MYSQL_URL` names a
 disposable database. `tests/test_teamserver_host.py` runs backups and restores against stand-ins for the MySQL programs,
-the order of an installation on a machine made of folders, the hourly check and the command line. The installer itself is
-tested by installing: on an empty Ubuntu machine or container with systemd, with `tls = "internal"` and a local mail sink.
+the order of an installation on a machine made of folders, the hourly check and the command line.
+
+`tests/from_zero/run.sh` tests the installer by installing: on an empty Ubuntu 24.04 (a container with systemd), by the steps
+of the manual, with the committed code. It then gets a certificate from a local ACME authority, lets two members register and
+write to each other, installs again, restores a backup and upgrades. It needs Docker, takes about two minutes, and runs for
+every pull request. Let's Encrypt and a mail provider themselves are the only parts it replaces.

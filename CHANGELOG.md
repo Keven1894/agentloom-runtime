@@ -7,10 +7,11 @@
   new extra `server`. One settings file (`team.toml`) names the team, the domain, the mailbox and the members; `install` adds
   MySQL and Caddy, creates the database, starts the tool service, the session service and the web page behind HTTPS, and
   schedules backups and an hourly check that mails the contact when something needs attention; a slip in `team.toml` stops
-  neither them nor the running services. Run it again and it changes only what differs. `check` lists what works and what
-  does not; `upgrade VERSION` backs up first and goes back if the new version does not answer; `member add | remove | revoke`,
+  neither them nor the running services. Run it again and it changes only what differs. It waits for the public certificate,
+  and for a new machine that is still installing its own updates. `check` lists what works and what does not;
+  `upgrade VERSION` backs up first and goes back if the new version does not answer; `member add | remove | revoke`,
   `backup | restore-test | restore`, `reindex`. Details: `docs/service/team-server.md`; the guide for people is in the
-  AgentLoom manual.
+  AgentLoom manual. Every change of this repository is tried by installing it on an empty machine (`tests/from_zero`).
 - **Members register their own computers** (`device/enroll_start`, `enroll_finish`, `list`, `revoke`): a code goes to their
   email address, and each computer gets its own tokens. The answer is the same for a name that does not exist. A member is
   told about each new computer, and two weeks before its access ends.

@@ -27,6 +27,15 @@ jobs:
       - name: Run pytest
         run: python -m pytest -q
 
+  from-zero:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install the team server on an empty Ubuntu 24.04 and use it
+        run: bash tests/from_zero/run.sh
+
   oss-scan:
     runs-on: ubuntu-latest
     steps:
