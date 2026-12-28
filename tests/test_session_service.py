@@ -468,7 +468,8 @@ def test_a_service_without_its_database_says_only_that(world, monkeypatch, capsy
         world.store.checkpoint_storage_ready = away
     status, body = world.service.handle(world.alice, "checkpoint_capabilities", {"agent_id": "alice"})
     assert status == 503 and body["error"] == {"code": "unavailable", "message": "the service cannot use its database"}
-    assert "checkpoint_capabilities: the database is out of order" in (said := capsys.readouterr().err) and "10.0.0.5" in said
+    assert "the database is out of order" in (said := capsys.readouterr().err) and "10.0.0.5" in said
+    assert "checkpoint_capabilities" not in said  # a stranger's text must not get into the log
 
 
 @pytest.fixture()
