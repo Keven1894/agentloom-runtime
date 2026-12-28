@@ -40,6 +40,10 @@ from agentloom_runtime.session.vcs import VcsState, collect_vcs_state
 DEFAULT_AGENT_ENV = "AGENTLOOM_AGENT_ID"
 
 
+def _named_workspace(args: argparse.Namespace) -> Optional[str]:
+    return args.workspace or session_modes.pinned_workspace()
+
+
 def _identity(args: argparse.Namespace, *, resolve_workspace: bool = True) -> tuple[str, str, str]:
     import os
 
@@ -50,11 +54,7 @@ def _identity(args: argparse.Namespace, *, resolve_workspace: bool = True) -> tu
             "(e.g. AGENTLOOM_AGENT_ID=my-agent)."
         )
     operator_id = resolve_operator_id(args.operator)
-    workspace_key = (
-        args.workspace
-        or session_modes.pinned_workspace()
-        or detect_workspace_key(Path(args.path) if args.path else None)
-    )
+    workspace_key = _named_workspace(args) or detect_workspace_key(Path(args.path) if args.path else None)
     # Applied once, here, so a checkout still pointing at a moved remote
     # resolves to the shared workspace for every command rather than opening
     # its own session under a key nobody else derives.
@@ -192,7 +192,8 @@ def cmd_resume(args: argparse.Namespace) -> int:
     if pack is None and not args.json:
         text = render_empty_lane(store, agent_id, operator_id, workspace_key,
                                  guessed=operator_is_guessed(getattr(args, "operator", None)),
-                                 named=explicit_lane(getattr(args, "lane", None)) is not None) or text
+                                 named=explicit_lane(getattr(args, "lane", None)) is not None,
+                                 folder=None if _named_workspace(args) else Path(args.path or ".")) or text
     _emit(payload, text, args.json)
     return 0
 

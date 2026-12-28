@@ -74,12 +74,14 @@ KEYWORDS = "keywords"  # an ``embedding_model`` that means: no vectors, match wo
 DEFAULT_MAX_CHUNKS = 5000
 DEFAULT_MAX_CONTENT_CHARS = 6000
 MAX_HEADING_CHARS = 500
+MAX_ID_CHARS = 191
 DEFAULT_GRANT_DAYS = 30
 LOCK_WAIT_SECONDS = 60
 PARTNER_CEILINGS = ("public", "internal_research", "internal_ops")
 
 _INSTANCE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _COMMIT_RE = re.compile(r"^[0-9a-fA-F]{7,64}$")
+_PART_RE = re.compile(r"#\d{4,}$")  # what ``chunking.chunk_id`` adds to the later parts of a page
 
 #: Credential shapes refused in synced content. A backstop: the boundary is that credentials
 #: and personal matters stay out of ``agents/``.
@@ -176,8 +178,8 @@ def parse_chunks(raw: Sequence[Mapping[str, Any]], instance: str, settings: Team
         chunk_id = item.get("chunk_id") or item.get("id")
         content = item.get("content")
         source_file = item.get("source_file")
-        if not isinstance(chunk_id, str) or not chunk_id.strip() or len(chunk_id) > 191:
-            raise TeamSyncRefused("bad_request", f"chunk {i}: chunk_id must be a string of 1-191 characters")
+        if not isinstance(chunk_id, str) or not chunk_id.strip() or len(chunk_id) > MAX_ID_CHARS:
+            raise TeamSyncRefused("bad_request", f"chunk {i}: chunk_id must be a string of 1-{MAX_ID_CHARS} characters")
         if not isinstance(content, str) or not content.strip():
             raise TeamSyncRefused("bad_request", f"chunk {chunk_id}: content must be non-empty text")
         if not isinstance(source_file, str) or not source_file.strip():
@@ -190,11 +192,19 @@ def parse_chunks(raw: Sequence[Mapping[str, Any]], instance: str, settings: Team
             continue
         out[chunk_id] = TeamChunk(instance, chunk_id, _clip(source_file, 191), _clip(item.get("node_id"), 191),
                                   _clip(item.get("node_type"), 64), topic, content)
+    for page in _pages([{"chunk_id": c.chunk_id, "content": c.content} for c in out.values()]):
+        found = find_secrets(_page_text(page)) if len(page) > 1 else []  # one that a cut goes through
+        if found:
+            leaks.append(f"{page[0]['chunk_id']} ({', '.join(found)})")
+    _refuse_leaks(leaks)
+    return list(out.values())
+
+
+def _refuse_leaks(leaks: Sequence[str]) -> None:
     if leaks:
         raise TeamSyncRefused("credential", "credential-like content in " + "; ".join(leaks[:10])
                               + (f" and {len(leaks) - 10} more" if len(leaks) > 10 else "")
                               + ". Remove it from agents/ and sync again.")
-    return list(out.values())
 
 
 def team_spec() -> embedding_sync.TableSpec:
@@ -460,16 +470,18 @@ def collect_partner_chunks(only: Optional[str] = None, *, verbose: bool = False)
     nodes marked ``"share": "local"``, which never leave the machine.
 
     A page is sent whole, however short it is; a long one goes in parts with the same ``node_id``, each short
-    enough for a server, which would cut a longer one without a word."""
+    enough for a server, which would cut a longer one without a word (``read_item`` puts them together again).
+    ``TeamSyncRefused`` for text that looks like a credential: it does not leave the machine."""
     from agentloom_runtime.kg.paths import framework_managed_paths
     from agentloom_runtime.kg.sync import rebuild
-    from agentloom_runtime.memory.chunking import MIN_TAIL_CHARS, chunk_id, chunk_markdown
+    from agentloom_runtime.memory.chunking import MIN_TAIL_CHARS, chunk_id, split_exact
 
     managed = framework_managed_paths()
     kg_dir = Path(rebuild.KG_DIR or rebuild.get_kg_dir())
     local, titles = load_local_only(kg_dir), load_titles(kg_dir)
     whole = functools.partial(rebuild._build_content, shortest=1, longest=sys.maxsize)
     out: list[dict[str, Any]] = []
+    leaks: list[str] = []
     for c in rebuild.collect_chunks(only=only, verbose=verbose, build_content=whole):
         if (c.node_id or "").endswith(":root") or c.node_id in local:
             continue
@@ -482,26 +494,46 @@ def collect_partner_chunks(only: Optional[str] = None, *, verbose: bool = False)
             heading = heading.replace(c.node_id, topic)
         if len(heading) > MAX_HEADING_CHARS:  # a whole paragraph as the name: keep all of it, as text
             heading, body = heading[:MAX_HEADING_CHARS], f"{heading}\n\n{body}".strip()
-        room = DEFAULT_MAX_CONTENT_CHARS - len(heading) - MIN_TAIL_CHARS - 4  # two blank lines
-        for n, part in enumerate(chunk_markdown(heading, body, largest=room) or [heading]):
-            out.append({"chunk_id": chunk_id(c.id, n), "source_file": c.source_file, "node_id": c.node_id,
-                        "node_type": c.node_type, "topic": topic, "content": part})
+        found = find_secrets(f"{topic}\n{heading}\n{body}")
+        if found:
+            leaks.append(f"{c.node_id or c.id} ({', '.join(found)})")
+            continue
+        parts = split_exact(body, DEFAULT_MAX_CONTENT_CHARS - len(heading) - MIN_TAIL_CHARS - 3)  # blank line; never full
+        base = c.id
+        if len(parts) > 1 and len(chunk_id(base, 1)) > MAX_ID_CHARS:
+            base = f"{base[:MAX_ID_CHARS - 20]}~{hashlib.sha256(base.encode()).hexdigest()[:12]}"
+        for n, part in enumerate(parts or [""]):
+            out.append({"chunk_id": chunk_id(base, n), "source_file": c.source_file, "node_id": c.node_id,
+                        "node_type": c.node_type, "topic": topic, "content": f"{heading}\n\n{part}" if part else heading})
+    _refuse_leaks(leaks)
     return out
 
 
-def read_item(conn: Any, instance: str, node_id: str) -> Optional[dict[str, Any]]:
-    """One item of ``instance`` with its whole text; None when the store has no such item."""
-    return whole_item(conn.execute(f"SELECT node_type, topic, content FROM {TEAM_TABLE} WHERE instance_id = ? AND node_id = ? "
-                                   "ORDER BY chunk_id", [instance, node_id]).fetchall())
+def _pages(rows: Iterable[Mapping[str, Any]]) -> list[list[Mapping[str, Any]]]:
+    """Rows of the team table by page: the parts of one page are one list, in order."""
+    pages: dict[str, list[Mapping[str, Any]]] = {}
+    for row in sorted(rows, key=lambda r: r["chunk_id"]):
+        pages.setdefault(_PART_RE.sub("", row["chunk_id"]), []).append(row)
+    return list(pages.values())
 
 
-def whole_item(rows: Sequence[Mapping[str, Any]]) -> Optional[dict[str, Any]]:
-    """The parts of one item, in order, as one text without the heading that each of them carries."""
-    if not rows:
+def _page_text(parts: Sequence[Mapping[str, Any]]) -> str:
+    """A page as it was before ``collect_partner_chunks`` cut it, without the heading that each part carries."""
+    split = [str(p["content"] or "").partition("\n\n") for p in parts]
+    return "".join(body for _, _, body in split) or split[0][0]
+
+
+def read_item(conn: Any, instance: str, node_id: str, *,
+              longest: int = DEFAULT_MAX_CONTENT_CHARS) -> Optional[dict[str, Any]]:
+    """One item of ``instance`` with its whole text; None when the store has no such item. ``truncated``: a row is as
+    long as the store lets it be (``longest``), so an older client sent more than was kept."""
+    rows = conn.execute(f"SELECT chunk_id, node_id, node_type, topic, content FROM {TEAM_TABLE} WHERE instance_id = ? "
+                        "AND node_id = ?", [instance, node_id]).fetchall()
+    pages = _pages(r for r in rows if r["node_id"] == node_id)  # to MySQL "Plan" and "plan" are one name
+    if not pages:
         return None
-    parts = [str(r["content"] or "").partition("\n\n") for r in rows]
-    return {"node_type": rows[0]["node_type"], "topic": rows[0]["topic"],
-            "text": "\n\n".join(body or heading for heading, _, body in parts)}
+    return {"node_type": pages[0][0]["node_type"], "topic": pages[0][0]["topic"], "text": "\n\n".join(map(_page_text, pages)),
+            "truncated": any(len(row["content"] or "") >= longest for page in pages for row in page)}
 
 
 # --- sharing -------------------------------------------------------------------------------------
@@ -929,5 +961,5 @@ __all__ = [
     "TEAM_TABLE", "SharePolicy", "ShareRow", "TeamChunk", "TeamIndex", "TeamSettings", "TeamSyncRefused",
     "TeamSyncResult", "TeamView", "add_share", "check_instance_id", "collect_partner_chunks", "effective_shares",
     "find_secrets", "KEYWORDS", "reindex", "load_local_only", "load_share_fields", "load_share_rows", "parse_chunks", "read_item",
-    "remove_instance", "search_team", "share_drift", "shares_above_ceiling", "sync_instance", "sync_status", "team_spec", "whole_item",
+    "remove_instance", "search_team", "share_drift", "shares_above_ceiling", "sync_instance", "sync_status", "team_spec",
 ]

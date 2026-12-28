@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import threading
 from types import SimpleNamespace
 
@@ -373,6 +374,37 @@ def test_what_this_computer_did_before_it_was_registered_is_told_until_the_first
 
     assert cli.main(["checkpoint", *who, "--next", "Bake", "--no-archive", "--no-vcs"]) == 0
     assert "Ask the mill" not in resume()
+
+
+def test_the_earlier_work_of_another_folder_is_not_told_as_this_ones(env_service, monkeypatch, capsys, tmp_path):
+    service_db, own_file = os.environ["AGENTLOOM_DB_PATH"], tmp_path / "own.db"
+    a, b = tmp_path / "a", tmp_path / "b"
+    a.mkdir()
+    b.mkdir()
+    monkeypatch.setenv("AGENTLOOM_DB_PATH", str(own_file))
+    migrate.apply_migrations("session")
+    for folder in (a, b):
+        assert cli.main(["checkpoint", "--agent", "owner", "--path", str(folder), "--next", f"Go on in {folder.name}",
+                         "--no-archive", "--no-vcs"]) == 0
+    monkeypatch.setenv("AGENTLOOM_DB_PATH", service_db)
+    monkeypatch.setenv("AGENTLOOM_SESSION_URL", env_service.url)
+    monkeypatch.setenv("AGENTLOOM_SESSION_TOKEN", env_service.tokens.issue("owner", note="device:laptop")[0])
+    monkeypatch.chdir(a)
+
+    def resume(*where):
+        capsys.readouterr()
+        assert cli.main(["resume", "--agent", "owner", *where]) == 0
+        out = capsys.readouterr().out
+        return [name for name in "ab" if f"Go on in {name}" in out]
+
+    # as they were called before they had a remote, and by the remote they have now
+    for remote in (False, True):
+        if remote:
+            for folder in (a, b):
+                for command in (["init", "-q"], ["remote", "add", "origin", f"https://example.com/x/{folder.name}-agent.git"]):
+                    subprocess.run(["git", "-C", str(folder), *command], check=True)
+        assert (resume(), resume("--path", str(a)), resume("--path", str(b))) == (["a"], ["a"], ["b"])
+        assert resume("--workspace", "example.com/x/other") == []
 
 
 def test_an_odd_or_missing_file_from_before_is_no_problem(monkeypatch, tmp_path):

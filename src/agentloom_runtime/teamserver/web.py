@@ -145,8 +145,9 @@ class Web:
         return tool.handler(arguments, principal)
 
     def own_items(self, member: Member) -> list[dict[str, Any]]:
-        return self._run(f"SELECT node_id, MIN(topic) AS topic FROM {TEAM_TABLE} WHERE instance_id = ? AND node_id IS NOT NULL "
-                         "GROUP BY node_id ORDER BY 2, 1 LIMIT 500", [member.id])
+        rows = self._run(f"SELECT node_id, topic FROM {TEAM_TABLE} WHERE instance_id = ? AND node_id IS NOT NULL", [member.id])
+        items = {r["node_id"]: r for r in rows}  # here, not in SQL: to MySQL "Plan" and "plan" are one name
+        return sorted(items.values(), key=lambda r: ((r["topic"] or "").casefold(), r["node_id"]))[:500]
 
     def read(self, member: Member, sha: str, owner: str, item: str) -> dict[str, Any]:
         got = self.call(member, sha, "kg/read", item=item, **{"from": owner})

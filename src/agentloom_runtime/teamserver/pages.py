@@ -153,8 +153,9 @@ def results(query: str, hits: list[dict[str, Any]], me: str, names: dict[str, st
 
 
 def item(got: dict[str, Any], me: str, names: dict[str, str]) -> str:
+    cut = "<p>This is only the beginning; the server has no more of it.</p>" if got["truncated"] else ""
     return (f"<p class=\"soft\">{esc(source(got['instance_id'], got['audience'], names, me))}</p>"
-            f"<div class=\"card\"><p class=\"text\">{esc(got['text'])}</p></div><p class=\"soft\">{esc(got['item_id'])}</p>")
+            f"<div class=\"card\"><p class=\"text\">{esc(got['text'])}</p></div>{cut}<p class=\"soft\">{esc(got['item_id'])}</p>")
 
 
 def messages(check: dict[str, Any], members: list[Any], me: str, zone: Any, problem: Optional[str] = None,

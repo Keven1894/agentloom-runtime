@@ -37,6 +37,7 @@ PROTOCOL_VERSION = "2025-06-18"
 #: The address the current HTTP request came from, for tools that limit anonymous callers; "" outside a request.
 CLIENT_ADDRESS: ContextVar[str] = ContextVar("agentloom_client_address", default="")
 MAX_BODY = 4 * 1024 * 1024
+MAX_BODY_KNOWN_CALLER = 32 * 1024 * 1024  # ``kg/sync`` sends everything an instance knows in one request
 
 
 class Unauthorized(Exception):
@@ -72,6 +73,13 @@ class ToolService:
         if self.policy.mode == "enforce":
             raise Unauthorized()
         return ANONYMOUS
+
+    def max_body(self, length: int, bearer: Optional[str]) -> int:
+        """How large a request may be. A large one is read only from a caller with a valid token in the header."""
+        if length <= MAX_BODY or not bearer or self.store is None:
+            return MAX_BODY
+        principal, _ = authenticate(self.store, bearer, self.policy.audience, allow_legacy=self.allow_legacy)
+        return MAX_BODY if principal is None else MAX_BODY_KNOWN_CALLER
 
     # -- MCP ----------------------------------------------------------------------------------
 
@@ -178,17 +186,17 @@ def make_handler(service: ToolService):
                 self._send(404, {"ok": False})
                 return
             length = int(self.headers.get("Content-Length") or 0)
-            if length <= 0 or length > MAX_BODY:
-                self._send(413 if length > MAX_BODY else 400, {"jsonrpc": "2.0", "id": None,
-                                                               "error": {"code": -32600, "message": "bad body"}})
+            auth = self.headers.get("Authorization") or ""
+            bearer = auth[7:].strip() if auth[:7].lower() == "bearer " else None
+            if length <= 0 or length > service.max_body(length, bearer):
+                self._send(413 if length > 0 else 400, {"jsonrpc": "2.0", "id": None,
+                                                        "error": {"code": -32600, "message": "bad body"}})
                 return
             try:
                 request = json.loads(self.rfile.read(length).decode("utf-8"))
             except ValueError:
                 self._send(400, {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "parse error"}})
                 return
-            auth = self.headers.get("Authorization") or ""
-            bearer = auth[7:].strip() if auth[:7].lower() == "bearer " else None
             CLIENT_ADDRESS.set(client_address(self.client_address[0], self.headers.get("X-Forwarded-For")))
             try:
                 response = service.handle(request, bearer)

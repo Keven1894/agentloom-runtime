@@ -325,7 +325,17 @@ def test_a_search_says_what_kg_read_needs_for_the_rest(service):
     whole, cut = (use(service, "alice", "kg/search", query="coastal", **more)["results"][0] for more in ({}, {"max_content_chars": 9}))
     assert whole["whole"] and not cut["whole"] and cut["excerpt"].removeprefix("... ") in whole["excerpt"]
     got = use(service, "alice", "kg/read", item=cut["node_id"], kind=cut["kind"], **{"from": cut["instance_id"]})
-    assert got["text"] == whole["excerpt"]
+    assert got["text"] == whole["excerpt"] and not got["truncated"]
+    mine = use(service, OWNER, "kg/search", query="coastal")["results"][0]
+    assert not mine["whole"], "how many rows an item of the owner has is not known here"
+
+
+def test_an_item_of_the_owner_is_the_one_asked_for_and_says_when_it_was_cut(service, conn):  # noqa: F811
+    conn.execute("UPDATE knowledge_embeddings SET content = ? WHERE node_id = 'methods'", ["Methods\n\n" + "x" * 50 + "\n\n...(truncated)"])
+    conn.commit()
+    assert use(service, OWNER, "kg/read", item="methods")["truncated"]
+    assert not use(service, OWNER, "kg/read", item="glossary")["truncated"]
+    assert use(service, OWNER, "kg/read", item="Methods")["code"] == "not_found"
 
 
 def test_an_item_above_the_ceiling_is_not_read_either(service, conn):  # noqa: F811

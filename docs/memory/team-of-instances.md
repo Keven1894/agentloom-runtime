@@ -68,8 +68,9 @@ The plaintext is shown once; give it to the partner and keep only `row.token_id`
 extractors as `rebuild`, then leaves out two kinds of chunk that are not the partner's knowledge:
 files the framework manages (`managed_files` entries with `owner: framework`, which includes pack
 skills) and `:root` nodes. A page longer than one chunk goes in parts, cut at its headings; the parts have ids
-that end in `#0001`, `#0002` and one `node_id`, so an item is shared, found and read as one. The service
-still checks every chunk:
+that end in `#0001`, `#0002` and one `node_id`, so an item is shared, found and read as one. Reading joins them as
+they are: a client that cuts pages itself leaves the line breaks in the parts. Text that looks like a credential is
+refused here, before anything is sent. The service still checks every chunk, and the parts of a page together:
 
 | Refusal | Why |
 |---|---|
@@ -157,7 +158,10 @@ tools = team_tools(settings, connect=connect, spaces=spaces, owner_release_store
 - `kg/search` names each hit's `audience`. A reader sees the audiences that let it in, not who else reads
   the item.
 - `kg/read` returns an item whole: the caller's own, or one that is shared with the caller. When several
-  members share one id with the caller, `from` says whose. The partner ceiling applies as in a search.
+  members share one id with the caller, `from` says whose. The partner ceiling applies as in a search. `truncated` says
+  that the store itself holds only the beginning: a page of the owner that `kg.sync.rebuild` cut, or one from a client
+  before 0.13. A document from the owner's published release is put together from its chunks, with a blank line where
+  they meet.
 - `space/list` and `space/audit` show the caller's own sharing. Every change and refusal is recorded.
 - The `admin` scope runs maintenance (`kg/team_remove`); it opens nobody's private items. `kg/share` and
   `kg/share_report` are not offered: a temporary grant is `space/assign` with `expires_days`, and taking

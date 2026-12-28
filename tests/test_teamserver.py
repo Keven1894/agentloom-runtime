@@ -596,7 +596,8 @@ def test_every_time_on_the_page_is_in_the_teams_zone():
 def test_every_value_on_a_page_is_escaped():
     evil = "<img src=x onerror=1>\"'"
     text = pages.results(evil, [{"instance_id": evil, "topic": evil, "node_id": evil, "audience": [evil], "excerpt": evil}], "me", {})
-    text += pages.item({"instance_id": evil, "item_id": evil, "audience": [evil, f"person:{evil}"], "text": evil}, "me", {evil: evil})
+    text += pages.item({"instance_id": evil, "item_id": evil, "audience": [evil, f"person:{evil}"], "text": evil,
+                        "truncated": False}, "me", {evil: evil})
     text += pages.sharing({"spaces": [], "shared_with_me": [{"owner": evil, "item_id": evil, "audience": [evil]}], "shared_by_me": [
         {"item_id": evil, "audience": f"person:{evil}", "audience_id": evil, "expires_at": None}]}, [], [], "me", {(evil, evil): evil})
     assert "<img" not in text and "&lt;img" in text and "onerror=1&gt;&quot;" in text
@@ -725,3 +726,19 @@ def test_the_phone_shows_titles_and_the_whole_item(acme):
     assert "<h1>Repair handbook</h1>" in whole and whole.count("Concept:") == 0 and "blue cabinet" in whole
     for url in ("/item", "/item?of=ana&id=zz", "/item?of=zoe&id=knowledge%3Adomain%3Ahandbook"):
         assert ben("GET", url).status == 404
+    assert "only the beginning" not in whole
+    assert ok(acme, "kg/sync", {"chunks": [{**parts[0], "content": long * 2}], "commit_sha": "d" * 40, "expected_last_commit": "c" * 40},
+              token)["success"]
+    assert "only the beginning" in ben("GET", "/item?of=ana&id=knowledge%3Adomain%3Ahandbook").body, "sent by an older AgentLoom"
+
+
+def test_the_phone_lists_names_that_differ_only_in_capitals(acme):
+    token = register(acme, "ana")
+    chunks = [{"chunk_id": f"{g}:{n}", "source_file": "g.json", "node_id": n, "topic": f"{t} plan", "content": f"{t} plan\n\nText {t}."}
+              for g, n, t in (("a", "x:Plan", "Summer"), ("b", "x:plan", "Winter"))]
+    assert ok(acme, "kg/sync", {"chunks": chunks, "commit_sha": "c" * 40}, token)["success"]
+    ana = Browser(acme).sign_in("ana@example.com")
+    listed = ana("GET", "/sharing").body
+    assert ">Summer plan</option>" in listed and ">Winter plan</option>" in listed
+    preview = ana("POST", "/share", item="x:Plan", audience="company").body
+    assert "Text Summer." in preview and "Winter" not in preview

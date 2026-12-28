@@ -37,7 +37,9 @@
   SQLite file, until the service has one. The service does not know that work, and the operator's name usually changes with
   the registration, so it could not be found any more.
 - `kg/search` names an item once, by its best part, and its excerpt starts where the question's words are instead of always at
-  the beginning. `whole` says whether the excerpt is all of the item.
+  the beginning. With `spaces` each hit has `kind`, and `whole` when the excerpt is certainly all of the item.
+- A `kg/sync` may be 32 MB instead of 4: it carries everything an instance knows. `service.mcp_http` reads more than 4 MB only
+  from a caller whose token is valid.
 - `search_team` embeds the question with the team's own `embedding_model`, the one its rows were embedded with, instead of
   the process's `EMBEDDING_MODEL`. A deployment where both are the same sees no difference.
 - `Spaces.overview` names the group's id (`audience_id`) with each share: two groups may have one name.
@@ -48,9 +50,12 @@
 ### Fixed
 - **A partner's pages arrive whole.** `collect_partner_chunks` sent the first 6,000 characters of a page and dropped the rest
   without a word, and for a page of fewer than 30 characters (a full sentence in Chinese) it sent the node's description
-  instead. Now a long page goes in parts that share its `node_id`, and a short one as it is. A node named by its `title`, as
-  AgentLoom writes them, is also shown by it, not by its id. The next `agentloom kg sync` rewrites these rows. The owner's own
-  store (`kg.sync.rebuild`) is built as before.
+  instead. Now a long page goes in parts that share its `node_id` and are the page again when they are joined
+  (`memory.chunking.split_exact`), and a short one as it is. A node named by its `title`, as AgentLoom writes them, is also
+  shown by it, not by its id. The next `agentloom kg sync` rewrites these rows. The owner's own store (`kg.sync.rebuild`) is
+  built as before.
+- `collect_partner_chunks` refuses text that looks like a credential, so it is not sent at all. The service checks as before,
+  now also across the cuts of a long page.
 - **Two people who write at the same moment no longer get "Deadlock found".** `run_mutation` (messages, tasks) and `Spaces`
   (shares, groups) repeat the transaction, as MySQL asks callers to.
 - The release scanner exempts reserved example addresses (`example.com`, `.net`, `.org`) by themselves, not the whole line

@@ -75,12 +75,12 @@ def hard_split(text: str, size: int) -> list[str]:
     return pieces
 
 
-def chunk_markdown(title: str, body: str, *, largest: int = CHUNK_MAX_CHARS) -> list[str]:
-    """Pack a document into title-prefixed chunks; ``largest`` is for the text of one, without title and tail."""
+def chunk_markdown(title: str, body: str) -> list[str]:
+    """Pack a document into title-prefixed chunks of at most CHUNK_MAX_CHARS."""
     units: list[str] = []
     for section in split_sections(body):
-        if len(section) > largest:
-            units.extend(hard_split(section, largest))
+        if len(section) > CHUNK_MAX_CHARS:
+            units.extend(hard_split(section, CHUNK_MAX_CHARS))
         else:
             units.append(section)
 
@@ -104,6 +104,41 @@ def chunk_markdown(title: str, body: str, *, largest: int = CHUNK_MAX_CHARS) -> 
     # Every chunk carries the document title, so a fragment retrieved on its own
     # still says what document it belongs to.
     return [f"{title}\n\n{c}" for c in chunks if c.strip()]
+
+
+def split_exact(body: str, largest: int = CHUNK_MAX_CHARS) -> list[str]:
+    """Cut like ``chunk_markdown``, but the parts joined are ``body`` again, for a page that is read whole later.
+
+    A section longer than ``largest`` ends after a paragraph, else a line, a sentence or a word, else anywhere.
+    The last part may be ``MIN_TAIL_CHARS`` longer.
+    """
+    sections = split_sections(body) or [""]
+    sections[0] = body[:len(body) - sum(map(len, sections))] + sections[0]  # blank lines before the first heading
+    units: list[str] = []
+    for section in sections:
+        while len(section) > largest:
+            end = _last_break(section[:largest])
+            units.append(section[:end])
+            section = section[end:]
+        units.append(section)
+    parts: list[str] = []
+    for unit in units:
+        if parts and len(parts[-1]) + len(unit) <= min(CHUNK_TARGET_CHARS, largest):
+            parts[-1] += unit
+        else:
+            parts.append(unit)
+    if len(parts) > 1 and len(parts[-1]) < MIN_TAIL_CHARS:
+        tail = parts.pop()
+        parts[-1] += tail
+    return [p for p in parts if p]
+
+
+def _last_break(window: str) -> int:
+    for marks in (("\n\n",), ("\n",), ("。", "！", "？", ". ", "! ", "? "), (" ", "，", "、")):
+        end = max(window.rfind(mark) + len(mark) if mark in window else 0 for mark in marks)
+        if end >= len(window) // 2:
+            return end
+    return len(window)
 
 
 def chunk_id(base_id: str, index: int) -> str:

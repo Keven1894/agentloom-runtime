@@ -13,7 +13,7 @@ import json
 import sqlite3
 from contextlib import closing
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
 
 from agentloom_runtime.db import get_database_settings
 from agentloom_runtime.session.identity import folder_workspace_key
@@ -22,17 +22,19 @@ SHOWN = 5
 
 
 def render_empty_lane(store: Any, agent_id: str, operator_id: str, workspace_key: str, *, guessed: bool = False,
-                      named: bool = False) -> str:
+                      named: bool = False, folder: Optional[Path] = None) -> str:
     """Where else the work may be, or ``""``. ``named``: somebody asked for this very lane by name, so what this
-    computer did before it had a service is not meant."""
+    computer did before it had a service is not meant. ``folder``: where the workspace was detected, if it was."""
     parts = [render_elsewhere(store, agent_id, operator_id, workspace_key, guessed=guessed)]
     if store.mode == "remote" and not named:
-        parts.append(render_before(agent_id, workspace_key))
+        parts.append(render_before(agent_id, workspace_key, folder))
     return "\n\n".join(filter(None, parts))
 
 
-def render_before(agent_id: str, workspace_key: str) -> str:
-    """The last checkpoint in this computer's own file, from before its sessions went to a service, or ``""``."""
+def render_before(agent_id: str, workspace_key: str, folder: Optional[Path] = None) -> str:
+    """The last checkpoint in this computer's own file, from before its sessions went to a service, or ``""``.
+    ``folder`` may have worked under its own name before it had a Git remote."""
+    keys = (workspace_key, folder_workspace_key(folder) if folder else workspace_key)
     try:
         settings = get_database_settings()
         file = Path(settings.path or "")
@@ -43,7 +45,7 @@ def render_before(agent_id: str, workspace_key: str) -> str:
                 "SELECT c.created_at, c.next_action, c.open_plan_path, c.decisions_json FROM session_checkpoints c "
                 "JOIN agent_sessions s ON s.session_id = c.session_id WHERE s.agent_id = ? AND s.workspace_key IN (?, ?) "
                 "AND s.status IN ('open', 'parked') ORDER BY c.created_at DESC LIMIT 1",
-                [agent_id, workspace_key, folder_workspace_key()]).fetchone()
+                [agent_id, *keys]).fetchone()
         decisions = json.loads(row[3]) if row and row[3] else []
     except (RuntimeError, ValueError, OSError, sqlite3.Error):
         return ""  # an older file, or none: there is nothing this could add

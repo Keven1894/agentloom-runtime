@@ -44,6 +44,7 @@ from agentloom_runtime.memory.release_store import ReleaseStore
 from agentloom_runtime.service.auth import Principal
 from agentloom_runtime.service.policy import Tool
 
+TRUNCATED = "...(truncated)"  # what ``kg.sync.rebuild`` writes where it cuts a page of the owner
 SCOPE_SYNC = "kg:sync"
 SCOPE_READ = "kg:read"
 SCOPE_ADMIN = "admin"
@@ -151,7 +152,8 @@ def team_tools(
             results.append({"instance_id": h["instance_id"], "store": h["store"], "id": h.get("id"),
                             "node_id": h.get("node_id"), "node_type": h.get("node_type"), "topic": h.get("topic"),
                             "score": h.get("score"), "excerpt": words.excerpt(query, text, limit),
-                            **({"kind": h["kind"], "whole": h.get("parts", 1) == 1 and len(text) <= limit,
+                            # ``parts`` is not known for the owner's knowledge: then nobody may think that this is all
+                            **({"kind": h["kind"], "whole": h.get("parts") == 1 and len(text) <= limit,
                                 "audience": h["audience"]} if spaces is not None else {})})
         return {"success": True, "view": "owner" if owner else "partner", "result_count": len(results),
                 "results": results}
@@ -243,19 +245,27 @@ def team_tools(
     def item_of(owner: str, kind: str, item: str) -> Optional[dict[str, Any]]:
         """An item with its whole text, from the store its owner's items are in."""
         if owner != settings.owner_instance:
-            return with_conn(lambda conn: team.read_item(conn, owner, item)) if kind == sharing.KG_NODE else None
+            return with_conn(lambda conn: team.read_item(conn, owner, item, longest=settings.max_content_chars)
+                             ) if kind == sharing.KG_NODE else None
+        title = "topic"
         if owner_release_store is not None:
             layer, key, title = (("plans", "path", "title") if kind == sharing.PLAN_DOC else ("knowledge", "node_id", "topic"))
             with owner_release_request(owner_release_store, owner) as pinned:
                 rows = [r.payload for r in pinned.rows(layer) if r.payload.get(key) == item]  # in the order of their ids
                 if pinned.manifest() is None:
                     return None
-            return team.whole_item([{"node_type": r.get("node_type") or "plan", "topic": r.get(title), "content": r["content"]}
-                                    for r in rows])
-        if kind != sharing.KG_NODE:
+        elif kind == sharing.KG_NODE:
+            rows = [r for r in with_conn(lambda conn: conn.execute(
+                "SELECT node_id, node_type, topic, content FROM knowledge_embeddings WHERE node_id = ? ORDER BY id",
+                [item]).fetchall()) if r["node_id"] == item]  # to MySQL "Plan" and "plan" are one name
+        else:
             return None
-        return team.whole_item(with_conn(lambda conn: conn.execute(
-            "SELECT node_type, topic, content FROM knowledge_embeddings WHERE node_id = ? ORDER BY id", [item]).fetchall()))
+        if not rows:
+            return None
+        first, parts = dict(rows[0]), [str(r["content"] or "").partition("\n\n") for r in rows]
+        return {"node_type": first.get("node_type") or "plan", "topic": first.get(title),
+                "text": "\n\n".join(body or heading for heading, _, body in parts),
+                "truncated": parts[-1][2].endswith(TRUNCATED)}
 
     def read(args: dict, me: str) -> dict:
         """The caller's own item comes first; the same answer for an item that is not there and one that is not shared."""
@@ -360,7 +370,8 @@ def team_tools(
                  input_schema=schema(("item",), item=text, kind={"type": "string", "enum": list(sharing.KINDS),
                                                                  "default": sharing.KG_NODE}, **{"from": text}),
                  description="The whole text of one item: your own, or one that is shared with you. Of a search result that "
-                             "is not whole: item is its node_id, kind its kind, from its instance_id."),
+                             "is not whole: item is its node_id, kind its kind, from its instance_id. truncated: the "
+                             "store itself holds only the beginning."),
             Tool("space/audit", refusable(lambda a, me: {"entries": spaces.audit(me, limit=_bounded(a.get("limit"), 50, 1, 500))}),
                  "read", per_person=True, scopes={SCOPE_READ}, input_schema=schema(limit={"type": "integer", "default": 50}),
                  description="Your sharing changes and refusals, newest first."),

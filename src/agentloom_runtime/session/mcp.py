@@ -405,7 +405,9 @@ def tool_session_get_checkpoint(arguments: dict[str, Any]) -> str:
     if pack is None:
         return render_empty_lane(store, agent_id, operator_id, workspace_key,
                                  guessed=operator_is_guessed(arguments.get("operator_id")),
-                                 named=explicit_lane(arguments.get("lane")) is not None) or (
+                                 named=explicit_lane(arguments.get("lane")) is not None,
+                                 folder=None if arguments.get("workspace_key") or session_modes.pinned_workspace()
+                                 else Path.cwd()) or (
             f"No active or parked session found for ({agent_id}, {operator_id}, "
             f"{workspace_key}) in lane '{lane}'."
         )
