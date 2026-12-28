@@ -10,7 +10,6 @@ not answer, ``current`` goes back to the one before.
 from __future__ import annotations
 
 import hashlib
-import http.client
 import json
 import os
 import pwd
@@ -603,8 +602,19 @@ def settings_unreadable(path: Path) -> Optional[Finding]:
         f"{path} cannot be read by the services (mode {st.st_mode & 0o777:03o}); run: agentloom-team-server install")
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def http_error_302(self, req: Any, fp: Any, code: int, msg: str, headers: Any) -> None:
+        return None  # it becomes an HTTPError; our own server never sends one here
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
+
+
 def domain_finding(config: TeamConfig) -> Finding:
-    """The way members come in: the name, the certificate, the web server."""
+    """The way members come in: the name, the certificate, the web server.
+
+    Whoever answers there may be a stranger, and the finding goes into a mail that people trust. So nothing of the
+    answer is repeated: only its number, or a name of the shape our own have.
+    """
     try:
         found = sorted({a[4][0] for a in socket.getaddrinfo(config.domain, 443, proto=socket.IPPROTO_TCP)})
     except OSError:
@@ -613,13 +623,13 @@ def domain_finding(config: TeamConfig) -> Finding:
     try:
         context = ssl.create_default_context(
             cafile="/var/lib/caddy/.local/share/caddy/pki/authorities/local/root.crt" if ours else None)
-        with urllib.request.urlopen(f"{config.url}/health", timeout=15, context=context) as reply:
+        opener = urllib.request.build_opener(_NoRedirect, urllib.request.HTTPSHandler(context=context))
+        with opener.open(f"{config.url}/health", timeout=15) as reply:
             said = reply.read(65536)
         days = None if ours else days_left(config.domain)
-    except (OSError, http.client.HTTPException) as exc:
-        # whoever answers there may not write into a mail that people trust: of an answer, only the number
-        why = (f"HTTP {exc.code}" if isinstance(exc, urllib.error.HTTPError) else type(exc).__name__
-               if isinstance(exc, http.client.HTTPException) else str(getattr(exc, "reason", exc))[:120])
+    except Exception as exc:  # noqa: BLE001 - an answer can be broken in many ways
+        why = (f"HTTP {exc.code}" if isinstance(exc, urllib.error.HTTPError) else
+               str(getattr(exc, "reason", exc))[:120] if isinstance(exc, OSError) else type(exc).__name__)
         return Finding("FAIL", "domain", f"{config.domain} is {', '.join(found)}, but https does not work: {why}. "
                        "Does caddy run, and are ports 80 and 443 open?")
     try:

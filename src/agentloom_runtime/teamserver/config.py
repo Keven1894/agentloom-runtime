@@ -269,13 +269,11 @@ class Live:
                 st = self.path.stat()
                 stamp = (st.st_mtime_ns, st.st_size, st.st_ino)
                 if stamp != self._stamp:
-                    try:
-                        self._config = load(self.path)
-                    except ConfigError as exc:
-                        problem = str(exc)
-                    self._stamp = stamp  # it was read, for better or worse: not again until it changes
-            except OSError as exc:  # it was not read (a mode, a passing error), so the next request tries again
-                problem = str(exc)
+                    read = self.path.read_bytes()  # when this fails (a mode, a passing error), the next request tries again
+                    self._stamp = stamp
+                    self._config = parse(read.decode("utf-8"))
+            except (OSError, UnicodeDecodeError, ConfigError) as exc:
+                problem = f"{self.path}: {exc}"
             if problem and problem != self._said:
                 print(f"[team-server] keeping the earlier settings: {problem}", flush=True)
             self._said = problem

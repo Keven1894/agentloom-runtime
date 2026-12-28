@@ -181,11 +181,11 @@ def test_a_passing_read_error_does_not_keep_the_old_settings_for_good(path, monk
     live = Live(path)
     path.write_text(settings.without_member(TOML, "ben"))
 
-    def no_more_files(path):
+    def no_more_files(self):
         raise OSError(24, "Too many open files")
 
     with monkeypatch.context() as m:
-        m.setattr(settings, "load", no_more_files)
+        m.setattr(type(path), "read_bytes", no_more_files)
         assert live().member("ben") and live().member("ben")
     assert capsys.readouterr().out.count("Too many open files") == 1  # said once, not at every request
     assert live().member("ben") is None

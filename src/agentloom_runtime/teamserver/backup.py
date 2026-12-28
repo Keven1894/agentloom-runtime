@@ -262,13 +262,15 @@ class Backups:
 
     def run(self) -> dict[str, Any]:
         """The nightly job. Raises after writing the status and mailing the contact."""
+        failed: list[tuple[str, Exception]] = []
         try:
-            return self._steps()
+            return self._steps(failed)
         except Stopped as exc:  # at once: in a minute and a half systemd kills what is left
-            self._failed("stopped", BackupError(str(exc)))
-            raise BackupError(str(exc)) from None
+            problem = BackupError("; ".join(str(e) for e in (*(e for _, e in failed), exc)))
+            self._failed("stopped", problem)
+            raise problem from None
 
-    def _steps(self) -> dict[str, Any]:
+    def _steps(self, failed: list[tuple[str, Exception]]) -> dict[str, Any]:
         try:
             path = self.dump()
         except Exception as exc:
@@ -276,7 +278,6 @@ class Backups:
             raise
         self._write(state="ok", at=int(self.now()), last_good=int(self.now()), file=path.name, bytes=path.stat().st_size,
                     error=None)
-        failed: list[tuple[str, Exception]] = []
         for state, step in (("copy_failed", lambda: self.copy_away(path)),
                             ("restore_test_failed", lambda: self._test_if_due(path)), ("prune_failed", self.prune)):
             try:
