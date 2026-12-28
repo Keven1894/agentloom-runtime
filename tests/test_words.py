@@ -36,6 +36,14 @@ def test_a_question_finds_its_row_in_any_script(question, first):
     assert ranked[0][0] == first and 0 < ranked[0][1] <= 1
 
 
+@pytest.mark.parametrize("one, many", [
+    ("invoice", "invoices"), ("address", "addresses"), ("copy", "copies"), ("policy", "policies"), ("branch", "branches"),
+    ("box", "boxes"), ("license", "licenses"), ("status", "status"), ("day", "days")])
+def test_one_and_many_are_the_same_word(one, many):
+    for asked, written in ((one, many), (many, one)):
+        assert words.rank(asked, [("row", words.fold(f"The {written} of Acme"))]) == [("row", 1.0)], (asked, written)
+
+
 def test_a_question_of_common_words_or_none():
     assert {key for key, _ in words.rank("the", ROWS)} == {"vpn", "trip"}  # nothing else was asked for
     assert words.rank("zebra", ROWS) == words.rank("?!", ROWS) == words.rank("invoice", []) == []

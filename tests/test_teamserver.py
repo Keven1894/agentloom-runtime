@@ -630,6 +630,7 @@ def test_a_mistyped_name_is_not_reported_as_done(acme, path, monkeypatch, capsys
     for wrong in (["remove", "bem"], ["revoke", "bem"], ["revoke", "ben", "labtop"]):
         assert cli.main(["member", *wrong]) == 2
         assert "there are: " in capsys.readouterr().err
+    assert cli.main(["member", "revoke", "ben", ""]) == 2 and "is empty" in capsys.readouterr().err  # "$DEVICE", unset
     assert len(acme.devices.of("ben")) == 2 and ben("GET", "/").status == 200
     assert cli.main(["member", "revoke", "ben", "laptop"]) == 0 and "web page stays signed in" in capsys.readouterr().out
     assert [d["device"] for d in acme.devices.of("ben")] == ["phone"] and ben("GET", "/").status == 200

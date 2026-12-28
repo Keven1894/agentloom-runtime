@@ -281,7 +281,7 @@ def test_a_new_computer_is_told_where_the_work_stopped(env_service, monkeypatch,
     assert "Order the adapter" in capsys.readouterr().out
 
 
-def test_work_saved_under_the_computers_user_name_is_found_too(env_service, monkeypatch, capsys, tmp_path):
+def test_without_an_operator_name_work_is_found_under_the_one_it_was_saved_with(env_service, monkeypatch, capsys, tmp_path):
     """Without AGENTLOOM_OPERATOR_ID the operator is the login name, which differs between computers."""
     who = ["--agent", "owner", "--workspace", "example.invalid/repo", "--path", str(tmp_path)]
     monkeypatch.setenv("AGENTLOOM_SESSION_URL", env_service.url)
@@ -289,9 +289,16 @@ def test_work_saved_under_the_computers_user_name_is_found_too(env_service, monk
     assert cli.main(["checkpoint", *who, "--operator", "ana.example", "--next", "Order the adapter", "--no-archive", "--no-vcs"]) == 0
     monkeypatch.setenv("AGENTLOOM_SESSION_TOKEN", env_service.tokens.issue("owner", note="device:desktop")[0])
     capsys.readouterr()
-    assert cli.main(["resume", *who, "--operator", "ana"]) == 0
+    # an operator somebody chose may be another person: that work is not offered as theirs
+    assert cli.main(["resume", *who, "--operator", "ben"]) == 0 and "No previous session" in capsys.readouterr().out
+    monkeypatch.setenv("AGENTLOOM_OPERATOR_ID", "ben")
+    assert cli.main(["resume", *who]) == 0 and "No previous session" in capsys.readouterr().out
+
+    monkeypatch.delenv("AGENTLOOM_OPERATOR_ID")
+    monkeypatch.setenv("USERNAME", "ana")
+    assert cli.main(["resume", *who]) == 0
     said = capsys.readouterr().out
-    assert "Order the adapter" in said and "AGENTLOOM_OPERATOR_ID=ana.example" in said
+    assert "Order the adapter" in said and "Is that you? Set AGENTLOOM_OPERATOR_ID=ana.example" in said
     assert "resume --lane dev/laptop --operator ana.example" in said
     assert cli.main(["resume", *who, "--lane", "dev/laptop", "--operator", "ana.example"]) == 0
     assert "Order the adapter" in capsys.readouterr().out

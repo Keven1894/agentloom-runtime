@@ -148,6 +148,11 @@ def resolve_operator_id(explicit: Optional[str] = None) -> str:
     return "unknown"
 
 
+def operator_is_guessed(explicit: Optional[str] = None) -> bool:
+    """Nobody named the operator, so :func:`resolve_operator_id` takes the login name of this computer."""
+    return not any(c and c.strip() for c in (explicit, os.environ.get("AGENTLOOM_OPERATOR_ID")))
+
+
 def explicit_lane(explicit: Optional[str] = None) -> Optional[str]:
     """Return an explicitly supplied lane (flag or ``AGENTLOOM_SESSION_LANE``), else None.
 

@@ -158,6 +158,8 @@ def cmd_member(a: argparse.Namespace) -> int:
         raise ConfigError(f"there is no member {a.id}; there are: {', '.join(m.id for m in config.members)}")
     server = _team(config)
     if a.what == "revoke":
+        if a.device is not None and not a.device.strip():
+            raise ConfigError("the name of the computer is empty; leave it out to stop all of them")
         has = [d["device"] for d in server.devices.of(a.id)]
         if a.device and a.device not in has:
             raise ConfigError(f"{a.id} has no computer {a.device}; there are: {', '.join(has) or 'none'}")
@@ -218,6 +220,10 @@ def cmd_restore(a: argparse.Namespace) -> int:
     if not path.is_file():
         raise backups.BackupError(f"no such file; there are: {', '.join(p.name for p in backups.files(work.directory)) or 'none'}")
     backups.verify(path)
+    if work.half.exists() and not a.discard_present:
+        last = work.half.read_text(encoding="utf-8").strip()
+        raise backups.BackupError("an earlier restore broke off, so there is no whole state to keep: add --discard-present"
+                                  + (f". The last whole state is in {last}" if last else ""))
     if not a.yes:
         print(f"This replaces everything on the server with {path.name}. "
               + ("The present state is NOT kept. " if a.discard_present else "A backup of the present state is made first. ")
@@ -225,18 +231,14 @@ def cmd_restore(a: argparse.Namespace) -> int:
         return 1
     print(f"loading {path.name} into a database of its own first ...")
     backups.try_load(path)  # while everything still runs: a file that does not load changes nothing
-    names, whole, kept = host.services(config), True, None
+    names, kept = host.services(config), None
     try:
         host.run("systemctl", "stop", *names)
         ended = {} if a.discard_present else backups.ended_tokens(work.database)
         kept = None if a.discard_present else work.dump()
-        try:
-            backups.replace(work.database, path, host.apply_pending, ended, kept)
-        except backups.HalfRestored:
-            whole = False
-            raise
+        work.replace(path, host.apply_pending, ended, kept)
     finally:
-        if whole:
+        if not work.half.exists():
             host.run("systemctl", "start", *names)
     print(f"restored {path.name}; "
           + (f"the state before is in {kept.name}\nComputers stopped since then stay stopped." if kept else
@@ -248,8 +250,7 @@ def cmd_restore(a: argparse.Namespace) -> int:
 
 
 def cmd_upgrade(a: argparse.Namespace) -> int:
-    host.upgrade(a.version, a.source, lambda: _backups(settings.load()).run())
-    return 0
+    return host.upgrade(a.version, a.source, lambda: _backups(settings.load()).run())
 
 
 def cmd_watch(a: argparse.Namespace) -> int:

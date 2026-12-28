@@ -283,22 +283,27 @@ def test_a_restore_that_breaks_off_puts_the_state_before_back(work, box):
     kept = work.dump()
     (box / "load_fails").write_text("messages 4")  # the old file loads on its own, and then not into the real place
     assert backup.try_load(old) == {"messages": 4, "team_codes": 2}
-    with pytest.raises(backup.BackupError, match="table is full.*state before is back") as told:
-        backup.replace("agentloom_team", old, lambda: None, {}, kept)
-    assert live.read_text() == "messages 9\n" and not isinstance(told.value, backup.HalfRestored)
+    with pytest.raises(backup.BackupError, match="table is full.*state before is back"):
+        work.replace(old, lambda: None, {}, kept)
+    assert live.read_text() == "messages 9\n" and not work.half.exists()
     (box / "load_fails").write_text("no such text")
 
     def migrate():
+        assert work.half.exists()  # also what a power cut at this moment leaves behind
         raise RuntimeError("no such column")
     with pytest.raises(backup.BackupError, match="no such column.*state before is back"):
-        backup.replace("agentloom_team", old, migrate, {}, kept)
-    assert live.read_text() == "messages 9\n"
+        work.replace(old, migrate, {}, kept)
+    assert live.read_text() == "messages 9\n" and not work.half.exists()
     (box / "load_fails").write_text("messages")
-    with pytest.raises(backup.HalfRestored, match=f"restore {kept.name} --yes --discard-present"):
-        backup.replace("agentloom_team", old, lambda: None, {}, kept)
+    with pytest.raises(backup.BackupError, match=f"services stay stopped.*restore {kept.name} --yes --discard-present"):
+        work.replace(old, lambda: None, {}, kept)
+    assert work.half.read_text() == f"{kept.name}\n"
+    with pytest.raises(backup.BackupError, match="incomplete, so there is nothing to back up"):
+        work.run()  # the nightly job must not call this a good backup
+    assert len(work.sent) == 1 and work.status()["state"] == "failed"
     (box / "load_fails").write_text("no such text")
-    backup.replace("agentloom_team", old, lambda: None, {"service_tokens": ["abc"]}, kept)
-    assert "messages 4" in live.read_text() and "'abc'" in (box / "dbs/updates").read_text()
+    work.replace(old, lambda: None, {"service_tokens": ["abc"]}, kept)
+    assert "messages 4" in live.read_text() and "'abc'" in (box / "dbs/updates").read_text() and not work.half.exists()
 
 
 def test_the_services_stay_stopped_only_over_half_a_database(work, box, tmp_path, monkeypatch, capsys):
@@ -323,6 +328,12 @@ def test_the_services_stay_stopped_only_over_half_a_database(work, box, tmp_path
     work.now.t += 60
     assert cli.main(restore) == 2 and ran == ["stop"]
     assert "services stay stopped" in capsys.readouterr().err
+    (box / "load_fails").write_text("no such text")
+    assert cli.main(restore) == 2 and ran == ["stop"]  # there is nothing whole to keep, and nothing starts by the way
+    assert "add --discard-present. The last whole state is in acme-" in capsys.readouterr().err
+    assert cli.main([*restore, "--discard-present"]) == 0 and ran == ["stop", "stop", "start"]
+    unit = host.rendered(parse(TOML))[host.UNITS / "agentloom-team-mcp.service"]
+    assert f"ConditionPathExists=!{host.STATE_DIR}/restore-broke-off" in unit  # nor after a reboot
 
 
 # --- installing, on a machine made of folders -----------------------------------------------------------------------------------
@@ -332,7 +343,7 @@ def test_the_services_stay_stopped_only_over_half_a_database(work, box, tmp_path
 def machine(tmp_path, monkeypatch):
     """``host`` with every path under tmp_path; ``ran`` holds the restarts and reloads."""
     class Machine:
-        ran, good, caddy = [], True, True
+        ran, stopped, good, caddy = [], [], True, True
 
         def use(self, version):
             home = tmp_path / "opt/versions" / version
@@ -357,6 +368,8 @@ def machine(tmp_path, monkeypatch):
             raise host.HostError("caddy validate failed: line 3")
         if command[0] == "systemctl" and command[1] in ("restart", "reload-or-restart"):
             m.ran.append(command[1:])
+        if command[:2] == ("systemctl", "disable"):
+            m.stopped.append(command[-1])
         text = "install ok installed" if command[0] == "dpkg-query" else "0.0.1" if command[-1].startswith("import") else ""
         return host.subprocess.CompletedProcess(command, 0, text, "")
 
@@ -429,6 +442,47 @@ def test_a_version_that_does_not_answer_leaves_its_files_nowhere(machine, monkey
     assert "nothing had changed" in machine.install(config)
 
 
+def test_a_new_service_of_a_version_that_does_not_answer_is_stopped(machine):
+    without = parse(TOML.replace('domain = "team.example.com"', 'domain = "team.example.com"\nweb = false'))
+    machine.install(without)
+    assert machine.restarted() == {"mcp", "session", "caddy"}
+    machine.use("0.14.0")
+    machine.good = False
+    with pytest.raises(host.HostError, match="back on the version before"):
+        machine.install(parse(TOML))
+    assert machine.stopped == ["agentloom-team-web"] and not (host.UNITS / "agentloom-team-web.service").exists()
+    assert machine.ran[-1] == ("restart", "agentloom-team-mcp", "agentloom-team-session")
+
+
+def test_a_file_put_right_is_also_applied(machine):
+    config = parse(TOML)
+    machine.install(config)
+    host.CADDYFILE.write_text("other.example.com {\n}\n")  # replaced by hand, and our line is gone
+    assert "1 file(s) written" in machine.install(config) and machine.restarted() == {"caddy"}
+    (host.UNITS / "agentloom-team-web.service").write_text("edited by hand")
+    machine.install(config)
+    assert machine.restarted() == {"web"}
+
+
+def test_an_upgrade_that_is_in_place_is_not_called_failed(machine, monkeypatch):
+    machine.install(parse(TOML))
+    running = ["0.13.0"]
+    monkeypatch.setattr(host.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(host, "installed_version", lambda: running[0])
+    real = host.run
+    monkeypatch.setattr(host, "run", lambda *c, **kw: host.subprocess.CompletedProcess(c, 0, "0.14.0", "") if "python" in c[0] else real(*c, **kw))
+
+    def new_install(command, **kw):
+        running[0] = after
+        return host.subprocess.CompletedProcess(command, 1)
+    monkeypatch.setattr(host.subprocess, "run", new_install)
+    said, after = [], "0.14.0"
+    assert host.upgrade("0.14.0", None, lambda: None, said.append) == 1 and "is in place" in said[-1]
+    running[0], after = "0.13.0", "0.13.0"
+    with pytest.raises(host.HostError, match="was not put in place; 0.13.0 is running"):
+        host.upgrade("0.14.0", None, lambda: None, said.append)
+
+
 def test_settings_the_web_server_refuses_change_nothing(machine):
     config = parse(TOML)
     machine.install(config)
@@ -455,12 +509,12 @@ def test_a_key_that_does_not_work_is_found_out_before_anything_changes(tmp_path,
     monkeypatch.setenv(settings.PATH_ENV, str(path))
     monkeypatch.setattr(host, "ENV_FILE", tmp_path / "server.env")
     monkeypatch.setattr(host, "install", installed.append)
-    monkeypatch.delenv(host.MODEL_KEY, raising=False)
+    monkeypatch.setenv(host.MODEL_KEY, "a key in the administrator's shell is not one the services have")
     assert cli.main(["reindex"]) == 2 and "set-secret OPENAI_API_KEY" in capsys.readouterr().err
 
     def refuse(texts, model=None):
         raise ValueError(f"no access to {model}")
-    monkeypatch.setenv(host.MODEL_KEY, "x")
+    host.write_env({host.MODEL_KEY: "x"})
     monkeypatch.setattr(embedding_provider, "embed_texts", refuse)
     assert cli.main(["reindex"]) == 2 and not installed
     assert "nothing was changed" in (said := capsys.readouterr().err) and "no access to text-embedding-3-small" in said

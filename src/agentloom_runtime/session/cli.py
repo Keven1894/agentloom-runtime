@@ -28,6 +28,7 @@ from agentloom_runtime.session.identity import (
     detect_host_context,
     detect_workspace_key,
     explicit_lane,
+    operator_is_guessed,
     resolve_lane,
     resolve_operator_id,
 )
@@ -189,7 +190,8 @@ def cmd_resume(args: argparse.Namespace) -> int:
 
     text = store.render_resume_pack(pack, current_host=host.host_hint)
     if pack is None and not args.json:
-        text = render_elsewhere(store, agent_id, operator_id, workspace_key) or text
+        text = render_elsewhere(store, agent_id, operator_id, workspace_key,
+                                guessed=operator_is_guessed(getattr(args, "operator", None))) or text
     _emit(payload, text, args.json)
     return 0
 

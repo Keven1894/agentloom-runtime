@@ -29,7 +29,7 @@ from agentloom_runtime import __version__ as VERSION
 from agentloom_runtime.kg.team import KEYWORDS, TEAM_TABLE
 from agentloom_runtime.teamserver import mail
 from agentloom_runtime.teamserver.app import STATE_DIR, read_json
-from agentloom_runtime.teamserver.backup import DATABASE, DIRECTORY, files, mysql
+from agentloom_runtime.teamserver.backup import DATABASE, DIRECTORY, HALF, files, mysql
 from agentloom_runtime.teamserver.config import DEFAULT_PATH, TeamConfig
 
 USER = "agentloom-team"
@@ -106,7 +106,12 @@ def services_env(config: TeamConfig, values: Mapping[str, str], password: str) -
 
 
 def use_env() -> None:
-    """Give this process what the services get, for commands that read the database or send mail."""
+    """Give this process what the services get, for commands that read the database, send mail or try a key.
+
+    Exactly that: a key in the administrator's own shell is not one the services have.
+    """
+    for key in SECRETS:
+        os.environ.pop(key, None)
     if ENV_FILE.is_file():
         os.environ.update(read_env())
 
@@ -136,6 +141,7 @@ def _service(what: str, command: str, by_words: bool) -> str:
 Description=AgentLoom team server: {what}
 After=network.target mysql.service
 Wants=mysql.service
+ConditionPathExists=!{STATE_DIR / HALF}
 
 [Service]
 User={USER}
@@ -259,6 +265,9 @@ def preflight(config: TeamConfig) -> None:
     here = Path(sys.prefix)
     if OPT / "versions" not in here.parents:
         raise HostError(f"install the package into {OPT}/versions/<version> first (see the manual); it is running from {here}")
+    if (STATE_DIR / HALF).exists():
+        raise HostError("a restore broke off and the database is incomplete; first run: "
+                        "agentloom-team-server restore FILE --yes --discard-present")
     now = installed_version()
     if now and version_key(now) > version_key(VERSION):
         raise HostError(f"version {now} is installed; this is {VERSION}. An older version is never put over a newer one")
@@ -416,7 +425,7 @@ def install(config: TeamConfig, say: Callable[[str], None] = print) -> None:
     run("systemctl", "daemon-reload")
     run("systemctl", "enable", "-q", *services(config), *TIMERS)
     run("systemctl", "start", *TIMERS)
-    restarted = [name for name in services(config) if done.get(name) != wanted[name]]
+    restarted = [name for name in services(config) if done.get(name) != wanted[name] or UNITS / f"{name}.service" in changed]
     APPLIED.unlink(missing_ok=True)  # from here until everything answers, nothing is certain
     for name in services(config):
         run("systemctl", "restart" if name in restarted else "start", name)
@@ -425,6 +434,9 @@ def install(config: TeamConfig, say: Callable[[str], None] = print) -> None:
     if not all(good.values()):
         bad = ", ".join(n for n, ok in good.items() if not ok)
         if before is not None and switched:
+            for name in SERVICES:  # one that this version was the first to have must not go on running
+                if old.get(UNITS / f"{name}.service") is None and name in services(config):
+                    run("systemctl", "disable", "--now", name, check=False)
             _put_back(old)
             if values and values != env:
                 write_env(values)
@@ -437,7 +449,7 @@ def install(config: TeamConfig, say: Callable[[str], None] = print) -> None:
             raise HostError(f"{bad} did not answer with {VERSION}; the server is back on the version before, with its "
                             f"settings. See: journalctl -u {bad.split(',')[0]} -n 50")
         raise HostError(f"{bad} did not answer. See: journalctl -u {bad.split(',')[0]} -n 50")
-    if done.get("caddy") != wanted["caddy"]:
+    if done.get("caddy") != wanted["caddy"] or {CADDY_SITE, CADDYFILE} & set(changed):
         run("systemctl", "enable", "-q", "caddy")
         run("systemctl", "reload-or-restart", "caddy")
     write_if_changed(APPLIED, json.dumps(wanted, indent=1) + "\n", 0o600)
@@ -465,8 +477,11 @@ def _site(old: Mapping[Path, Optional[str]]) -> list[Path]:
 
 # --- upgrading --------------------------------------------------------------------------------------------------------------------
 
-def upgrade(version: str, source: Optional[str], backup: Callable[[], Any], say: Callable[[str], None] = print) -> None:
-    """Put another version beside the current one, back up, and let the new version install itself."""
+def upgrade(version: str, source: Optional[str], backup: Callable[[], Any], say: Callable[[str], None] = print) -> int:
+    """Put another version beside the current one, back up, and let the new version install itself.
+
+    Returns 0, or 1 when the version is in place and its check found a problem.
+    """
     if os.geteuid() != 0:
         raise HostError("run this as root (sudo)")
     now = installed_version()
@@ -494,9 +509,12 @@ def upgrade(version: str, source: Optional[str], backup: Callable[[], Any], say:
         raise
     say("backing up first ...")
     backup()
-    done = subprocess.run([str(folder / "bin/agentloom-team-server"), "install"])
+    done, running = subprocess.run([str(folder / "bin/agentloom-team-server"), "install"]), installed_version()
+    if running != version:
+        raise HostError(f"version {version} was not put in place; {running} is running")
     if done.returncode != 0:
-        raise HostError(f"version {version} was not put in place; {installed_version()} is running")
+        say(f"version {version} is in place. What the check found is above.")
+    return int(done.returncode != 0)
 
 
 # --- checking ------------------------------------------------------------------------------------------------------------------------

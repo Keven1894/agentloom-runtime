@@ -21,6 +21,7 @@ from agentloom_runtime.session.identity import (
     detect_host_context,
     detect_workspace_key,
     explicit_lane,
+    operator_is_guessed,
     resolve_lane,
     resolve_operator_id,
 )
@@ -402,7 +403,8 @@ def tool_session_get_checkpoint(arguments: dict[str, Any]) -> str:
     pack = store.resume(agent_id, operator_id, workspace_key, lane=lane, host=host,
                         peek=not session_modes.can_write())
     if pack is None:
-        return render_elsewhere(store, agent_id, operator_id, workspace_key) or (
+        return render_elsewhere(store, agent_id, operator_id, workspace_key,
+                                guessed=operator_is_guessed(arguments.get("operator_id"))) or (
             f"No active or parked session found for ({agent_id}, {operator_id}, "
             f"{workspace_key}) in lane '{lane}'."
         )

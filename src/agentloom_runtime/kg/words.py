@@ -22,7 +22,6 @@ COMMON = frozenset((
     "我们 你们 他们 咱们 怎么 什么 如何 哪些 哪个 哪里 是否 可以 这个 那个 一个 没有 请问 关于 以及").split())
 _PAIRED = re.compile("([\u0e00-\u0eff\u1000-\u109f\u1780-\u17ff\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af"
                      "\uf900-\ufaff\U00020000-\U0003ffff]+)")
-_PLURAL = re.compile(r"(?<=[a-z]{4})(?:ies|(?<!s)s)$")
 CUT = 1 / 3  # of the best score: a row below it shares only an odd word with the question
 
 
@@ -32,7 +31,7 @@ def fold(text: str) -> str:
 
 
 def terms(question: str) -> list[str]:
-    """The question's words, each once. They are looked for inside words, so ``invoice`` finds ``invoices``."""
+    """The question's words, each once."""
     clean = "".join(c if unicodedata.category(c)[0] in "LMN" else " " for c in fold(question))
     out: list[str] = []
     for word in clean.split():
@@ -41,14 +40,27 @@ def terms(question: str) -> list[str]:
                 out += [part[i:i + 2] for i in range(len(part) - 1)] or [part]
             elif len(part) > 1:
                 out.append(part)
-    telling = [t for t in out if t not in COMMON] or out
-    return list(dict.fromkeys(_PLURAL.sub("", t) for t in telling))
+    return list(dict.fromkeys([t for t in out if t not in COMMON] or out))
+
+
+def forms(term: str) -> tuple[str, ...]:
+    """What to look for. It is looked for inside words, so ``invoice`` finds ``invoices``; this is for the
+    other direction, and for the English plurals that change the word."""
+    if re.search(r"[a-z]{2}ies$", term):
+        return term, term[:-3] + "y"
+    if re.search(r"[a-z][b-df-hj-np-tv-z]y$", term):
+        return term, term[:-1] + "ies"
+    if re.search(r"[a-z](?:ss|x|ch|sh)es$", term):
+        return (term[:-2],)
+    if re.search(r"[a-z]{2}[a-rt-z]s$", term):
+        return (term[:-1],)
+    return (term,)
 
 
 def rank(question: str, rows: Iterable[tuple[str, str]]) -> list[tuple[str, float]]:
     """``(key, score)`` of the rows that answer ``question`` best, best first; ``rows`` are ``(key, folded text)``."""
     wanted, rows = terms(question), list(rows)
-    holds = {term: {key for key, text in rows if term in text} for term in wanted}
+    holds = {term: {key for key, text in rows if any(form in text for form in forms(term))} for term in wanted}
     weight = {term: math.log(1 + len(rows) / (1 + len(keys))) for term, keys in holds.items()}
     total = sum(weight.values())
     scored = [(key, sum(weight[t] for t in wanted if key in holds[t]) / total) for key, _ in rows] if total else []

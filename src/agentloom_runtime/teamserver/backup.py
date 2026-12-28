@@ -26,6 +26,7 @@ from agentloom_runtime.teamserver.config import TeamConfig, config_path
 DIRECTORY = Path("/var/backups/agentloom-team")
 DATABASE = "agentloom_team"
 SCRATCH = "agentloom_team_restore_test"
+HALF = "restore-broke-off"  # next to the status file, while the database holds no whole state
 TEST_EVERY = 7 * 86400
 END = b"-- Dump completed"
 _FILE = re.compile(r"^(?P<team>[a-z][a-z0-9-]*)-(?P<day>\d{4}-\d{2}-\d{2})-\d{6}\.sql\.gz$")
@@ -33,10 +34,6 @@ _FILE = re.compile(r"^(?P<team>[a-z][a-z0-9-]*)-(?P<day>\d{4}-\d{2}-\d{2})-\d{6}
 
 class BackupError(RuntimeError):
     """Shown to the administrator and mailed; it names a step, never data."""
-
-
-class HalfRestored(BackupError):
-    """The database does not hold a whole state; nothing may write to it."""
 
 
 def _run(command: list[str], **kw: Any) -> subprocess.CompletedProcess:
@@ -72,28 +69,6 @@ def ended_tokens(database: str) -> dict[str, list[str]]:
     """Every token somebody ended, by table. An older backup would bring them back to life."""
     return {table: [i for (i,) in mysql(f"SELECT token_id FROM {table} WHERE revoked_at IS NOT NULL", database)]
             for table in TOKEN_TABLES}
-
-
-def replace(database: str, path: Path, migrate: Callable[[], Any], ended: dict[str, list[str]], kept: Optional[Path]) -> None:
-    """Put the contents of ``path`` in ``database``; if that breaks off, put ``kept`` back."""
-    try:
-        empty(database)
-        load(path, database)
-        migrate()  # the file may be from an earlier version
-        end_tokens(database, ended)
-    except BaseException as exc:
-        why = str(exc) or type(exc).__name__
-        if kept is None:
-            raise HalfRestored(f"{path.name} was not restored: {why}. The database is incomplete, so the services stay "
-                               "stopped; restore a file that loads") from exc
-        try:
-            empty(database)
-            load(kept, database)
-        except BaseException as again:
-            raise HalfRestored(f"{path.name} was not restored: {why}. Putting the state before back failed too: {again}. The "
-                               f"services stay stopped. That state is in {kept}; when the cause is gone, run: "
-                               f"agentloom-team-server restore {kept.name} --yes --discard-present") from exc
-        raise BackupError(f"{path.name} was not restored: {why}. The state before is back; nothing was lost") from exc
 
 
 def end_tokens(database: str, ended: dict[str, list[str]]) -> None:
@@ -157,7 +132,7 @@ class Backups:
     def __init__(self, config: TeamConfig, send: Callable[[str, str, str], None], *, directory: Path = DIRECTORY,
                  status_file: Path = BACKUP_STATUS, database: str = DATABASE, now: Callable[[], float] = time.time):
         self.config, self.send, self.directory, self.status_file = config, send, directory, status_file
-        self.database, self.now = database, now
+        self.database, self.now, self.half = database, now, status_file.with_name(HALF)
 
     def status(self) -> dict[str, Any]:
         return read_json(self.status_file) or {}
@@ -183,6 +158,8 @@ class Backups:
             print(f"the warning could not be mailed: {mail_exc}", flush=True)
 
     def dump(self) -> Path:
+        if self.half.exists():
+            raise BackupError("a restore broke off and the database is incomplete, so there is nothing to back up; restore a file")
         self.directory.mkdir(parents=True, exist_ok=True)
         self.directory.chmod(0o700)
         for left in self.directory.glob("*.part"):
@@ -230,6 +207,38 @@ class Backups:
             if self.config.backup.copy_command and file.is_file():
                 _run([word.replace("{file}", str(file)) for word in self.config.backup.copy_command],
                      stdout=subprocess.DEVNULL, stdin=subprocess.DEVNULL, timeout=3600)
+
+    def replace(self, path: Path, migrate: Callable[[], Any], ended: dict[str, list[str]], kept: Optional[Path]) -> None:
+        """Put the contents of ``path`` in the database; if that breaks off, put ``kept`` back.
+
+        While the database holds no whole state, the file ``half`` exists. The services do not start then, not
+        even after a reboot, and no backup is made.
+        """
+        def fill(file: Path, finish: Callable[[], Any]) -> None:
+            empty(self.database)
+            load(file, self.database)
+            finish()
+            self.half.unlink()
+
+        def migrate_and_end() -> None:
+            migrate()  # the file may be from an earlier version
+            end_tokens(self.database, ended)
+
+        self.half.parent.mkdir(parents=True, exist_ok=True)
+        self.half.write_text(f"{kept.name if kept else ''}\n", encoding="utf-8")
+        try:
+            fill(path, migrate_and_end)
+        except BaseException as exc:
+            why = f"{path.name} was not restored: {str(exc) or type(exc).__name__}."
+            stopped = "The database is incomplete, so the services stay stopped until a restore succeeds"
+            if kept is None:
+                raise BackupError(f"{why} {stopped}: agentloom-team-server restore FILE --yes --discard-present") from exc
+            try:
+                fill(kept, lambda: None)
+            except BaseException as again:
+                raise BackupError(f"{why} Putting the state before back failed too: {again}. {stopped}. That state is in {kept}; "
+                                  f"when the cause is gone: agentloom-team-server restore {kept.name} --yes --discard-present") from exc
+            raise BackupError(f"{why} The state before is back; nothing was lost") from exc
 
     def restore_test(self, path: Optional[Path] = None) -> dict[str, int]:
         """Load a backup into a scratch database and compare it with what was counted around the dump."""
