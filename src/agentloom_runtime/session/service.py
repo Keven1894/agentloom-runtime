@@ -244,7 +244,8 @@ class SessionService:
             status, body = HTTPStatus.BAD_REQUEST, {"ok": False, "error": {"code": "bad_arguments", "message": str(exc)}}
             detail = "bad_arguments"
         except Exception as exc:  # noqa: BLE001 - store errors travel to the client typed
-            if out_of_order(exc):  # the caller keeps its checkpoint and tries again; how we connect is not its business
+            if out_of_order(exc):  # the caller keeps its checkpoint and tries again; the reason is for who runs this
+                print(f"error: {op}: the database is out of order: {exc}", file=sys.stderr, flush=True)
                 status, body = HTTPStatus.SERVICE_UNAVAILABLE, {
                     "ok": False, "error": {"code": "unavailable", "message": "the service cannot use its database"}}
             else:

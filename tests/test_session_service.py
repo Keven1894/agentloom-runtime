@@ -413,7 +413,8 @@ def front(monkeypatch, tmp_path):
     server.server_close()
 
 
-SAVE = ["checkpoint", "--agent", "alice", "--workspace", "example.org/team/widget", "--next", "keep going", "--no-vcs"]
+IDENTITY = ["--agent", "alice", "--workspace", "example.org/team/widget"]
+SAVE = ["checkpoint", *IDENTITY, "--next", "keep going", "--no-vcs"]
 
 
 @pytest.mark.parametrize("status,body,says", [
@@ -421,6 +422,8 @@ SAVE = ["checkpoint", "--agent", "alice", "--workspace", "example.org/team/widge
     (503, b'{"ok": false, "error": {"code": "unavailable", "message": "the service cannot use its database"}}', "its database"),
     (200, b"<html>", "not like a session service"),
     (200, b"[]", "not like a session service"),
+    (200, b'{"status": "up"}', "not like a session service"),
+    (502, b'{"error": "Bad Gateway"}', "HTTP 502"),
 ])
 def test_a_checkpoint_is_kept_while_something_else_answers(front, tmp_path, capsys, status, body, says):
     front.status, front.body = status, body
@@ -428,15 +431,34 @@ def test_a_checkpoint_is_kept_while_something_else_answers(front, tmp_path, caps
     assert says in capsys.readouterr().out and len(list((tmp_path / "spool").glob("*.json"))) == 1
 
 
-def test_an_address_that_is_no_session_service_is_an_error_that_says_so(front, tmp_path, capsys, monkeypatch):
-    front.status = 404
+def test_a_change_that_nobody_made_is_an_error(front, capsys):
+    front.status = 502
+    for command in (["park"], ["title", "New name"], ["alias", "--add", "a", "--to", "b"], ["open"]):
+        assert cli.main([*command, *IDENTITY]) == 1, command
+        assert "error: session service unreachable" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("body", [b"<html>", b'{"error": "no such page"}'])
+def test_an_address_that_is_no_session_service_is_an_error_that_says_so(front, capsys, body):
+    front.status, front.body = 404, body
     assert cli.main(SAVE) == 1 and "does not answer like a session service" in capsys.readouterr().err
-    monkeypatch.setenv("AGENTLOOM_SESSION_URL", "sessions.example.com")
-    assert cli.main(SAVE) == 1 and "AGENTLOOM_SESSION_URL must start with https://" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("name,value,says", [
+    ("URL", "sessions.example.com", "AGENTLOOM_SESSION_URL must start with https://"),
+    ("URL", "https://team..example.com", "is mistyped"),
+    ("URL", "https://example.com:session", "is mistyped"),
+    ("TOKEN", "\u201cals_000000000000_" + "0" * 64 + "\u201d", "is mistyped"),
+])
+def test_a_mistyped_setting_is_not_an_outage(front, tmp_path, capsys, monkeypatch, name, value, says):
+    monkeypatch.setenv(f"AGENTLOOM_SESSION_{name}", value)
+    assert cli.main(SAVE) == 1
+    err = capsys.readouterr().err
+    assert says in err and "als_" not in err and not (tmp_path / "spool").exists()
 
 
 @pytest.mark.parametrize("where", ["verify", "checkpoint_storage_ready"])
-def test_a_service_without_its_database_says_only_that(world, monkeypatch, where):
+def test_a_service_without_its_database_says_only_that(world, monkeypatch, capsys, where):
     def away(*a):
         raise pymysql.err.OperationalError(2003, "Can't connect to MySQL server on '10.0.0.5'")
 
@@ -446,6 +468,7 @@ def test_a_service_without_its_database_says_only_that(world, monkeypatch, where
         world.store.checkpoint_storage_ready = away
     status, body = world.service.handle(world.alice, "checkpoint_capabilities", {"agent_id": "alice"})
     assert status == 503 and body["error"] == {"code": "unavailable", "message": "the service cannot use its database"}
+    assert "checkpoint_capabilities: the database is out of order" in (said := capsys.readouterr().err) and "10.0.0.5" in said
 
 
 @pytest.fixture()

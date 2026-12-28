@@ -115,23 +115,29 @@ class RemoteStore:
 
     def _send(self, req: urllib.request.Request) -> dict[str, Any]:
         try:
-            with urllib.request.build_opener(_NoRedirect()).open(req, timeout=self.timeout) as resp:
-                payload = json.loads(resp.read().decode("utf-8") or "{}")
-        except urllib.error.HTTPError as exc:
             try:
-                error = json.loads(exc.read().decode("utf-8")).get("error") or {}
-            except (ValueError, AttributeError):  # a web page
-                error = {}
-            if exc.code >= 500:  # a web server in front of a stopped service, or a service without its database
-                raise RemoteUnavailable(f"session service unreachable at {self.url}: "
-                                        f"{error.get('message') or f'HTTP {exc.code}'}") from None
-            raise codec.decode_error(exc.code, error or {
-                "code": f"http_{exc.code}", "message": f"{self.url} does not answer like a session service"}) from None
-        except (urllib.error.URLError, socket.timeout, ConnectionError, TimeoutError, http.client.IncompleteRead) as exc:
+                answer = urllib.request.build_opener(_NoRedirect()).open(req, timeout=self.timeout)
+            except urllib.error.HTTPError as exc:
+                answer = exc  # an answer all the same
+            with answer:
+                status, body = answer.code, answer.read()
+        except (http.client.InvalidURL, ValueError):  # nothing was sent; the reason may quote the token
+            raise RemoteError(0, "bad_settings", f"{URL_ENV} or {TOKEN_ENV} is mistyped: "
+                                                 "it cannot be an address or a token") from None
+        except (OSError, http.client.HTTPException) as exc:
             raise RemoteUnavailable(f"session service unreachable at {self.url}: {exc}") from None
-        except ValueError:
+        try:
+            payload = json.loads(body.decode("utf-8"))
+        except ValueError:  # a web page
             payload = None
-        if not isinstance(payload, dict):  # another site, or what stands in for this one while it is away
+        payload = payload if isinstance(payload, dict) else {}
+        error = payload.get("error") if isinstance(payload.get("error"), dict) else {}
+        if status >= 500:  # a web server in front of a stopped service, or a service without its database
+            raise RemoteUnavailable(f"session service unreachable at {self.url}: {error.get('message') or f'HTTP {status}'}")
+        if status >= 300:
+            raise codec.decode_error(status, error or {
+                "code": f"http_{status}", "message": f"{self.url} does not answer like a session service"})
+        if payload.get("ok") is not True:  # another site, or what stands in for this one while it is away
             raise RemoteUnavailable(f"{self.url} answers, but not like a session service")
         return payload
 

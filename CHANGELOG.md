@@ -45,6 +45,9 @@
 - `search_team` embeds the question with the team's own `embedding_model`, the one its rows were embedded with, instead of
   the process's `EMBEDDING_MODEL`. A deployment where both are the same sees no difference.
 - `Spaces.overview` names the group's id (`audience_id`) with each share: two groups may have one name.
+- **While the session service is away, a command that was to change something fails** (`open`, `park`, `close`, `title`,
+  `alias`, `archive`, `spool flush` and the maintenance commands, exit 1). They warned and exited 0, although nothing had
+  happened. Commands that only read still warn and exit 0, and `checkpoint` still keeps the checkpoint.
 - `agentloom-team` and `agentloom-session` say what to do when a computer's access was stopped or is over.
 - `agentloom-team check` prints the server's notices, such as that this computer's access ends soon, and how to answer and to
   end a conversation that waits for you. On a server without messages it says so and succeeds.
@@ -63,7 +66,8 @@
 - **A checkpoint is kept on the computer in every kind of outage.** Only a refused connection counted. When the session
   service was stopped behind its web server (`502`), when its database was, or when another page answered in its place, the
   checkpoint was lost, and the caller saw `error: error` or how the service connects to its database. The service now answers
-  `503` without details, and the client takes every `5xx` as an outage. An address that is wrong says so.
+  `503`, with the reason in its own log only, and the client takes every `5xx` as an outage. A mistyped address or token is an
+  error that says so.
 - An error on a MySQL connection that the server ended names its cause. Rolling back raised an empty `InterfaceError` instead.
 - **A partner's pages arrive whole.** `collect_partner_chunks` sent the first 6,000 characters of a page and dropped the rest
   without a word, and for a page of fewer than 30 characters (a full sentence in Chinese) it sent the node's description

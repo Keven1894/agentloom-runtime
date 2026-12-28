@@ -48,7 +48,8 @@ Session memory is advisory to the agent's work; authorization is not.
 
 | Situation | Behavior |
 |---|---|
-| Service unreachable | Guarded checkpoint attempts are retained in the local spool. Once the service returns, `agentloom-session spool flush` can replay entries with a verified original session and predecessor. Older or unbound drafts stay available for review. |
+| Service unreachable: no connection, any `5xx`, or an answer that is not the service's | A command that only reads warns and succeeds, so the agent's work goes on. Guarded checkpoint attempts are retained in the local spool. Once the service returns, `agentloom-session spool flush` can replay entries with a verified original session and predecessor. Older or unbound drafts stay available for review. Any other change fails (exit 1). |
+| Service without its database | `503` without a reason; the service writes the reason to its own log. For the client this is an outage. |
 | Token missing, unknown, expired or revoked | 401. The client stops (exit 1). The reason is recorded in the audit trail, not returned to the caller. |
 | Operation outside the token's scope | 403. The client stops (exit 1). |
 | Audit write fails | The call still completes; a warning goes to stderr. |

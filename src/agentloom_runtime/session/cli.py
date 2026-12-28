@@ -1460,8 +1460,8 @@ def main(argv: Optional[list[str]] = None) -> int:
     try:
         return int(args.func(args))
     except RemoteUnavailable as exc:
-        if args.func in (cmd_archive_status, cmd_index_pending):
-            print(f"error: {exc}", file=sys.stderr)
+        if args.func.__name__ not in READ_ONLY_COMMANDS or args.func is cmd_archive_status:
+            print(f"error: {exc}", file=sys.stderr)  # what was asked for did not happen, or nobody knows
             return 1
         # Session memory is advisory to the agent's work: say so and carry on.
         print(f"warning: {exc}. Continuing without session memory.", file=sys.stderr)
