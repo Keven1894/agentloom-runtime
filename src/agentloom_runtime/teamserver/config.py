@@ -21,6 +21,7 @@ DEFAULT_PATH = Path("/etc/agentloom-team/team.toml")
 PATH_ENV = "AGENTLOOM_TEAM_CONFIG"
 
 _ID = re.compile(r"^[a-z][a-z0-9-]{1,39}$")
+_MEMBER_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _EMAIL = re.compile(r"^[^@\s,;<>\"']+@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+$")
 _DOMAIN = re.compile(r"^(?=.{4,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{1,62}$")
 LOOPBACK = ("localhost", "127.0.0.1", "::1")
@@ -140,18 +141,19 @@ def parse(text: str) -> TeamConfig:
         for key in _MEMBER:
             if not str(one.get(key, "")).strip():
                 raise ConfigError(f"a [[member]] has no {key}")
-        if not _ID.match(one["id"]):
-            raise ConfigError(f"member id {one['id']!r}: 2-40 lower-case letters, digits and '-', starting with a letter")
+        if not _MEMBER_ID.match(one["id"]):  # any id an instance can have: the two must be the same
+            raise ConfigError(f"member id {one['id']!r}: at most 64 letters, digits, '.', '_' and '-', starting with a letter or digit")
         if not _EMAIL.match(one["email"]):
             raise ConfigError(f"member {one['id']}: {one['email']!r} is not an email address")
         members.append(Member(one["id"], one["name"].strip(), one["email"].strip()))
     if not members:
         raise ConfigError("add at least one [[member]] with id, name and email")
-    for what, values in (("id", [m.id for m in members]), ("email", [m.email.lower() for m in members])):
+    # the database does not tell "Ana" from "ana"
+    for what, values in (("id", [m.id.lower() for m in members]), ("email", [m.email.lower() for m in members])):
         twice = sorted({v for v in values if values.count(v) > 1})
         if twice:
             raise ConfigError(f"two members have the same {what}: {', '.join(twice)}")
-    if team["id"] in {m.id for m in members}:
+    if team["id"] in {m.id.lower() for m in members}:
         raise ConfigError(f"[team] id {team['id']!r} is also a member's id; the team needs one of its own")
     if team["contact"] not in {m.id for m in members}:
         raise ConfigError(f"[team] contact {team['contact']!r} must be the id of a member")

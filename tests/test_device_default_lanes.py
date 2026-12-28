@@ -281,6 +281,38 @@ def test_a_new_computer_is_told_where_the_work_stopped(env_service, monkeypatch,
     assert "Order the adapter" in capsys.readouterr().out
 
 
+def test_back_at_the_first_computer_newer_work_elsewhere_is_named(env_service, monkeypatch, capsys, tmp_path):
+    """Each computer has its own lane, so its last checkpoint is not always the person's last."""
+    from agentloom_runtime.db import connect
+
+    who = ["--agent", "owner", "--operator", "op", "--workspace", "example.invalid/repo", "--path", str(tmp_path)]
+    monkeypatch.setenv("AGENTLOOM_SESSION_URL", env_service.url)
+    tokens = {name: env_service.tokens.issue("owner", note=f"device:{name}")[0] for name in ("laptop", "desktop")}
+
+    def on(name, *command):
+        monkeypatch.setenv("AGENTLOOM_SESSION_TOKEN", tokens[name])
+        capsys.readouterr()
+        assert cli.main([command[0], *who, *command[1:]]) == 0
+        return capsys.readouterr().out
+
+    def save(name, text, *more):
+        on(name, "checkpoint", "--next", text, "--no-archive", "--no-vcs", *more)
+
+    save("laptop", "Ask for the price")
+    assert "newer:" not in on("laptop", "resume")
+    conn = connect()  # that was yesterday
+    conn.execute("UPDATE agent_sessions SET updated_at = datetime(updated_at, '-20 hours'), last_checkpoint_at = "
+                 "datetime(last_checkpoint_at, '-20 hours')")
+    conn.commit()
+    conn.close()
+    save("desktop", "Send the offer")
+    said = on("laptop", "resume")
+    assert "Ask for the price" in said and "To continue that: agentloom-session resume --lane dev/desktop" in said
+    assert "newer:" not in on("desktop", "resume")
+    save("desktop", "A line of its own", "--lane", "price-list")
+    assert "newer:" not in on("desktop", "resume") and "newer:" not in on("desktop", "resume", "--lane", "price-list")
+
+
 def test_without_an_operator_name_work_is_found_under_the_one_it_was_saved_with(env_service, monkeypatch, capsys, tmp_path):
     """Without AGENTLOOM_OPERATOR_ID the operator is the login name, which differs between computers."""
     who = ["--agent", "owner", "--workspace", "example.invalid/repo", "--path", str(tmp_path)]

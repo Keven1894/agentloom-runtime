@@ -130,7 +130,9 @@ def test_the_sample_is_valid():
     ('id = "ben"', 'id = "ana"', "same id"),
     ("Ben@example.com", "ANA@example.com", "same email"),
     ('id = "ben"', 'id = "acme"', "also a member's id"),
-    ('id = "ben"', 'id = "Ben"', "lower-case"),
+    ('id = "acme"', 'id = "Acme"', "lower-case"),
+    ('id = "ben"', 'id = "ANA"', "same id"),
+    ('id = "ben"', 'id = "ben example"', "at most 64 letters"),
     ("team.example.com", "https://team.example.com/", "not a host name"),
     ('account = "robot@example.com"', 'security = "none"', "only for a relay on this machine"),
     ('account = "robot@example.com"', 'port = "587"', "must be int"),
@@ -178,6 +180,15 @@ def test_a_computer_is_registered_with_the_emailed_code(acme):
     assert not any(out[k] in str(acme.box) for k in ("mcp_token", "session_token"))
     listed = ok(acme, "device/list", {}, out["mcp_token"])
     assert listed["agent_id"] == "ben" and listed["devices"][0]["this_computer"] is True
+
+
+def test_an_agent_with_an_id_of_another_shape_can_join(acme, path):
+    """The member's id is the id of an instance that may exist already: ``agentloom init`` allows these."""
+    path.write_text(TOML.replace('id = "ben"', 'id = "Lab_Agent.2"'))
+    token = register(acme, "Lab_Agent.2")
+    assert ok(acme, "device/list", {}, token)["agent_id"] == "Lab_Agent.2"
+    assert sync(acme, token, "b1")["success"] and found(acme, token) == {("Lab_Agent.2", "b1")}
+    assert register(acme, "lab_agent.2") and len(acme.devices.of("Lab_Agent.2")) == 1
 
 
 def test_an_unknown_name_gets_the_same_answer_and_no_mail(acme):

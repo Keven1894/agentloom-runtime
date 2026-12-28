@@ -2892,6 +2892,17 @@ def _format_idle(hours: int) -> str:
     return f"{hours // 24}d"
 
 
+def newer_computer(lane: str, updated_at: Any, lanes: list[dict[str, Any]]) -> Optional[dict[str, Any]]:
+    """The computer's lane used last, when this lane is another computer's and is older.
+
+    Only between lanes named after a computer (``dev/...``): those belong to one line of work, and a person who
+    changes desks expects to find it. Lanes with a name of their own are separate on purpose.
+    """
+    others = [x for x in lanes if str(x["lane"]).startswith("dev/")] if lane.startswith("dev/") else []
+    last = max(others, key=lambda x: str(x["last_active_at"]), default=None)
+    return last if last and str(last["last_active_at"])[:19] > str(_iso(updated_at))[:19] else None
+
+
 def render_other_lanes(lanes: list[dict[str, Any]]) -> list[str]:
     """Report this identity's other open lanes, stale ones named as such.
 
@@ -2952,6 +2963,10 @@ def render_resume_pack(
     if session.title:
         lines.append(f"title:     {session.title}")
     lines.append(f"updated:   {session.updated_at}")
+    newer = newer_computer(session.lane, session.updated_at, pack.other_lanes)
+    if newer:
+        lines.append(f"newer:     you worked on another computer after this, {_format_idle(newer.get('idle_hours') or 0)} ago. To "
+                     f"continue that: agentloom-session resume --lane {newer['lane']}")
     for host in pack.live_hosts:
         where = " / ".join(x for x in (host.get("host"), host.get("ide")) if x)
         lines.append(f"also here: {where} (last seen {host.get('last_seen_at')})")

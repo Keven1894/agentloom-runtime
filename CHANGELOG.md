@@ -28,11 +28,14 @@
 - **`agentloom-session resume` in an empty lane names the lanes where the same person worked in this repository**, with the
   next action of the newest and the command that continues it. With one lane per computer, a new computer used to say "No
   previous session found". The MCP tool `session_get_checkpoint` does the same. `--json` still prints `null`. Work saved
-  under another operator, such as another computer's login name, is found too, and the text says how to use one name.
+  under another operator is found too when nobody named one here and this computer's login name was taken instead.
+- `resume` in a computer's own lane says when the person worked on another computer later, and how to continue that.
 - `search_team` embeds the question with the team's own `embedding_model`, the one its rows were embedded with, instead of
   the process's `EMBEDDING_MODEL`. A deployment where both are the same sees no difference.
 - `Spaces.overview` names the group's id (`audience_id`) with each share: two groups may have one name.
 - `agentloom-team` and `agentloom-session` say what to do when a computer's access was stopped or is over.
+- `agentloom-team check` prints the server's notices, such as that this computer's access ends soon. On a server without
+  messages it says so and succeeds.
 
 ### Fixed
 - **Two people who write at the same moment no longer get "Deadlock found".** `run_mutation` (messages, tasks) and `Spaces`

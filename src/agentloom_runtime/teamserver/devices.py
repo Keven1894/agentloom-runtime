@@ -41,8 +41,8 @@ class Devices:
     # --- registering ---------------------------------------------------------------------------------
 
     def _named(self, name: str) -> Optional[Member]:
-        config = self._config()
-        return config.member(name.strip().lower()) or config.member_by_email(name)
+        config, wanted = self._config(), name.strip().lower()
+        return next((m for m in config.members if m.id.lower() == wanted), None) or config.member_by_email(name)
 
     def start(self, name: str, device: str, address: str) -> dict[str, Any]:
         config, device = self._config(), (device or "").strip().lower()

@@ -230,7 +230,9 @@ def cmd_restore(a: argparse.Namespace) -> int:
               + "Nothing has changed yet; run it again with --yes.")
         return 1
     print(f"loading {path.name} into a database of its own first ...")
-    backups.try_load(path)  # while everything still runs: a file that does not load changes nothing
+    holds = backups.try_load(path)  # while everything still runs: a file that does not load changes nothing
+    print(f"it holds {holds.get(knowledge.TEAM_TABLE, 0)} piece(s) of knowledge, {holds.get('messages', 0)} message(s) and "
+          f"{holds.get('agent_sessions', 0)} work session(s)")
     names, kept = host.services(config), None
     try:
         host.run("systemctl", "stop", *names)

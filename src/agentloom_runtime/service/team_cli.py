@@ -62,6 +62,10 @@ def read_env(path: Path) -> dict[str, str]:
     return out
 
 
+class NoSuchTool(SystemExit):
+    """The server does not offer this tool: it was set up without messages, or without sharing."""
+
+
 class Client:
     def __init__(self, root: Path):
         self.root = root
@@ -100,6 +104,8 @@ class Client:
         except OSError as exc:
             raise SystemExit(f"error: could not reach the server: {type(exc).__name__}{hint}") from None
         if "error" in rpc:
+            if "unknown tool" in str((rpc["error"] or {}).get("message", "")).lower():
+                raise NoSuchTool(f"error: this server has no {tool}{hint}")
             raise SystemExit(f"error: {rpc['error']}{hint}")
         result = rpc.get("result") or {}
         text = ((result.get("content") or [{}])[0]).get("text", "")
@@ -197,6 +203,8 @@ def show_check(d: dict[str, Any]) -> None:
     print(f"=== {d['agent']}: {c['new_messages']} new message(s), {c['new_replies']} new repl(ies); "
           f"{len(d['waiting_on_me'])} waiting on you, {len(d['waiting_on_them'])} waiting on them ===")
     print(f"    checked all {c['threads']} threads in every status: {c['by_status']}")
+    for notice in d.get("notices") or []:
+        print(f"\n!!! {notice}")
     for t in d["new"]:
         print(f"\n[NEW] {t['with']} | {t['title']} | status={t['status']} | "
               f"{'your message' if t['sent_by_me'] else 'their message'} of {t['created_at']}")
@@ -233,7 +241,10 @@ def show_inbox(d: dict[str, Any]) -> None:
 def run_messages(client: Client, a: argparse.Namespace) -> tuple[dict[str, Any], Any]:
     """``(the answer, how to show it)``."""
     if a.cmd == "check":
-        return client.call("messages/check", {}), show_check
+        try:
+            return client.call("messages/check", {}), show_check
+        except NoSuchTool:  # not a problem: agents run this at the start of every session
+            return {"messages": False}, lambda d: print("This server has no messages; there is nothing to check.")
     if a.cmd == "seen":
         return client.call("messages/mark_seen", {"seen_keys": a.seen_keys}), lambda d: print(f"marked {d['marked']} thread(s) seen")
     if a.cmd == "directory":

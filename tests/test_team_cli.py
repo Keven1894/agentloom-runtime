@@ -70,6 +70,22 @@ def test_check_shows_an_answer_in_a_closed_thread_and_how_to_mark_it(server, cap
     assert "agentloom-team seen msg_1:7" in out
 
 
+def test_check_passes_on_what_the_server_wants_known(server, capsys):
+    server.answers["messages/check"] = {**CHECK, "notices": ["This computer's access ends on 2027-06-01."]}
+    assert team_cli.main(["check"]) == 0 and "!!! This computer's access ends on 2027-06-01." in capsys.readouterr().out
+
+
+def test_a_server_without_messages_is_not_an_error(server, monkeypatch, capsys):
+    """An owner's service built from ``team_tools`` alone has knowledge and sharing only."""
+    def urlopen(request, timeout):
+        name = json.loads(request.data)["params"]["name"]
+        return io.BytesIO(json.dumps({"error": {"code": -32602, "message": f"unknown tool {name!r}"}}).encode())
+    monkeypatch.setattr(team_cli.urllib.request, "urlopen", urlopen)
+    assert team_cli.main(["check"]) == 0 and "has no messages" in capsys.readouterr().out
+    with pytest.raises(SystemExit, match="this server has no messages/inbox"):
+        team_cli.main(["inbox"])
+
+
 def test_inbox_says_what_it_leaves_out(server, capsys):
     server.answers["messages/inbox"] = {"messages": [], "not_shown": {"other_status": {"resolved": 2}}}
     team_cli.main(["inbox"])
