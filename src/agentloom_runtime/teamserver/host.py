@@ -556,7 +556,7 @@ def domain_finding(config: TeamConfig) -> Finding:
         days = None if ours else days_left(config.domain)
     except OSError as exc:
         return Finding("FAIL", "domain", f"{config.domain} is {', '.join(found)}, but https does not work: "
-                       f"{str(getattr(exc, 'reason', exc))[:120]}. Are ports 80 and 443 open?")
+                       f"{str(getattr(exc, 'reason', exc))[:120]}. Does caddy run, and are ports 80 and 443 open?")
     if name != f"{config.id}-team":
         return Finding("FAIL", "domain", f"{config.url} is answered by {name!r}")
     if days is not None and days < 7:  # it is renewed weeks before
