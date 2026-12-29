@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "agentloom-runtime"
-version = "0.12.0"
+version = "0.13.0"
 description = "Production runtime library for AgentLoom agents: layered memory, graph-first retrieval, and file-to-database KG sync. Companion to research data lifecycle agent deployments."
 readme = "README.md"
 requires-python = ">=3.11"
@@ -36,6 +36,11 @@ dev = [
 embeddings = [
     "openai>=1.0,<2",
 ]
+# A team server (agentloom-team-server): MySQL 8 signs in with RSA, and search by meaning needs a provider.
+server = [
+    "openai>=1.0,<2",
+    "pymysql[rsa]>=1.1,<2",
+]
 # Readers for agentloom_runtime.retrieval.deep (imported only when a reader is built).
 readers-openai = [
     "openai>=1.0",
@@ -59,6 +64,7 @@ agentloom-session-service = "agentloom_runtime.session.service:main"
 agentloom-session-admin = "agentloom_runtime.session.admin:main"
 agentloom-hostrules = "agentloom_runtime.hostrules.cli:main"
 agentloom-server = "agentloom_runtime.service.mcp_http:main"
+agentloom-team-server = "agentloom_runtime.teamserver.cli:main"
 
 [project.urls]
 Homepage = "https://github.com/Keven1894/agentloom-runtime"

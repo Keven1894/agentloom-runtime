@@ -14,12 +14,15 @@ from pathlib import Path
 from typing import Any, Optional
 
 from agentloom_runtime.config import load_env
+from agentloom_runtime.console import use_utf8
 from agentloom_runtime.session.backend import store
+from agentloom_runtime.session.elsewhere import render_empty_lane
 from agentloom_runtime.session import mode as session_modes
 from agentloom_runtime.session.identity import (
     detect_host_context,
     detect_workspace_key,
     explicit_lane,
+    operator_is_guessed,
     resolve_lane,
     resolve_operator_id,
 )
@@ -401,7 +404,11 @@ def tool_session_get_checkpoint(arguments: dict[str, Any]) -> str:
     pack = store.resume(agent_id, operator_id, workspace_key, lane=lane, host=host,
                         peek=not session_modes.can_write())
     if pack is None:
-        return (
+        return render_empty_lane(store, agent_id, operator_id, workspace_key,
+                                 guessed=operator_is_guessed(arguments.get("operator_id")),
+                                 named=explicit_lane(arguments.get("lane")) is not None,
+                                 folder=None if arguments.get("workspace_key") or session_modes.pinned_workspace()
+                                 else Path.cwd()) or (
             f"No active or parked session found for ({agent_id}, {operator_id}, "
             f"{workspace_key}) in lane '{lane}'."
         )
@@ -619,6 +626,7 @@ def run_stdio_server() -> int:
 
 
 def main() -> int:
+    use_utf8(always=True)  # MCP over stdio is UTF-8
     # Same ordering requirement as the CLI: identity is read from the
     # environment on the first tool call, before anything opens a connection.
     load_env()

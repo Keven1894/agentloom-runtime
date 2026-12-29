@@ -59,7 +59,7 @@ __all__ = [
 
 LEDGER_TABLE = "agentloom_schema_history"
 
-GROUPS = ("core", "session", "service", "team", "events", "business", "owner")
+GROUPS = ("core", "session", "service", "team", "events", "business", "owner", "server")
 _OWNER_TABLES = ("owner_release_state", "owner_releases", "owner_release_rows", "owner_release_revocations")
 _LEGACY_OWNER_MIGRATIONS = {"026_owner_releases.sql", "0004_owner_releases.sql"}
 
@@ -105,6 +105,7 @@ MIGRATIONS: tuple[Migration, ...] = (
     Migration("028_business_mutations.sql", "business", "optional business versions and mutation receipts"),
     Migration("029_owner_releases.sql", "owner", "versioned releases, active pointer and permission revocations"),
     Migration("030_sharing_spaces.sql", "team", "who may read which item: people, groups, company"),
+    Migration("031_team_server.sql", "server", "message read marks, emailed codes, web sign-ins"),
 )
 
 # The local SQLite store: the current session-core schema in one file (SQLite
@@ -118,6 +119,7 @@ SQLITE_MIGRATIONS: tuple[Migration, ...] = (
     Migration("0006_business_mutations.sql", "business", "optional business versions and mutation receipts"),
     Migration("0007_owner_releases.sql", "owner", "versioned releases, active pointer and permission revocations"),
     Migration("0008_sharing_spaces.sql", "team", "who may read which item: people, groups, company"),
+    Migration("0009_team_server.sql", "server", "messages, read marks, emailed codes, web sign-ins"),
 )
 
 

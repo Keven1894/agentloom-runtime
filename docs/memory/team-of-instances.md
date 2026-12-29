@@ -46,6 +46,7 @@ service = ToolService(my_tools + tools, ServicePolicy(mode="enforce", audience="
 | `kg/sync` | write | `kg:sync` | replaces the caller's slice with the chunks sent |
 | `kg/sync_status` | read | `kg:sync` | the commit the caller's last sync was built from |
 | `kg/search` | read | `kg:read` | owner view (all slices and the owner's table) or partner view |
+| `kg/read` | read | `kg:read` | with `spaces` only: one item with its whole text |
 | `kg/share` | write | `admin` | a grant (expires, 30 days by default) or a revoke |
 | `kg/share_report` | read | `admin` | sharing drift, and shares the ceiling withholds |
 | `kg/team_remove` | write | `admin` | a partner leaves: its rows, its sync state, its tokens |
@@ -66,7 +67,10 @@ The plaintext is shown once; give it to the partner and keep only `row.token_id`
 `kg.team.collect_partner_chunks()` builds the set from the partner's own checkout with the same
 extractors as `rebuild`, then leaves out two kinds of chunk that are not the partner's knowledge:
 files the framework manages (`managed_files` entries with `owner: framework`, which includes pack
-skills) and `:root` nodes. The service still checks every chunk:
+skills) and `:root` nodes. A page longer than one chunk goes in parts, cut at its headings; the parts have ids
+that end in `#0001`, `#0002` and one `node_id`, so an item is shared, found and read as one. Reading joins them as
+they are: a client that cuts pages itself leaves the line breaks in the parts. Text that looks like a credential is
+refused here, before anything is sent. The service still checks every chunk, and the parts of a page together:
 
 | Refusal | Why |
 |---|---|
@@ -153,6 +157,11 @@ tools = team_tools(settings, connect=connect, spaces=spaces, owner_release_store
 - If the labels cannot be read, everyone falls back to their own items.
 - `kg/search` names each hit's `audience`. A reader sees the audiences that let it in, not who else reads
   the item.
+- `kg/read` returns an item whole: the caller's own, or one that is shared with the caller. When several
+  members share one id with the caller, `from` says whose. The partner ceiling applies as in a search. `truncated` says
+  that the store itself holds only the beginning: a page of the owner that `kg.sync.rebuild` cut, or one from a client
+  before 0.13. A document from the owner's published release is put together from its chunks, with a blank line where
+  they meet.
 - `space/list` and `space/audit` show the caller's own sharing. Every change and refusal is recorded.
 - The `admin` scope runs maintenance (`kg/team_remove`); it opens nobody's private items. `kg/share` and
   `kg/share_report` are not offered: a temporary grant is `space/assign` with `expires_days`, and taking

@@ -28,6 +28,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Optional
 
+from agentloom_runtime.console import use_utf8
 from agentloom_runtime.memory.chunking import chunk_id, chunk_markdown
 from agentloom_runtime.memory.embedding_sync import (
     Column,
@@ -402,6 +403,7 @@ def sync_plans(conn: Any, layout: PlanLayout, *, model: str, commit: bool = Fals
 
 
 def main(argv: Optional[list[str]] = None) -> int:
+    use_utf8()
     ap = argparse.ArgumentParser(description="Rebuild plan provenance embeddings.")
     ap.add_argument("--root", default=".", help="instance root (default: the current directory)")
     ap.add_argument("--plan-dir", default="docs/plan", help="plans folder, relative to the root")

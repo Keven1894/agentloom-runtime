@@ -565,6 +565,7 @@ def test_scopes_and_classes_are_enforced(service):
 def test_search_views_through_the_service(service):
     svc, _store, tokens = service
     partner = call(svc, "kg/search", {"query": "coastal sensors", "top_k": 20}, tokens["alice"])[1]
+    assert not {"whole", "kind"} & set(partner["results"][0]), "there is no kg/read here to get the rest with"
     assert partner["view"] == "partner"
     assert {(r["instance_id"], r["node_id"]) for r in partner["results"]} == {("alice", "a1"), (OWNER, "methods")}
     owner = call(svc, "kg/search", {"query": "coastal sensors", "top_k": 20}, tokens["admin"])[1]
@@ -622,3 +623,154 @@ def test_partner_chunks_leave_out_framework_files_and_root_nodes(tmp_path, monke
     from agentloom_runtime.kg.paths import get_instance_id
 
     assert get_instance_id() == "alice"
+
+
+@pytest.fixture
+def own_pages(tmp_path, monkeypatch):
+    """An instance as AgentLoom lays it out: nodes with a title, most of them with a page."""
+    from agentloom_runtime.kg.sync import rebuild
+
+    root, kg_dir = tmp_path / "ana", tmp_path / "ana" / "agents" / "knowledge-graphs"
+    kg_dir.mkdir(parents=True)
+    long = "\n\n".join(f"## Chapter {i}\n\n" + f"Step {i} of the repair, told in detail. " * 60 for i in range(1, 12))
+    pages = {
+        "wifi": ("Guest wifi", "Guests ask for it", "Code: 1234"),
+        "fapiao": ("\u5f00\u7968\u6d41\u7a0b", "\u600e\u4e48\u5f00\u7968", "\u4ed8\u6b3e\u540e\u4e09\u5929\u5185\u5f00"),
+        "handbook": ("Repair handbook", "All steps", f"# Handbook\n\n{long}\n\n## Last chapter\n\nThe spare key hangs behind the blue cabinet."),
+        "one-line": ("Minutes", "One paragraph without an end", "word " * 3000 + "zebra"),
+        "hours": ("Hours", "9 to 5", None),
+    }
+    nodes = [{"id": "knowledge:domain:root", "data": {"title": "Root"}},
+             {"id": "knowledge:domain:rule", "data": {"title": "Never promise a discount. " * 30}}]
+    for slug, (title, description, text) in pages.items():
+        if text is not None:
+            (root / f"{slug}.md").write_text(text, encoding="utf-8")
+        nodes.append({"id": f"knowledge:domain:{slug}", "type": "concept",
+                      "data": {"title": title, "description": description, "path": f"{slug}.md"}})
+    (kg_dir / "domain-knowledge-graph.json").write_text(json.dumps({"nodes": nodes}), encoding="utf-8")
+    monkeypatch.setenv("AGENTLOOM_REPO_ROOT", str(root))
+    monkeypatch.setattr(rebuild, "REPO_ROOT", root)
+    monkeypatch.setattr(rebuild, "KG_DIR", kg_dir)
+    monkeypatch.setattr(rebuild, "EXTRACTORS", {"domain-knowledge": ("domain-knowledge-graph.json", rebuild.extract_domain_knowledge)})
+    return {slug: text for slug, (_, _, text) in pages.items()}
+
+
+def test_a_page_is_sent_whole_however_short_or_long(own_pages):
+    items = {}
+    for c in team.collect_partner_chunks():
+        items.setdefault(c["node_id"].rpartition(":")[2], []).append(c)
+    assert {slug: parts[0]["topic"] for slug, parts in items.items() if slug != "rule"} == {
+        "wifi": "Guest wifi", "fapiao": "\u5f00\u7968\u6d41\u7a0b", "handbook": "Repair handbook", "one-line": "Minutes", "hours": "Hours"}
+    assert items["wifi"][0]["content"] == "Concept: Guest wifi\n\nCode: 1234"
+    assert items["fapiao"][0]["content"].endswith(own_pages["fapiao"])
+    assert items["hours"][0]["content"] == "Concept: Hours\n\n9 to 5"
+    assert items["rule"][0]["content"].count("Never promise a discount.") > 30, "a title that is a whole paragraph is not cut"
+    assert [c["chunk_id"].rpartition(":")[2] for c in items["handbook"][:2]] == ["handbook", "handbook#0001"]
+    assert all(len(c["content"]) <= team.DEFAULT_MAX_CONTENT_CHARS for parts in items.values() for c in parts)
+    for slug in ("handbook", "one-line"):
+        assert len(items[slug]) > 1 and "".join(c["content"].partition("\n\n")[2] for c in items[slug]) == own_pages[slug]
+
+
+@pytest.mark.parametrize("body", [
+    "| part | price |\n|---|---|\n" + "| bolt, 12 mm | 0.40 |\n" * 900,
+    "\u5148\u5173\u6389\u7535\u6e90\uff0c\u518d\u6253\u5f00\u76d6\u5b50\u3002" * 900,
+    "https://example.com/" + "a" * 13000 + " end",
+    "\n\n\n## One\n\n" + "x\n\n\n\n" * 2500 + "## Two\n\nshort",
+    "```\n" + "## not a heading\n" * 800 + "```\n\n\n",
+    "## A\n" + "| a | b |\n" * 589 + "| abc |\n" + "\n" + "## B\n" + "word " * 900,
+], ids=["table", "chinese line", "address", "blank lines", "code", "one line break too long"])
+def test_parts_joined_are_the_page_again(body):
+    from agentloom_runtime.memory.chunking import MIN_TAIL_CHARS, split_exact
+
+    parts = split_exact(body, 5900)
+    assert "".join(parts) == body and len(parts) > 1 and all(p.strip() and len(p) < 5900 + 2 * MIN_TAIL_CHARS for p in parts)
+    for before, after in zip(parts, parts[1:]):
+        assert "a" * 100 in before or before[-1] in " \n\u3002", "not inside a word when there is another place"
+
+
+def test_a_credential_is_found_where_a_cut_goes_through_it_and_not_sent(own_pages, tmp_path):
+    made_up = "glpat-" + "Ab3" * 9
+    page = "x" * 5929 + '"' + made_up + '"' + "y" * 5000  # one line without a space: cut anywhere
+    heading = "Concept: Guest wifi"
+    split = [{"chunk_id": f"w{suffix}", "source_file": "g.json", "node_id": "w", "content": f"{heading}\n\n{part}"}
+             for suffix, part in (("", page[:5945]), ("#0001", page[5945:]))]
+    assert not any(team.find_secrets(c["content"]) for c in split)
+    with pytest.raises(team.TeamSyncRefused, match="GitLab token") as refused:
+        team.parse_chunks(split, "alice", SETTINGS)
+    assert refused.value.code == "credential" and made_up not in str(refused.value)
+
+    (tmp_path / "ana" / "wifi.md").write_text(page, encoding="utf-8")
+    with pytest.raises(team.TeamSyncRefused, match=r"knowledge:domain:wifi \(GitLab token\)") as refused:
+        team.collect_partner_chunks()
+    assert made_up not in str(refused.value)
+
+
+def test_a_long_id_leaves_room_for_the_numbers_of_the_parts(own_pages, tmp_path):
+    graph = tmp_path / "ana" / "agents" / "knowledge-graphs" / "domain-knowledge-graph.json"
+    data = json.loads(graph.read_text(encoding="utf-8"))
+    slug = "s" * 160
+    for node, path in ((f"knowledge:domain:{slug}a", "handbook.md"), (f"knowledge:domain:{slug}b", "one-line.md"),
+                       (f"knowledge:domain:{slug}c", "wifi.md")):
+        data["nodes"].append({"id": node, "type": "concept", "data": {"title": "Long", "path": path}})
+    numbered, lines = "knowledge:domain:issue#1234", "knowledge:domain:lines"  # the first ends like the number of a part
+    name = "n" * 490 + "\nand more"  # cut right after a line break
+    data["nodes"] += [{"id": numbered, "type": "concept", "data": {"title": "Issue", "path": "one-line.md"}},
+                      {"id": lines, "type": "concept", "name": name, "data": {"name": name, "path": "one-line.md"}}]
+    graph.write_text(json.dumps(data), encoding="utf-8")
+    chunks_ = team.collect_partner_chunks()
+    longest = max(len(c["chunk_id"]) for c in chunks_ if c["node_id"].endswith(slug + "c"))
+    assert 186 < longest <= team.MAX_ID_CHARS, "the case this test is about"
+    assert len(team.parse_chunks(chunks_, "alice", SETTINGS)) == len(chunks_) == len({c["chunk_id"] for c in chunks_})
+    parts = [c for c in chunks_ if c["node_id"] == f"knowledge:domain:{slug}a"]
+    assert len(parts) > 1 and team._page_text(team._pages(reversed(parts))[0]) == own_pages["handbook"]
+    for node, text in ((numbered, own_pages["one-line"]), (lines, f"Concept: {name}\n\n{own_pages['one-line']}")):
+        (page,) = team._pages(c for c in chunks_ if c["node_id"] == node)
+        assert len(page) > 1 and team._page_text(page) == text
+    assert len(team._pages(chunks_)) == len({c["node_id"] for c in chunks_})
+
+
+def test_the_owners_own_store_is_built_as_before(own_pages):
+    """Its deployments may decide by the topic who reads a row, so the ids stay there."""
+    from agentloom_runtime.kg.sync import rebuild
+
+    rows = {c.node_id.rpartition(":")[2]: c for c in rebuild.collect_chunks()}
+    assert rows["wifi"].topic == "knowledge:domain:wifi" and "Guests ask for it" in rows["wifi"].content
+    assert rows["handbook"].content.endswith("...(truncated)") and "one-line" in rows
+
+
+def test_an_item_in_parts_is_found_once_and_read_whole(db, conn, own_pages):
+    settings_ = team.TeamSettings(owner_instance=OWNER, embedding_model=team.KEYWORDS)
+    team.sync_instance(conn, "alice", team.collect_partner_chunks(), settings=settings_, commit_sha=C1)
+    index = team.TeamIndex(db)
+    hits = index.search_words("Where does the spare key hang?", allow=lambda m: True)
+    assert [h["node_id"] for h in hits] == ["knowledge:domain:handbook"] and "blue cabinet" in hits[0]["content"]
+    assert len([h for h in index.search_words("repair step", allow=lambda m: True) if h["node_id"].endswith("handbook")]) == 1
+    assert index.search_words("one-line", allow=lambda m: True)[0]["topic"] == "Minutes", "found by its id as well"
+    got = team.read_item(conn, "alice", "knowledge:domain:handbook")
+    assert got == {"node_type": "concept", "topic": "Repair handbook", "text": own_pages["handbook"], "truncated": False}
+    assert team.read_item(conn, "bob", "knowledge:domain:handbook") is None
+
+    vectors = lambda texts, model=None: [[1.0, float("blue cabinet" in t), 0.0] for t in texts]  # noqa: E731
+    team.reindex(conn, team.DEFAULT_EMBED_MODEL, embed=vectors)
+    near = [h for h in index.search([0.0, 1.0, 0.0], limit=3) if h["node_id"].endswith("handbook")]
+    assert len(near) == 1 and "blue cabinet" in near[0]["content"], "by its best part"
+
+
+def test_what_a_database_takes_for_one_name_is_not_read_as_one(conn):
+    """MySQL does not tell "Plan" from "plan"; sharing does, so reading must."""
+    rows = [{"chunk_id": f"{graph}:{node}", "source_file": "g.json", "node_id": node, "topic": node, "content": f"{node}\n\n{text}"}
+            for graph, node, text in (("domain", "Plan", "for everyone"), ("builder", "plan", "for nobody"))]
+    team.sync_instance(conn, "alice", rows, settings=team.TeamSettings(OWNER, embedding_model=team.KEYWORDS), commit_sha=C1)
+    assert [team.read_item(conn, "alice", n)["text"] for n in ("Plan", "plan")] == ["for everyone", "for nobody"]
+    assert team.read_item(conn, "alice", "PLAN") is None
+
+
+def test_an_item_that_an_older_client_cut_says_so(conn):
+    keywords = team.TeamSettings(OWNER, embedding_model=team.KEYWORDS)
+    team.sync_instance(conn, "alice", [{"chunk_id": "k", "source_file": "g.json", "node_id": "k", "content": "K\n\n" + "word " * 2000}],
+                       settings=keywords, commit_sha=C1)
+    got = team.read_item(conn, "alice", "k", longest=keywords.max_content_chars)
+    assert got["truncated"] and len(got["text"]) == keywords.max_content_chars - 3
+    clipped = [{"chunk_id": "k", "source_file": "g.json", "node_id": "k", "content": "K\n\nThe beginning\n\n...(truncated)"}]
+    team.sync_instance(conn, "alice", clipped, settings=keywords, commit_sha=C1, expected_last_commit=C1)
+    assert team.read_item(conn, "alice", "k", longest=9000)["truncated"], "a server that keeps longer rows"

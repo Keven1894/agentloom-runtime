@@ -37,6 +37,8 @@ from email.utils import formatdate, make_msgid
 from pathlib import Path
 from typing import Any, Optional, Sequence
 
+from agentloom_runtime.console import PYTHON, use_utf8
+
 _TOKEN = re.compile(r"\bals_[A-Za-z0-9_-]{8,}\b")
 MAIL_KEYS = ("EMAIL_ACCOUNT", "EMAIL_APP_PASSWORD", "SMTP_SERVER", "SMTP_PORT")
 
@@ -60,6 +62,10 @@ def read_env(path: Path) -> dict[str, str]:
             if m:
                 out[m.group(1)] = m.group(2).strip("\"'")
     return out
+
+
+class NoSuchTool(SystemExit):
+    """The server does not offer this tool: it was set up without messages, or without sharing."""
 
 
 class Client:
@@ -91,12 +97,21 @@ class Client:
             with urllib.request.urlopen(request, timeout=30) as response:
                 rpc = json.loads(response.read().decode("utf-8"))
         except urllib.error.HTTPError as exc:
+            if exc.code == 401:
+                raise SystemExit("error: this computer's access is wrong, stopped or over (HTTP 401). On a team server, "
+                                 f"register it again: {PYTHON} scripts/enroll_device.py --device <a short name>{hint}") from None
+            if exc.code >= 500:  # it is restarting, stopped, or without its database
+                raise SystemExit(f"error: the server is not working right now (HTTP {exc.code}). "
+                                 f"Try again in a few minutes{hint}") from None
             raise SystemExit(f"error: HTTP {exc.code}: {exc.read().decode('utf-8', 'replace')[:300]}{hint}") from None
         except json.JSONDecodeError:
             raise SystemExit(f"error: the server's answer cannot be read{hint}") from None
         except OSError as exc:
-            raise SystemExit(f"error: could not reach the server: {type(exc).__name__}{hint}") from None
+            why = str(getattr(exc, "reason", None) or exc) or type(exc).__name__
+            raise SystemExit(f"error: could not reach the server: {why}{hint}") from None
         if "error" in rpc:
+            if "unknown tool" in str((rpc["error"] or {}).get("message", "")).lower():
+                raise NoSuchTool(f"error: this server has no {tool}{hint}")
             raise SystemExit(f"error: {rpc['error']}{hint}")
         result = rpc.get("result") or {}
         text = ((result.get("content") or [{}])[0]).get("text", "")
@@ -194,6 +209,8 @@ def show_check(d: dict[str, Any]) -> None:
     print(f"=== {d['agent']}: {c['new_messages']} new message(s), {c['new_replies']} new repl(ies); "
           f"{len(d['waiting_on_me'])} waiting on you, {len(d['waiting_on_them'])} waiting on them ===")
     print(f"    checked all {c['threads']} threads in every status: {c['by_status']}")
+    for notice in d.get("notices") or []:
+        print(f"\n!!! {notice}")
     for t in d["new"]:
         print(f"\n[NEW] {t['with']} | {t['title']} | status={t['status']} | "
               f"{'your message' if t['sent_by_me'] else 'their message'} of {t['created_at']}")
@@ -206,6 +223,9 @@ def show_check(d: dict[str, Any]) -> None:
     for key, label in (("waiting_on_me", "WAITING ON YOU"), ("waiting_on_them", "WAITING ON THEM")):
         for t in d[key]:
             print(f"\n[{label}] {t['with']} | {t['title']} | {t['message_id']} | last activity {t['last_at']}")
+    if d["waiting_on_me"]:
+        print("\nTo answer:  agentloom-team reply MESSAGE_ID --body \"...\"\n"
+              "To end it, when nothing is left to do, add:  --status resolved")
     if d["new"]:
         print("\nAfter the person has been told about the items above:\n  agentloom-team seen "
               + " ".join(t["seen_key"] for t in d["new"]))
@@ -230,7 +250,10 @@ def show_inbox(d: dict[str, Any]) -> None:
 def run_messages(client: Client, a: argparse.Namespace) -> tuple[dict[str, Any], Any]:
     """``(the answer, how to show it)``."""
     if a.cmd == "check":
-        return client.call("messages/check", {}), show_check
+        try:
+            return client.call("messages/check", {}), show_check
+        except NoSuchTool:  # not a problem: agents run this at the start of every session
+            return {"messages": False}, lambda d: print("This server has no messages; there is nothing to check.")
     if a.cmd == "seen":
         return client.call("messages/mark_seen", {"seen_keys": a.seen_keys}), lambda d: print(f"marked {d['marked']} thread(s) seen")
     if a.cmd == "directory":
@@ -370,6 +393,7 @@ def parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
+    use_utf8()
     a = parser().parse_args(argv)
     client = Client(find_root(a.root))
     value, show = run_share(client, a) if a.cmd == "share" else run_messages(client, a)

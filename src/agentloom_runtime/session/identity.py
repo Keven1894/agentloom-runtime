@@ -104,7 +104,8 @@ def _git(args: list[str], cwd: Path) -> Optional[str]:
             ["git", *args],
             cwd=str(cwd),
             capture_output=True,
-            text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=15,
             check=False,
         )
@@ -128,12 +129,14 @@ def detect_workspace_key(path: Optional[Path] = None, remote: str = "origin") ->
 
     root = Path(path or Path.cwd()).resolve()
     url = _git(["remote", "get-url", remote], root)
-    if url:
-        return normalize_workspace_key(url)
+    return normalize_workspace_key(url) if url else folder_workspace_key(root)
 
+
+def folder_workspace_key(path: Optional[Path] = None) -> str:
+    """The key of a checkout without a remote, which is also what one had before it got its remote."""
+    root = Path(path or Path.cwd()).resolve()
     toplevel = _git(["rev-parse", "--show-toplevel"], root)
-    name = Path(toplevel).name if toplevel else root.name
-    return f"local:{name}".lower()
+    return f"local:{Path(toplevel).name if toplevel else root.name}".lower()
 
 
 def resolve_operator_id(explicit: Optional[str] = None) -> str:
@@ -146,6 +149,11 @@ def resolve_operator_id(explicit: Optional[str] = None) -> str:
         if value and value.strip():
             return value.strip()
     return "unknown"
+
+
+def operator_is_guessed(explicit: Optional[str] = None) -> bool:
+    """Nobody named the operator, so :func:`resolve_operator_id` takes the login name of this computer."""
+    return not any(c and c.strip() for c in (explicit, os.environ.get("AGENTLOOM_OPERATOR_ID")))
 
 
 def explicit_lane(explicit: Optional[str] = None) -> Optional[str]:

@@ -68,6 +68,8 @@ __all__ = [
     "list_workspace_aliases",
     "resolve_workspace_key",
     "list_checkpoints",
+    "session_progress",
+    "stopping_points",
     "list_decisions",
     "list_transcripts",
     "load_transcript",
@@ -866,6 +868,53 @@ def list_checkpoints(session_id: str, limit: int = 10, *, include_history: bool 
         return [_checkpoint_from_row(row) for row in rows]
     finally:
         conn.close()
+
+
+def stopping_points(agent_id: str, limit: int = 20) -> list[ResumePack]:
+    """Where an agent's work stopped, in every repository and on every computer: one entry for each lane.
+
+    A lane's open session speaks for it, else the one parked last, which is what ``resume`` would continue. Open
+    lanes come first, then the newest. Closed sessions are over and left out. Reading this marks no computer as active.
+    """
+    first = "CASE status WHEN 'open' THEN 0 ELSE 1 END, updated_at DESC, session_id"
+    conn = connect()
+    try:
+        # To the database "Prices" and "prices" are one lane, as they are to ``resume``. "Ana" and "ana" may be two people: HEX.
+        rows = conn.execute(
+            f"SELECT {_SESSION_COLUMNS} FROM (SELECT {_SESSION_COLUMNS}, ROW_NUMBER() OVER "
+            f"(PARTITION BY operator_id, workspace_key, lane ORDER BY {first}) AS place FROM agent_sessions "
+            "WHERE agent_id = ? AND HEX(agent_id) = ? AND status IN ('open', 'parked')) AS lanes "
+            f"WHERE place = 1 ORDER BY {first} LIMIT ?",
+            [agent_id, agent_id.encode().hex().upper(), int(limit)],
+        ).fetchall()
+        return [ResumePack(record, next(iter(_checkpoints_with_origin(conn, record, 1)), None))
+                for record in map(SessionRecord.from_row, rows)]
+    finally:
+        conn.close()
+
+
+def session_progress(agent_id: str, session_id: str, limit: int = 20) -> Optional[tuple[SessionRecord, list[dict[str, Any]]]]:
+    """An agent's own session with its checkpoints, newest first; ``None`` when there is no such session or it is
+    another agent's, so that asking tells nobody which."""
+    conn = connect()
+    try:
+        record = _fetch_session(conn, session_id)
+        if record is None or record.agent_id != agent_id:
+            return None
+        return record, _checkpoints_with_origin(conn, record, limit)
+    finally:
+        conn.close()
+
+
+def _checkpoints_with_origin(conn: Any, session: SessionRecord, limit: int) -> list[dict[str, Any]]:
+    """A session's checkpoints, newest first, each with the computer that wrote it (``provenance``)."""
+    rows = conn.execute(
+        f"SELECT {_CHECKPOINT_COLUMNS} FROM session_checkpoints WHERE session_id = ? "
+        f"AND {_current_checkpoint_filter(conn)} ORDER BY {_checkpoint_order(conn)} LIMIT ?",
+        [session.session_id, int(limit)],
+    ).fetchall()
+    return [{**_checkpoint_from_row(row), "provenance": _checkpoint_provenance(conn, row["checkpoint_id"], session.agent_id)}
+            for row in rows]
 
 
 def get_checkpoint(session_id: str, checkpoint_id: str) -> Optional[dict[str, Any]]:
@@ -2892,6 +2941,17 @@ def _format_idle(hours: int) -> str:
     return f"{hours // 24}d"
 
 
+def newer_computer(lane: str, updated_at: Any, lanes: list[dict[str, Any]]) -> Optional[dict[str, Any]]:
+    """The computer's lane used last, when this lane is another computer's and is older.
+
+    Only between lanes named after a computer (``dev/...``): those belong to one line of work, and a person who
+    changes desks expects to find it. Lanes with a name of their own are separate on purpose.
+    """
+    others = [x for x in lanes if str(x["lane"]).startswith("dev/")] if lane.startswith("dev/") else []
+    last = max(others, key=lambda x: str(x["last_active_at"]), default=None)
+    return last if last and str(last["last_active_at"])[:19] > str(_iso(updated_at))[:19] else None
+
+
 def render_other_lanes(lanes: list[dict[str, Any]]) -> list[str]:
     """Report this identity's other open lanes, stale ones named as such.
 
@@ -2952,6 +3012,10 @@ def render_resume_pack(
     if session.title:
         lines.append(f"title:     {session.title}")
     lines.append(f"updated:   {session.updated_at}")
+    newer = newer_computer(session.lane, session.updated_at, pack.other_lanes)
+    if newer:
+        lines.append(f"newer:     you worked on another computer after this, {_format_idle(newer.get('idle_hours') or 0)} ago. To "
+                     f"continue that: agentloom-session resume --lane {newer['lane']}")
     for host in pack.live_hosts:
         where = " / ".join(x for x in (host.get("host"), host.get("ide")) if x)
         lines.append(f"also here: {where} (last seen {host.get('last_seen_at')})")

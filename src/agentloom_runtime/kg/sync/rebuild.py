@@ -67,12 +67,13 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Iterable, Protocol
 
+from agentloom_runtime.console import use_utf8
 from agentloom_runtime.db import connect, get_database_settings, is_mysql
 from agentloom_runtime.db import dialect as sql_dialect
 from agentloom_runtime.kg.paths import get_instance_id, get_kg_dir, get_repo_root, get_sync_report_path, kg_files
 from agentloom_runtime.kg.store_owner import StoreOwnedByAnotherInstance, check_owner, claim, guard_legacy_catalog
 from agentloom_runtime.kg.sync.graph_sync import run_graph_sync
-from agentloom_runtime.memory.chunking import chunk_id, chunk_markdown
+from agentloom_runtime.memory.chunking import CLIPPED, chunk_id, chunk_markdown
 from agentloom_runtime.memory.release_validation import CandidateError, CandidateSources, validate_candidate_ids
 
 # Legacy sync callers may override these locations. Preview never resolves them.
@@ -203,7 +204,7 @@ def _read_md(md: Path, max_chars: int = MAX_CONTENT_CHARS) -> str:
         return ""
     text = _strip_frontmatter(text).strip()
     if len(text) > max_chars:
-        text = text[:max_chars] + "\n\n...(truncated)"
+        text = f"{text[:max_chars]}\n\n{CLIPPED}"
     return text
 
 
@@ -242,19 +243,25 @@ def _node_is_archived(node: dict) -> bool:
     return status in {"archived", "deprecated", "deleted"}
 
 
-def _build_content(title: str, json_body: str, source_path: str | None) -> tuple[str, str, str | None]:
+def _build_content(title: str, json_body: str, source_path: str | None, *, shortest: int = MIN_CONTENT_CHARS,
+                   longest: int = MAX_CONTENT_CHARS) -> tuple[str, str, str | None]:
     """
-    Returns (content, content_source, md_relpath).
+    Returns (content, content_source, md_relpath); content is "" for a node that says too little to keep.
     Prefers markdown content when available; always prepends a one-line title.
     """
     md_path = _resolve_md(source_path)
     if md_path is not None:
-        md_body = _read_md(md_path)
-        if len(md_body) >= MIN_CONTENT_CHARS:
+        md_body = _read_md(md_path, longest)
+        if len(md_body) >= shortest:
             md_rel = str(md_path.relative_to(REPO_ROOT or get_repo_root())).replace("\\", "/")
             return (f"{title}\n\n{md_body}", "markdown", md_rel)
     # Fallback to JSON-derived body.
-    return (f"{title}\n\n{json_body}".strip(), "json", None)
+    content = f"{title}\n\n{json_body}".strip()
+    return (content if len(content) >= shortest else "", "json", None)
+
+
+#: (title, body from the graph, path of a page) -> (content or "", where it came from, path of the page used)
+ContentBuilder = Callable[..., "tuple[str, str, str | None]"]
 
 
 class GraphExtractor(Protocol):
@@ -294,7 +301,7 @@ def extract_domain_behaviors(path: Path, build_content: ContentBuilder = _build_
         json_body = "\n\n".join(body_parts)
 
         content, source, md_rel = build_content(f"Behavior: {name}", json_body, _pick_path(b))
-        if len(content) < MIN_CONTENT_CHARS:
+        if not content:
             continue
 
         out.append(Chunk(
@@ -339,7 +346,7 @@ def extract_domain_skills(path: Path, build_content: ContentBuilder = _build_con
             json_body = f"{body}\n\nInbound handling:\n{inbound_txt}".strip()
 
         content, source, md_rel = build_content(f"Skill: {name}", json_body, _pick_path(s))
-        if len(content) < MIN_CONTENT_CHARS:
+        if not content:
             continue
 
         out.append(Chunk(
@@ -366,7 +373,7 @@ def extract_domain_docs(path: Path, build_content: ContentBuilder = _build_conte
         json_body = _text_from_contains(d.get("contains", []))
 
         content, source, md_rel = build_content(f"Documentation: {name}", json_body, _pick_path(d))
-        if len(content) < MIN_CONTENT_CHARS:
+        if not content:
             continue
 
         out.append(Chunk(
@@ -408,7 +415,7 @@ def _extract_knowledge(path: Path, *, id_prefix: str, build_content: ContentBuil
         content, source, md_rel = build_content(
             f"{ntype.title()}: {name}", json_body, _pick_path(node_data) or _pick_path(n)
         )
-        if len(content) < MIN_CONTENT_CHARS:
+        if not content:
             continue
 
         out.append(Chunk(
@@ -438,7 +445,7 @@ def extract_builder_skills(path: Path, build_content: ContentBuilder = _build_co
         json_body = "\n\n".join(filter(None, [desc, contains]))
 
         content, source, md_rel = build_content(f"Skill: {name}", json_body, _pick_path(s))
-        if len(content) < MIN_CONTENT_CHARS:
+        if not content:
             continue
 
         out.append(Chunk(
@@ -474,7 +481,7 @@ def extract_builder_behaviors(path: Path, build_content: ContentBuilder = _build
         ]))
 
         content, source, md_rel = build_content(f"Behavior: {name}", json_body, _pick_path(b))
-        if len(content) < MIN_CONTENT_CHARS:
+        if not content:
             continue
 
         out.append(Chunk(
@@ -516,7 +523,7 @@ def configured_extractors() -> dict[str, tuple[str, GraphExtractor]]:
     return EXTRACTORS if EXTRACTORS is not None else resolve_extractors()
 
 
-def collect_chunks(only: str | None = None, verbose: bool = False) -> list[Chunk]:
+def collect_chunks(only: str | None = None, verbose: bool = False, build_content: ContentBuilder | None = None) -> list[Chunk]:
     all_chunks: list[Chunk] = []
     for key, (fname, fn) in configured_extractors().items():
         if only and key != only:
@@ -526,7 +533,7 @@ def collect_chunks(only: str | None = None, verbose: bool = False) -> list[Chunk
             print(f"  SKIP (not found): {fname}")
             continue
         try:
-            chunks = fn(p)
+            chunks = fn(p, build_content) if build_content else fn(p)
             md_count = sum(1 for c in chunks if c.content_source == "markdown")
             print(f"  {fname:35}  {len(chunks):4} chunks  ({md_count} from .md, {len(chunks) - md_count} from JSON)")
             if verbose:
@@ -558,12 +565,14 @@ def collect_candidate_chunks(
 
     def build_content(title: str, json_body: str, source_path: str | None) -> tuple[str, str, str | None]:
         if not source_path:
-            return f"{title}\n\n{json_body}".strip(), "json", None
+            content = f"{title}\n\n{json_body}".strip()
+            return content if len(content) >= MIN_CONTENT_CHARS else "", "json", None
         path = sources.require(source_path)
         body = _strip_frontmatter(path.read_text(encoding="utf-8")).strip()
         if not body:
             raise CandidateError(f"Blank Markdown source: {source_path}")
-        return f"{title}\n\n{body}", "markdown", path.relative_to(root).as_posix()
+        content = f"{title}\n\n{body}"
+        return content if len(content) >= MIN_CONTENT_CHARS else "", "markdown", path.relative_to(root).as_posix()
 
     chunks: list[Chunk] = []
     for name, source_path in sorted(graphs.items()):
@@ -800,6 +809,7 @@ def write_report(diff: DiffReport, chunks_by_id: dict[str, Chunk], committed: bo
 # ─── CLI ──────────────────────────────────────────────────────────────────────
 
 def main() -> int:
+    use_utf8()
     _load_env()
 
     ap = argparse.ArgumentParser(description="Rebuild knowledge_embeddings from the file tree.")

@@ -70,6 +70,37 @@ def test_check_shows_an_answer_in_a_closed_thread_and_how_to_mark_it(server, cap
     assert "agentloom-team seen msg_1:7" in out
 
 
+def test_check_passes_on_what_the_server_wants_known(server, capsys):
+    server.answers["messages/check"] = {**CHECK, "notices": ["This computer's access ends on 2027-06-01."]}
+    assert team_cli.main(["check"]) == 0 and "!!! This computer's access ends on 2027-06-01." in capsys.readouterr().out
+
+
+def test_a_server_without_messages_is_not_an_error(server, monkeypatch, capsys):
+    """An owner's service built from ``team_tools`` alone has knowledge and sharing only."""
+    def urlopen(request, timeout):
+        name = json.loads(request.data)["params"]["name"]
+        return io.BytesIO(json.dumps({"error": {"code": -32602, "message": f"unknown tool {name!r}"}}).encode())
+    monkeypatch.setattr(team_cli.urllib.request, "urlopen", urlopen)
+    assert team_cli.main(["check"]) == 0 and "has no messages" in capsys.readouterr().out
+    with pytest.raises(SystemExit, match="this server has no messages/inbox"):
+        team_cli.main(["inbox"])
+
+
+@pytest.mark.parametrize("raised, says", [(urllib.error.URLError(ConnectionRefusedError(61, "Connection refused")), "Connection refused"),
+                                          (TimeoutError("The read operation timed out"), "timed out"), (OSError(), "OSError")])
+def test_an_unreachable_server_is_told_with_its_reason(server, raised, says):
+    server.answers["messages/check"] = raised
+    with pytest.raises(SystemExit, match=f"could not reach the server: .*{says}"):
+        team_cli.main(["check"])
+
+
+def test_a_server_that_is_out_of_order_is_told_as_that(server):
+    server.answers["messages/reply"] = urllib.error.HTTPError("", 502, "", None, io.BytesIO(b"<html>"))
+    with pytest.raises(SystemExit, match=r"not working right now \(HTTP 502\)\. Try again .*--idempotency-key") as stop:
+        team_cli.main(["reply", "msg_1", "--body", "done"])
+    assert "<html>" not in str(stop.value)
+
+
 def test_inbox_says_what_it_leaves_out(server, capsys):
     server.answers["messages/inbox"] = {"messages": [], "not_shown": {"other_status": {"resolved": 2}}}
     team_cli.main(["inbox"])
@@ -153,3 +184,16 @@ def test_without_settings_it_says_where_it_looked(server, tmp_path):
     (tmp_path / ".env").unlink()
     with pytest.raises(SystemExit, match="AGENTLOOM_MCP_TOKEN is not set"):
         team_cli.main(["check"])
+
+
+def test_check_says_how_to_answer_and_how_to_end(server, capsys):
+    assert "reply" not in shown_check(server, capsys, []).replace("repl(ies)", "").replace("Reply by", "")
+    waiting = [{"with": "bo-agent", "title": "Filing", "message_id": "msg_2", "last_at": "2026-01-03"}]
+    said = shown_check(server, capsys, waiting)
+    assert "agentloom-team reply MESSAGE_ID" in said and "--status resolved" in said
+
+
+def shown_check(server, capsys, waiting):
+    server.answers["messages/check"] = {**CHECK, "waiting_on_me": waiting}
+    assert team_cli.main(["check"]) == 0
+    return capsys.readouterr().out

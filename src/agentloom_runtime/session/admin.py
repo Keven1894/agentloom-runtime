@@ -63,7 +63,9 @@ def _print_new(plaintext: str, public: dict, as_json: bool) -> None:
 
 def main(argv: Optional[list[str]] = None, tokens: Optional[TokenStore] = None) -> int:
     from agentloom_runtime.config import load_env
+    from agentloom_runtime.console import use_utf8
 
+    use_utf8()
     parser = argparse.ArgumentParser(prog="agentloom-session-admin", description="Manage session service tokens.")
     sub = parser.add_subparsers(dest="area", required=True)
     tok = sub.add_parser("token").add_subparsers(dest="action", required=True)

@@ -30,6 +30,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import ModuleType
 from typing import Any, Callable, Collection, Optional
 
+from agentloom_runtime.db.dialect import out_of_order
 from agentloom_runtime.session import codec
 from agentloom_runtime.session.identity import DEFAULT_LANE, device_lane_name
 from agentloom_runtime.session.tokens import (
@@ -162,7 +163,9 @@ class SessionService:
     def _checkpoint_capabilities(self, agent_id: str, principal: Optional[Principal] = None) -> dict[str, Any]:
         try:
             ready = self.store.checkpoint_storage_ready() is True
-        except Exception:  # The capability endpoint must not disclose database connection details.
+        except Exception as exc:  # The capability endpoint must not disclose database connection details.
+            if out_of_order(exc):
+                raise
             ready = False
         uses_device = self._uses_device_lanes(agent_id)
         out: dict[str, Any] = {
@@ -241,7 +244,13 @@ class SessionService:
             status, body = HTTPStatus.BAD_REQUEST, {"ok": False, "error": {"code": "bad_arguments", "message": str(exc)}}
             detail = "bad_arguments"
         except Exception as exc:  # noqa: BLE001 - store errors travel to the client typed
-            status, body = HTTPStatus.CONFLICT, {"ok": False, "error": codec.encode_error(exc)}
+            if out_of_order(exc):  # the caller keeps its checkpoint and tries again; the reason is for who runs this
+                # Nothing of the request: nobody may have checked the token yet.
+                print(f"error: the database is out of order: {exc}", file=sys.stderr, flush=True)
+                status, body = HTTPStatus.SERVICE_UNAVAILABLE, {
+                    "ok": False, "error": {"code": "unavailable", "message": "the service cannot use its database"}}
+            else:
+                status, body = HTTPStatus.CONFLICT, {"ok": False, "error": codec.encode_error(exc)}
             detail = type(exc).__name__
         self.audit.record(
             {

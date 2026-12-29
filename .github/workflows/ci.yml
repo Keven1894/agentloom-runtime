@@ -11,7 +11,7 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        python-version: ["3.11", "3.12"]
+        python-version: ["3.11", "3.12", "3.14"]
 
     steps:
       - uses: actions/checkout@v4
@@ -26,6 +26,19 @@ jobs:
 
       - name: Run pytest
         run: python -m pytest -q
+
+  from-zero:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        ubuntu: ["24.04", "26.04"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install the team server on an empty Ubuntu ${{ matrix.ubuntu }} and use it
+        run: bash tests/from_zero/run.sh ${{ matrix.ubuntu }}
 
   oss-scan:
     runs-on: ubuntu-latest

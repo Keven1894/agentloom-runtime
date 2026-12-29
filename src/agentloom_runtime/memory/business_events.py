@@ -79,8 +79,9 @@ def run_mutation(
     """Commit a receipt, application write and lexical index event together.
 
     The adapter authorizes and locks the source through this connection on
-    every attempt, including receipt replay. The callbacks leave commit and
-    rollback to this function. A trusted adapter can supply the old request
+    every attempt, including receipt replay and the repeat after a MySQL
+    deadlock, so the callbacks have no effect outside the transaction. They leave
+    commit and rollback to this function. A trusted adapter can supply the old request
     encoding when it contains the same resource and operation inputs.
     """
     if not isinstance(mutation.actor, str) or not mutation.actor or len(mutation.actor) > 191:
@@ -97,6 +98,13 @@ def run_mutation(
     fingerprints = (_fingerprint([mutation.kind, mutation.source_id, expected, mutation.body]),)
     if legacy_body is not None:
         fingerprints += (_fingerprint(legacy_body),)
+    return dialect.retry_deadlock(lambda: _run_once(connect, mutation, event_id, fingerprints, expected, authorize, apply))
+
+
+def _run_once(
+    connect: Callable[[], Any], mutation: Mutation, event_id: str, fingerprints: tuple[str, ...], expected: int | None,
+    authorize: Callable[[Any, Mutation], None], apply: Callable[[Any, Mutation], MutationEffect],
+) -> dict[str, Any]:
     with connect() as conn:
         try:
             if dialect.of(conn) == dialect.SQLITE:

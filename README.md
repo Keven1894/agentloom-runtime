@@ -14,12 +14,12 @@ keeps its knowledge faithful to what was authored. Extracted from production
 research data lifecycle agent deployments (EnviStor); this repo ships
 framework-neutral library code only.
 
-> **Status:** v0.12.0 (December 2026). Installable modules: `db` (MySQL, or a zero-config
+> **Status:** v0.13.0 (December 2026). Installable modules: `db` (MySQL, or a zero-config
 > local SQLite store), `session` (Layer 0 working-session memory, its service, and
 > `migrate-store`), `hostrules`, `execution` (effect gating), `memory`, `retrieval`
 > (federated and deep retrieval across an instance's stores), `service` (authenticated
 > callers, tool policy, MCP over HTTP), `workflow` (code decides, models of different vendors
-> judge), `kg`, `fair`, `quality`, plus the migrations for both stores. See [CHANGELOG.md](CHANGELOG.md).
+> judge), `teamserver` (a team's server on an empty Ubuntu machine, `agentloom-team-server`), `kg`, `fair`, `quality`, plus the migrations for both stores. See [CHANGELOG.md](CHANGELOG.md).
 
 ## Quickstart
 
@@ -48,6 +48,8 @@ Or with Make: `make install && make test`
      transcript archive and search need one of the two options below, which also
      give you the same memory on every machine (`agentloom-session migrate-store
      --to mysql://...` moves the local history there later);
+   - **a team server** ([set one up](docs/service/team-server.md)): the member's computer is registered with an
+     emailed code, which writes the settings below for you;
    - **a team session service** (no database credentials on your machine):
      `AGENTLOOM_SESSION_URL=https://...` and your personal
      `AGENTLOOM_SESSION_TOKEN=...` from whoever runs the service;
@@ -155,6 +157,8 @@ One command, and it exits non-zero if anything is actually broken. It reports
 the imported package path, which `.env` was used, the database target (never the
 password), connectivity, migration state, the resolved identity, whether
 embeddings really work, and which hosts' transcripts are visible from here.
+With a session service it asks the service, as this computer, instead of looking
+for a database.
 
 Those are the checks worth automating because each one has a failure mode that
 does not announce itself:
@@ -401,7 +405,7 @@ Four roles across the AgentLoom family — split by *what they are* and by *agen
 |------|------|-----------------|-----------------|
 | [**co-agenticOS**](https://github.com/Keven1894/co-agenticOS) | Governance **spec** — culture, five governance principles every field inherits, and per-field domain packs | sets the rules | [v1.2.0](https://github.com/Keven1894/co-agenticOS/releases/tag/v1.2.0) |
 | [**AgentLoom**](https://github.com/Keven1894/AgentLoom) | Build **framework** — knowledge-graph governance, validators, propose-review-accept, the skill contract (`agentloom-skills`), a general skill set, and the specification of the execution mechanisms that enforce the principles | **authoring time** (build & govern the agent) | [v3.10.0](https://github.com/Keven1894/AgentLoom/releases/tag/v3.10.0) |
-| **AgentLoom Runtime** (this repo) | Runtime **library** — four-tier memory including cross-machine working-session memory, federated and deep retrieval, file→DB sync, effect gating, and authenticated callers | **run time** (the deployed agent remembers, retrieves and acts within its boundaries) | [v0.12.0](https://github.com/Keven1894/agentloom-runtime/releases/tag/v0.12.0) |
+| **AgentLoom Runtime** (this repo) | Runtime **library** — four-tier memory including cross-machine working-session memory, federated and deep retrieval, file→DB sync, effect gating, and authenticated callers | **run time** (the deployed agent remembers, retrieves and acts within its boundaries) | [v0.13.0](https://github.com/Keven1894/agentloom-runtime/releases/tag/v0.13.0) |
 | [**agentloom-reference-instance**](https://github.com/Keven1894/agentloom-reference-instance) | A minimal, working **instance** made by `agentloom init`, with a 15-minute quick start that CI runs on three operating systems | start here: from clone to the first checkpoint | — |
 | [**ucgis-agentloom-2026-workshop**](https://github.com/Keven1894/ucgis-agentloom-2026-workshop) | A frozen teaching **instance** — a worked, forkable example from the UCGIS 2026 workshop | a snapshot of an earlier release | — |
 

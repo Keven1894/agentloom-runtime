@@ -73,7 +73,8 @@ DEFAULT_RULES: list[tuple[str, str, str, str]] = [
     ("private-ip-172", BLOCK, r"\b172\.(1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}\b",
      "Private 172.16.0.0/12 IP address"),
     # --- People ----------------------------------------------------------------
-    ("email", BLOCK, r"\b[\w.+-]+@[\w-]+\.[\w.-]+\b", "Email address"),
+    # example.com and its siblings are reserved for examples (RFC 2606); nobody has an address there.
+    ("email", BLOCK, r"\b[\w.+-]+@(?!(?:[\w-]+\.)*example\.(?:com|net|org)\b(?![\w-]|\.\w))[\w-]+\.[\w.-]+\b", "Email address"),
     # --- Local filesystem paths ---------------------------------------------
     ("win-drive-path", BLOCK, r"[A-Za-z]:\\\\?(?:projects|Users|__gann__)",
      "Windows local filesystem path"),

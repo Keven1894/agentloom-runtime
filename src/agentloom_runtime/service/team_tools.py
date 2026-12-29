@@ -22,6 +22,7 @@ items, ``kg/share`` and ``kg/share_report`` give way to these, and each works on
 ``space/assign``          write     kg:sync     share own items with a person, a group or the company, or
                                                 make them private (a grant is previewed first)
 ``space/list``            read      kg:read     my groups, what I share, what is shared with me
+``kg/read``               read      kg:read     the whole text of an item of mine, or of one shared with me
 ``space/audit``           read      kg:read     my changes and refusals
 ========================  ========  ==========  =========================================================
 
@@ -37,7 +38,8 @@ from contextlib import nullcontext
 from typing import Any, Callable, Optional
 
 from agentloom_runtime.kg import spaces as sharing
-from agentloom_runtime.kg import team
+from agentloom_runtime.kg import team, words
+from agentloom_runtime.memory.chunking import CLIPPED
 from agentloom_runtime.memory.release_reader import owner_release_request, release_rows, released_query_vector
 from agentloom_runtime.memory.release_store import ReleaseStore
 from agentloom_runtime.service.auth import Principal
@@ -141,10 +143,18 @@ def team_tools(
             if pinned is not None and pinned.manifest() is None:
                 hits = [hit for hit in hits if hit["store"] not in ("l1.kg", "l1.plan")]
         limit = _bounded(args.get("max_content_chars"), 800, 0, 4000)
-        results = [{"instance_id": h["instance_id"], "store": h["store"], "id": h.get("id"),
-                    "node_id": h.get("node_id"), "node_type": h.get("node_type"), "topic": h.get("topic"),
-                    "score": h.get("score"), "excerpt": (h.get("content") or "")[:limit],
-                    **({"audience": h["audience"]} if "audience" in h else {})} for h in hits]
+        results = []
+        for h in hits:
+            text = h.get("content") or ""
+            if h["store"] == "l1.team":  # without the heading, which says what ``topic`` says
+                heading, _, body = text.partition("\n\n")
+                text = body if body.strip() else heading
+            results.append({"instance_id": h["instance_id"], "store": h["store"], "id": h.get("id"),
+                            "node_id": h.get("node_id"), "node_type": h.get("node_type"), "topic": h.get("topic"),
+                            "score": h.get("score"), "excerpt": words.excerpt(query, text, limit),
+                            # ``parts`` is not known for the owner's knowledge: then nobody may think that this is all
+                            **({"kind": h["kind"], "whole": h.get("parts") == 1 and len(text) <= limit,
+                                "audience": h["audience"]} if spaces is not None else {})})
         return {"success": True, "view": "owner" if owner else "partner", "result_count": len(results),
                 "results": results}
 
@@ -232,6 +242,58 @@ def team_tools(
         rows = with_conn(lambda conn: conn.execute("SELECT node_id, topic FROM knowledge_embeddings").fetchall())
         return {r["node_id"]: r["topic"] or "" for r in rows if r["node_id"]}
 
+    def item_of(owner: str, kind: str, item: str) -> Optional[dict[str, Any]]:
+        """An item with its whole text, from the store its owner's items are in."""
+        if owner != settings.owner_instance:
+            return with_conn(lambda conn: team.read_item(conn, owner, item, longest=settings.max_content_chars)
+                             ) if kind == sharing.KG_NODE else None
+        title = "topic"
+        if owner_release_store is not None:
+            layer, key, title = (("plans", "path", "title") if kind == sharing.PLAN_DOC else ("knowledge", "node_id", "topic"))
+            with owner_release_request(owner_release_store, owner) as pinned:
+                rows = [r.payload for r in pinned.rows(layer) if r.payload.get(key) == item]  # in the order of their ids
+                if pinned.manifest() is None:
+                    return None
+        elif kind == sharing.KG_NODE:
+            rows = [r for r in with_conn(lambda conn: conn.execute(
+                "SELECT node_id, node_type, topic, content FROM knowledge_embeddings WHERE node_id = ? ORDER BY id",
+                [item]).fetchall()) if r["node_id"] == item]  # to MySQL "Plan" and "plan" are one name
+        else:
+            return None
+        if not rows:
+            return None
+        first, parts = dict(rows[0]), [str(r["content"] or "").partition("\n\n") for r in rows]
+        return {"node_type": first.get("node_type") or "plan", "topic": first.get(title),
+                "text": "\n\n".join(body or heading for heading, _, body in parts),
+                "truncated": parts[-1][2].endswith(CLIPPED)}
+
+    def read(args: dict, me: str) -> dict:
+        """The caller's own item comes first; the same answer for an item that is not there and one that is not shared."""
+        item, kind, wanted = (str(args.get(k) or "").strip() for k in ("item", "kind", "from"))
+        kind = kind or sharing.KG_NODE
+        visible = spaces.visible_to(me)
+        found = {}
+        for owner in [me, *sorted(o for o, k, i in visible if (k, i) == (kind, item))]:
+            if wanted and owner != wanted:
+                continue
+            if owner == settings.owner_instance != me and kind == sharing.KG_NODE and team.shares_above_ceiling(
+                    [item], settings.partner_ceiling):
+                continue
+            got = item_of(owner, kind, item)
+            if got is not None:
+                found[owner] = got
+                if owner == me:
+                    break
+        if not found:
+            raise sharing.SharingRefused("not_found", f"no item {item!r} of yours, and none that is shared with you"
+                                         + (f" by {wanted}" if wanted else ""))
+        if len(found) > 1:
+            raise sharing.SharingRefused("several", f"{', '.join(found)} each share an item {item!r} with you; say whose you want")
+        (owner, got), = found.items()
+        mine = spaces.audiences_of(me) if owner == me else visible
+        return {"instance_id": owner, "kind": kind, "item_id": item, **got,
+                "audience": list(mine.get((owner, kind, item), ())) or ["private"]}
+
     def refusable(fn: Callable[[dict, str], dict]) -> Callable[[dict, Principal], dict]:
         def handler(args: dict, principal: Principal) -> dict:
             try:
@@ -304,6 +366,12 @@ def team_tools(
             Tool("space/list", refusable(lambda a, me: spaces.overview(me)), "read", per_person=True, scopes={SCOPE_READ},
                  input_schema=schema(), description="Your groups, what you share with whom, and what is shared with you. "
                                                     "An item of yours that is not listed is private."),
+            Tool("kg/read", refusable(read), "read", per_person=True, scopes={SCOPE_READ},
+                 input_schema=schema(("item",), item=text, kind={"type": "string", "enum": list(sharing.KINDS),
+                                                                 "default": sharing.KG_NODE}, **{"from": text}),
+                 description="The whole text of one item: your own, or one that is shared with you. Of a search result that "
+                             "is not whole: item is its node_id, kind its kind, from its instance_id. truncated: the "
+                             "store itself holds only the beginning."),
             Tool("space/audit", refusable(lambda a, me: {"entries": spaces.audit(me, limit=_bounded(a.get("limit"), 50, 1, 500))}),
                  "read", per_person=True, scopes={SCOPE_READ}, input_schema=schema(limit={"type": "integer", "default": 50}),
                  description="Your sharing changes and refusals, newest first."),

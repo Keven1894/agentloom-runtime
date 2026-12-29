@@ -225,10 +225,12 @@ class MySQLConnectionAdapter:
         self._conn.commit()
 
     def rollback(self) -> None:
-        self._conn.rollback()
+        if self._conn.open:  # else the server has ended it, and the error that says so is on its way to the caller
+            self._conn.rollback()
 
     def close(self) -> None:
-        self._conn.close()
+        if self._conn.open:
+            self._conn.close()
 
     def __enter__(self) -> "MySQLConnectionAdapter":
         return self

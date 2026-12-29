@@ -8,6 +8,7 @@ import sys
 from pathlib import Path
 from typing import Optional
 
+from agentloom_runtime.console import use_utf8
 from agentloom_runtime.hostrules.emit import DEFAULT_MANIFEST, load_manifest, render, status, sync
 
 
@@ -81,6 +82,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Optional[list[str]] = None) -> int:
+    use_utf8()
     args = build_parser().parse_args(argv)
     return int(args.func(args))
 

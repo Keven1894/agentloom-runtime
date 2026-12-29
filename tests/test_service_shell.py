@@ -336,6 +336,25 @@ def test_http_token_as_an_argument_is_removed_before_the_tool_runs(http_service)
     assert body["result"]["isError"] is False and sample.notes["alice"][-1] == "by arg"
 
 
+def test_http_a_large_request_is_read_only_from_a_known_caller(http_service, monkeypatch):
+    from agentloom_runtime.service import mcp_http
+
+    url, svc, store, *_ = http_service
+    monkeypatch.setattr(mcp_http, "MAX_BODY", 1000)
+    monkeypatch.setattr(mcp_http, "MAX_BODY_KNOWN_CALLER", 3000)
+    alice, _ = store.issue("alice", "worker", AUD)
+    ping = {"jsonrpc": "2.0", "id": 1, "method": "ping", "params": {"text": "x" * 1500}}
+    assert [post(url, ping, bearer)[0] for bearer in (alice, None, "als_nobody_nothing")] == [200, 413, 401]
+    assert post(url, {**ping, "params": {"text": "x" * 4000}}, alice)[0] == 413
+
+    def gone(token_id):
+        raise ConnectionError("the database is restarting")
+
+    monkeypatch.setattr(store, "get", gone)
+    assert post(url, ping, alice)[0] == 500, "an answer, not a closed connection"
+    assert post(url, ["not", "an", "object"])[0] == 500
+
+
 def test_http_invalid_token_is_401_without_a_reason(http_service):
     url, _, _, audit, _ = http_service
     status, headers, body = post(url, {"jsonrpc": "2.0", "id": 9, "method": "tools/call",

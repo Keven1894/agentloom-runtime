@@ -20,7 +20,7 @@ from threading import Barrier
 
 import pytest
 
-from agentloom_runtime.db import connect, migrate
+from agentloom_runtime.db import connect, dialect, migrate
 from agentloom_runtime.memory import index_events
 from agentloom_runtime.session import store
 from agentloom_runtime.session.identity import HostContext
@@ -70,6 +70,25 @@ def backend(request, tmp_path, monkeypatch):
 
 def _open(lane="default", host=HOST_A, **kw):
     return store.open_session(A, OP, WS, host=host, lane=lane, **kw)
+
+
+@pytest.mark.skipif(not MYSQL_URL, reason="only a server can end a connection")
+@pytest.mark.parametrize("backend", ["mysql"], indirect=True)
+def test_a_connection_that_the_server_ends_is_reported_as_that(backend, monkeypatch):
+    """Rolling back on such a connection raised an error of its own, which hid the cause."""
+    session, _ = _open()
+    latest = store._latest_checkpoint
+
+    def ended(conn, *args):
+        me = conn.execute("SELECT CONNECTION_ID() AS id").fetchone()["id"]
+        with connect() as other:
+            other.execute(f"KILL {int(me)}")
+        return latest(conn, *args)
+
+    monkeypatch.setattr(store, "_latest_checkpoint", ended)
+    with pytest.raises(Exception, match="Lost connection|gone away") as caught:
+        store.checkpoint(session.session_id, next_action="written while the database restarts")
+    assert dialect.out_of_order(caught.value)
 
 
 @pytest.mark.skipif(not MYSQL_URL, reason="transcript archive needs disposable MySQL")

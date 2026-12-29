@@ -1,5 +1,89 @@
 # Changelog
 
+## 0.13.0 — 2026-12-28
+
+### Added
+- **`agentloom-team-server`: a team's server on an empty Ubuntu machine** (24.04 or 26.04), new package `agentloom_runtime.teamserver`,
+  new extra `server`. One settings file (`team.toml`) names the team, the domain, the mailbox and the members; `install` adds
+  MySQL and Caddy, creates the database, starts the tool service, the session service and the web page behind HTTPS, and
+  schedules backups and an hourly check that mails the contact when something needs attention; a slip in `team.toml` stops
+  neither them nor the running services. Run it again and it changes only what differs. It waits for the public certificate,
+  and for a new machine that is still installing its own updates. `check` lists what works and what does not;
+  `upgrade VERSION` backs up first and goes back if the new version does not answer; `member add | invite | remove | revoke`,
+  `backup | restore-test | restore`, `reindex`. Details: `docs/service/team-server.md`; the guide for people is in the
+  AgentLoom manual. Every change of this repository is tried by installing it on an empty machine (`tests/from_zero`).
+- **Members register their own computers** (`device/enroll_start`, `enroll_finish`, `list`, `revoke`): a code goes to their
+  email address, and each computer gets its own tokens. The answer is the same for a name that does not exist. A member is
+  told about each new computer, and two weeks before its access ends.
+- **The server half of `agentloom-team`**: `messages/check`, `mark_seen`, `inbox`, `send`, `reply` and `directory/list`. 0.12
+  had only the command.
+- **A web page for the phone**: sign in with an emailed code; search, where your work stopped, messages, sharing, computers.
+  No script, nothing loaded from elsewhere.
+- `session.store.stopping_points`, `session_progress`: an agent's own lines of work and what was saved in each, for a page that
+  shows them. The page shows each member their own only.
+- **Search by words** (`embedding_model = "keywords"`, `kg.words`): a team store that needs no provider and sends no text out.
+  A question is cut into words in any script, and rare words count for more. `kg.team.reindex` changes between words and an
+  embedding model; until it has run, `search_team` with `spaces` goes on by words instead of finding nothing.
+- **`kg/read`: one item with its whole text**, the caller's own or one that is shared with the caller, on services with
+  `spaces`. `kg/search` returns excerpts, so there was no way to read what a colleague shares. An item that is not shared
+  gets the same answer as one that does not exist. The phone page shows items the same way, by title.
+- Migrations `031_team_server.sql` and `0009_team_server.sql`, group `server`.
+- `service.mcp_http.client_address`: the caller's address behind a proxy on the same machine.
+- `db.dialect.retry_deadlock`: run a transaction again when MySQL ended it to break a deadlock.
+
+### Changed
+- **`agentloom-session resume` in an empty lane names the lanes where the same person worked in this repository**, with the
+  next action of the newest and the command that continues it. With one lane per computer, a new computer used to say "No
+  previous session found". The MCP tool `session_get_checkpoint` does the same. `--json` still prints `null`. Work saved
+  under another operator is found too when nobody named one here and this computer's login name was taken instead.
+- `resume` in a computer's own lane says when the person worked on another computer later, and how to continue that.
+- **`resume` tells what this computer did before it was registered with a session service**: the last checkpoint in its own
+  SQLite file, until the service has one. The service does not know that work, and the operator's name usually changes with
+  the registration, so it could not be found any more.
+- `kg/search` names an item once, by its best part, and its excerpt starts where the question's words are instead of always at
+  the beginning. With `spaces` each hit has `kind`, and `whole` when the excerpt is certainly all of the item.
+- A `kg/sync` may be 32 MB instead of 4: it carries everything an instance knows. `service.mcp_http` reads more than 4 MB only
+  from a caller whose token is valid.
+- `search_team` embeds the question with the team's own `embedding_model`, the one its rows were embedded with, instead of
+  the process's `EMBEDDING_MODEL`. A deployment where both are the same sees no difference.
+- `Spaces.overview` names the group's id (`audience_id`) with each share: two groups may have one name.
+- **While the session service is away, a command that was to change something fails** (`open`, `park`, `close`, `title`,
+  `alias`, `archive`, `spool flush` and the maintenance commands, exit 1). They warned and exited 0, although nothing had
+  happened. Commands that only read still warn and exit 0, and `checkpoint` still keeps the checkpoint.
+- `agentloom-team` and `agentloom-session` say what to do when a computer's access was stopped or is over.
+- `agentloom-team check` prints the server's notices, such as that this computer's access ends soon, and how to answer and to
+  end a conversation that waits for you. On a server without messages it says so and succeeds.
+
+### Fixed
+- **Windows: all commands and the session MCP server read and write UTF-8 through pipes.** They used the encoding of the
+  country, and assistants and editors talk to them through pipes: when a checkpoint held one character outside it, such as
+  `→` or Chinese, `agentloom-session resume` ended with an error and the MCP server gave no answer. A terminal keeps its own
+  encoding and shows `?` for what it does not have. What Git prints (branch and file names) is read as UTF-8 too. So a folder without a remote whose name is not plain
+  ASCII gets another key there. Work saved before is under the old one, which `resume` printed as `workspace:`; pass it with
+  `--workspace` to see that work. Commands that the runtime prints say `py -3` there, not `python3`.
+- `agentloom-team` says why it cannot reach the server; it named only the kind of error. When the server is out of order it
+  says that, instead of printing the server's page.
+- **`agentloom-session doctor` on a computer that uses a session service asks the service.** It looked for a database, which
+  such a computer does not have, and called that the cause. It is the command that rule files name for a `resume` that fails.
+- **A checkpoint is kept on the computer in every kind of outage.** Only a refused connection counted. When the session
+  service was stopped behind its web server (`502`), when its database was, or when another page answered in its place, the
+  checkpoint was lost, and the caller saw `error: error` or how the service connects to its database. The service now answers
+  `503`, with the reason in its own log only, and the client takes every `5xx` as an outage. A mistyped address or token is an
+  error that says so.
+- An error on a MySQL connection that the server ended names its cause. Rolling back raised an empty `InterfaceError` instead.
+- **A partner's pages arrive whole.** `collect_partner_chunks` sent the first 6,000 characters of a page and dropped the rest
+  without a word, and for a page of fewer than 30 characters (a full sentence in Chinese) it sent the node's description
+  instead. Now a long page goes in parts that share its `node_id` and are the page again when they are joined
+  (`memory.chunking.split_exact`), and a short one as it is. A node named by its `title`, as AgentLoom writes them, is also
+  shown by it, not by its id. The next `agentloom kg sync` rewrites these rows. The owner's own store (`kg.sync.rebuild`) is
+  built as before.
+- `collect_partner_chunks` refuses text that looks like a credential, so it is not sent at all. The service checks as before,
+  now also across the cuts of a long page.
+- **Two people who write at the same moment no longer get "Deadlock found".** `run_mutation` (messages, tasks) and `Spaces`
+  (shares, groups) repeat the transaction, as MySQL asks callers to.
+- The release scanner exempts reserved example addresses (`example.com`, `.net`, `.org`) by themselves, not the whole line
+  they stand on.
+
 ## 0.12.0 — 2026-12-26
 
 ### Added
