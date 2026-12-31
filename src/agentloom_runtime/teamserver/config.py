@@ -158,10 +158,12 @@ def parse(text: str) -> TeamConfig:
         raise ConfigError(f"[team] id {team['id']!r} is also a member's id; the team needs one of its own")
     if team["contact"] not in {m.id for m in members}:
         raise ConfigError(f"[team] contact {team['contact']!r} must be the id of a member")
+    zone = team.get("timezone", "America/New_York")
     try:
-        ZoneInfo(team.get("timezone", "America/New_York"))
+        ZoneInfo(zone)
     except Exception:  # noqa: BLE001 - several error types, one meaning
-        raise ConfigError(f"[team] timezone {team['timezone']!r} is not a zone name such as America/New_York") from None
+        raise ConfigError(f"[team] timezone {zone!r} is not a zone name such as America/New_York, or this machine has no "
+                          "time zones (the package tzdata)") from None
     if server.get("tls", "auto") not in ("auto", "internal"):
         raise ConfigError("[server] tls must be \"auto\" or \"internal\"")
     if not 1 <= server.get("device_days", 180) <= 730:

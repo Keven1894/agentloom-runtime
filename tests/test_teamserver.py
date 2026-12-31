@@ -154,6 +154,15 @@ def test_a_mistake_in_the_settings_is_named(old, new, says):
         parse(TOML.replace(old, new, 1))
 
 
+def test_a_machine_without_time_zones_is_named_not_a_crash(monkeypatch):
+    def none(name):
+        raise ModuleNotFoundError("No module named 'tzdata'")
+
+    monkeypatch.setattr(settings, "ZoneInfo", none)
+    with pytest.raises(ConfigError, match="tzdata"):
+        parse(TOML)
+
+
 def test_members_are_added_and_removed_without_touching_the_rest():
     added = settings.with_member(TOML, Member("dee", 'Dee "D" Example', "dee@example.com"))
     assert parse(added).member("dee").name == 'Dee "D" Example'

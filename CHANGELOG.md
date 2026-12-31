@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.13.0 — 2026-12-28
+## 0.13.0 — 2026-12-30
 
 ### Added
 - **`agentloom-team-server`: a team's server on an empty Ubuntu machine** (24.04 or 26.04), new package `agentloom_runtime.teamserver`,

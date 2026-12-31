@@ -15,7 +15,7 @@ abstract: >
   governance framework. Extracted from research data lifecycle management practice
   at an academic library; public releases are framework-neutral library code only.
 version: "0.13.0"
-date-released: 2026-12-28
+date-released: 2026-12-30
 doi: 10.5281/zenodo.24918805
 license: MIT
 repository-code: "https://github.com/Keven1894/agentloom-runtime"
