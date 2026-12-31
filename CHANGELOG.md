@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+- **`agentloom-team notify` and `reply` take two texts and send both a message and an email.** `--context` is the complete
+  hand-off for the teammate's agent, `--summary` the short email for the teammate; one missing, both the same, or a summary
+  over 2,000 characters is refused. `notify` used to mail first and send one text to both, so a failure left an email without a
+  message; `reply` and `send` never mailed. Now the message comes first, and the email carries its id. `send` is another name
+  of `notify`, `--body` of `--context`. `--email-message-id` and `--idempotency-key` are gone: the same command again does not
+  send twice.
+- **To do for a team whose computers have no mail account:** set `AGENTLOOM_TEAM_EMAIL=off`, or `send` and `reply` refuse.
+
+### Added
+- When the email fails, a note `[email not sent]` under the message tells the other side; `agentloom-team resend` sends it later,
+  and `check` reminds the sender.
+
 ## 0.13.0 — 2026-12-30
 
 ### Added

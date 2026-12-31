@@ -7,6 +7,7 @@ database.
 from __future__ import annotations
 
 import html
+import io
 import json
 import os
 import re
@@ -354,6 +355,61 @@ def test_a_message_is_new_until_seen_and_an_answer_that_closes_the_thread_is_not
     for tool, args in (("messages/reply", {"message_id": sent["message_id"], "body": "hi"}),
                        ("messages/mark_seen", {"seen_keys": [f"{sent['message_id']}:0"]})):
         assert rpc(acme, tool, args, cai)["isError"]
+
+
+def test_the_command_against_this_server(acme, monkeypatch, tmp_path, capsys):
+    """``agentloom-team`` on two computers and the real tools; only the mail server is invented."""
+    from agentloom_runtime.service import team_cli
+
+    tokens, mails, broken = {who: register(acme, who) for who in ("ana", "ben")}, [], []
+
+    def urlopen(request, timeout):
+        sent = json.loads(request.data)
+        if sent["params"]["name"] in broken:
+            raise urllib.error.URLError("down")
+        return io.BytesIO(json.dumps(acme.service.handle(sent, request.headers["Authorization"].split()[1])).encode())
+
+    def send_mail(self, to, subject, text, message_id):
+        if "mail" in broken:
+            raise OSError("no network")
+        mails.append((to, subject, text))
+
+    monkeypatch.setattr(team_cli.urllib.request, "urlopen", urlopen)
+    monkeypatch.setattr(team_cli.Client, "send_mail", send_mail)
+    monkeypatch.setenv("AGENTLOOM_TEAM_OUTBOX", str(tmp_path / "outbox"))
+    monkeypatch.setenv("AGENTLOOM_ENV_FILE", os.devnull)
+    for name, value in (("AGENTLOOM_MCP_URL", "https://team.example.com"), ("EMAIL_ACCOUNT", "robot@example.com"),
+                        ("EMAIL_APP_PASSWORD", "placeholder")):
+        monkeypatch.setenv(name, value)
+
+    def run(who, *argv, fails=False):
+        monkeypatch.setenv("AGENTLOOM_MCP_TOKEN", tokens[who])
+        if fails:
+            with pytest.raises(SystemExit):
+                team_cli.main(list(argv))
+        else:
+            team_cli.main(list(argv))
+        return capsys.readouterr().out
+
+    notify = ("notify", "--to", "ben", "--title", "Friday", "--context", "Shift 8 to 12, gate code in item 4.", "--summary", "Can you cover Friday?")
+    broken.append("messages/send")
+    run("ana", *notify, fails=True)
+    assert mails == [] and "0 new message(s)" in run("ben", "check")  # neither half
+    broken[:] = ["mail"]
+    run("ana", *notify, fails=True)
+    got = run("ben", "check")
+    assert "Shift 8 to 12" in got and "[email not sent] Ben Example" in got and mails == []
+    broken.clear()
+    run("ana", "resend")
+    run("ana", *notify)
+    got = run("ben", "check")
+    assert len(mails) == 1 and got.count("Shift 8 to 12") == 1 and got.count("[email sent]") == 1
+    mid = re.search(r"^(msg_\w+)$", mails[0][2], re.M).group(1)
+    assert mails[0][0].lower() == "ben@example.com" and mid in got  # the email leads to the message
+    run("ben", "reply", mid, "--status", "resolved", "--context", "Yes; I have the code.", "--summary", "Yes, I can.")
+    assert mails[1][:2] == ("ana@example.com", "Re: Friday") and mails[1][2].startswith("Yes, I can.")
+    got = run("ana", "check")
+    assert "Yes; I have the code." in got and "status=resolved" in got and "0 waiting on you, 0 waiting on them" in got
 
 
 def test_a_repeated_send_is_one_message_and_a_credential_is_refused(acme):

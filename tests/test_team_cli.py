@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+import smtplib
 import urllib.error
 
 import pytest
@@ -18,14 +19,17 @@ CHECK = {
              "body": "", "replies": [{"author": "bo-agent", "created_at": "2026-01-02", "body": "done"}], "seen_key": "msg_1:7"}],
     "new_not_shown": 0, "waiting_on_me": [], "waiting_on_them": [],
 }
+TEXTS = ["--context", "Read docs/plan.md, steps 1 to 4; step 3 is yours.", "--summary", "Please read the plan."]
+NOTIFY = ["notify", "--to", "Bo", "--title", "Plan", *TEXTS]
 
 
 @pytest.fixture
 def server(monkeypatch, tmp_path):
     """Answers by tool name; ``calls`` keeps the exact arguments; ``mails`` what went out."""
     for name in (*team_cli.MAIL_KEYS, "AGENTLOOM_ROOT", "AGENTLOOM_ENV_FILE", "EMAIL_ENV_FILE", "AGENTLOOM_MCP_URL",
-                 "AGENTLOOM_MCP_TOKEN"):
+                 "AGENTLOOM_MCP_TOKEN", "AGENTLOOM_TEAM_EMAIL"):
         monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("AGENTLOOM_TEAM_OUTBOX", str(tmp_path / "outbox"))
     (tmp_path / ".agentloom").mkdir()
     (tmp_path / ".agentloom/instance.json").write_text("{}")
     (tmp_path / ".env").write_text("AGENTLOOM_MCP_URL=https://team.example.com\nAGENTLOOM_MCP_TOKEN=placeholder\n"
@@ -33,9 +37,15 @@ def server(monkeypatch, tmp_path):
     monkeypatch.chdir(tmp_path)
 
     class Server:
-        answers, calls, mails = {"directory/list": {"directory": PEOPLE}, "messages/check": CHECK}, [], []
+        answers, calls, mails = {
+            "directory/list": {"caller": "ada-agent", "directory": PEOPLE}, "messages/check": CHECK,
+            "messages/inbox": {"agent": "ada-agent", "messages": [
+                {"message_id": "msg_1", "from_agent": "bo-agent", "to_agent": "ada-agent", "title": "Filing"}]},
+            "messages/send": {"ok": True, "message_id": "msg_9"}, "messages/reply": {"ok": True, "message_id": "msg_1"}}, [], []
+        mail_fails = None
 
     Server.calls, Server.mails, Server.answers = [], [], dict(Server.answers)
+    Server.wrote = staticmethod(lambda: [c for c in Server.calls if c[0] in ("messages/send", "messages/reply")])
 
     def urlopen(request, timeout):
         sent = json.loads(request.data)["params"]
@@ -55,6 +65,8 @@ def server(monkeypatch, tmp_path):
         def starttls(self, context): pass
         def login(self, user, password): pass
         def send_message(self, msg):
+            if Server.mail_fails:
+                raise Server.mail_fails
             Server.mails.append(msg)
             return {}
 
@@ -96,8 +108,8 @@ def test_an_unreachable_server_is_told_with_its_reason(server, raised, says):
 
 def test_a_server_that_is_out_of_order_is_told_as_that(server):
     server.answers["messages/reply"] = urllib.error.HTTPError("", 502, "", None, io.BytesIO(b"<html>"))
-    with pytest.raises(SystemExit, match=r"not working right now \(HTTP 502\)\. Try again .*--idempotency-key") as stop:
-        team_cli.main(["reply", "msg_1", "--body", "done"])
+    with pytest.raises(SystemExit, match=r"not working right now \(HTTP 502\)\. Try again .*same command again") as stop:
+        team_cli.main(["reply", "msg_1", *TEXTS])
     assert "<html>" not in str(stop.value)
 
 
@@ -107,48 +119,183 @@ def test_inbox_says_what_it_leaves_out(server, capsys):
     assert "NOT SHOWN" in capsys.readouterr().out
 
 
-def test_notify_mails_the_person_then_writes_the_same_text_to_the_agent(server, capsys):
-    server.answers["messages/send"] = {"ok": True, "message_id": "msg_9"}
-    team_cli.main(["notify", "--to", "Bo", "--title", "Plan", "--body", "Read it."])
-    (mail,) = server.mails
-    tool, args = server.calls[-1]
-    assert mail["To"] == "bo@example.com" and mail.get_content().strip() == args["body"] == "Read it."
-    assert tool == "messages/send" and args["to"] == "bo-agent" and args["email_message_id"] == mail["Message-ID"]
-    assert "msg_9" in capsys.readouterr().out
+@pytest.mark.parametrize("command", [NOTIFY, ["send", *NOTIFY[1:]], ["reply", "msg_1", *TEXTS]], ids=["notify", "send", "reply"])
+def test_the_agent_gets_the_hand_off_and_the_person_the_summary(server, monkeypatch, capsys, command):
+    order = []
+    original = team_cli.Client.send_mail
+    monkeypatch.setattr(team_cli.Client, "send_mail", lambda *a: (order.append(len(server.wrote())), original(*a))[1])
+    team_cli.main(command)
+    ((tool, args),), (mail,) = server.wrote(), server.mails
+    assert order == [1]  # the message was written before the email went out
+    assert args["body"] == TEXTS[1] and TEXTS[1] not in mail.get_content()
+    assert mail["To"] == "bo@example.com" and mail.get_content().startswith("Please read the plan.\n")
+    thread = "msg_1" if command[0] == "reply" else "msg_9"
+    assert f"\n{thread}\n" in mail.get_content() and "ask your agent to reply" in mail.get_content()
+    assert "Ada Example" in mail.get_content() and thread in capsys.readouterr().out
+    if command[0] == "reply":
+        assert mail["Subject"] == "Re: Filing" and tool == "messages/reply"
+    else:
+        assert mail["Subject"] == "Plan" and args["to"] == "bo-agent" and args["email_message_id"] == mail["Message-ID"]
 
 
-def test_a_half_done_notice_is_reported_and_does_not_mail_twice(server, capsys):
-    server.answers["messages/send"] = urllib.error.URLError("down")
-    with pytest.raises(SystemExit) as stop:
-        team_cli.main(["notify", "--to", "bo", "--body", "Read it."])
+@pytest.mark.parametrize("start", [["notify", "--to", "bo"], ["send", "--to", "bo"], ["reply", "msg_1"]], ids=["notify", "send", "reply"])
+@pytest.mark.parametrize("texts, says", [
+    (["--summary", "Short."], "--context is missing"), (["--context", "Long."], "--summary is missing"),
+    (["--body", "Only one text."], "--summary is missing"), (["--context", "Long.", "--summary", "  "], "--summary is missing"),
+    (["--context", "Same.", "--summary", "Same. "], "same text"), (["--context", "Long.", "--summary", "x" * 2001], "2001 characters"),
+    (["--context", "als_" + "0" * 20, "--summary", "Short."], "access token"),
+    (["--context", "Long.", "--summary", "als_" + "0" * 20], "access token")])
+def test_without_two_good_texts_nothing_is_sent(server, start, texts, says):
+    with pytest.raises(SystemExit, match=says):
+        team_cli.main([*start, *texts])
+    assert server.calls == [] and server.mails == []
+
+
+def test_the_texts_can_come_from_files(server, tmp_path):
+    (tmp_path / "c.md").write_text("The whole thing: für Bo", encoding="utf-8")
+    (tmp_path / "s.md").write_text("Kurz: grün", encoding="utf-8")
+    team_cli.main(["notify", "--to", "bo", "--context-file", "c.md", "--summary-file", "s.md"])
+    assert server.wrote()[0][1]["body"] == "The whole thing: für Bo" and server.mails[0].get_content().startswith("Kurz: grün")
+    for bad, says in ((["--context", "x", "--context-file", "c.md"], "not both"), (["--context-file", "none.md"], "cannot read none.md")):
+        with pytest.raises(SystemExit, match=says):
+            team_cli.main(["notify", "--to", "bo", "--summary", "y", *bad])
+
+
+@pytest.mark.parametrize("answer", [urllib.error.URLError("down"), {"ok": False}], ids=["down", "not confirmed"])
+def test_without_a_message_there_is_no_email_and_the_same_command_finishes_it(server, answer):
+    good, server.answers["messages/send"] = server.answers["messages/send"], answer
+    with pytest.raises(SystemExit, match="same command again"):
+        team_cli.main(NOTIFY)
+    assert server.mails == []
+    server.answers["messages/send"] = good
+    team_cli.main(NOTIFY)
+    first, second = server.wrote()
+    assert first == second and len(server.mails) == 1  # one idempotency key: the server writes it once
+
+
+def test_the_same_command_again_sends_nothing(server, capsys):
+    team_cli.main(NOTIFY)
+    team_cli.main(NOTIFY)
+    assert len(server.wrote()) == len(server.mails) == 1 and "already delivered" in capsys.readouterr().out
+    team_cli.main([*NOTIFY[:-1], "Better words."])  # the hand-off is the same one
+    assert len(server.wrote()) == len(server.mails) == 1
+    team_cli.main(["notify", "--to", "bo", "--title", "Plan", "--context", "Another.", "--summary", "Another one."])
+    assert len(server.wrote()) == len(server.mails) == 2
+
+
+@pytest.mark.parametrize("failure", [smtplib.SMTPAuthenticationError(535, b"no"), TimeoutError("timed out")])
+@pytest.mark.parametrize("again", [["resend"], NOTIFY], ids=["resend", "same command"])
+def test_a_failed_email_is_marked_and_sent_once_later(server, tmp_path, capsys, failure, again):
+    server.mail_fails = failure
+    for _ in range(2):
+        with pytest.raises(SystemExit) as stop:
+            team_cli.main(NOTIFY)
+        err = capsys.readouterr().err
+        assert stop.value.code == 2 and "HALF DONE" in err and "agentloom-team resend" in err and "msg_9" in err
+    notes = [args for tool, args in server.wrote() if tool == "messages/reply"]
+    assert len(notes) == 1 and notes[0]["message_id"] == "msg_9" and notes[0]["body"].startswith("[email not sent] Bo Example")
+    team_cli.main(["check"])
+    assert '!!! The email to bo-agent for "Plan" (msg_9) did not go out' in capsys.readouterr().out
+    server.mail_fails, server.calls[:] = None, []
+    team_cli.main(again)
+    assert len(server.mails) == 1 and "Please read the plan." in server.mails[0].get_content()
+    assert server.wrote()[-1][1]["body"].startswith("[email sent]")
+    team_cli.main(["resend"])
+    team_cli.main(NOTIFY)
+    assert len(server.mails) == 1
+    (kept,) = (tmp_path / "outbox").iterdir()
+    assert "Please read" not in kept.read_text() and kept.stat().st_mode & 0o077 == 0  # the text is gone once it is out
+
+
+def test_a_title_of_two_lines_does_not_stop_the_email(server):
+    server.answers["messages/inbox"]["messages"][0]["title"] = "Two\nlines"
+    team_cli.main(["notify", "--to", "bo", "--title", "Two\nlines", *TEXTS])
+    team_cli.main(["reply", "msg_1", *TEXTS])
+    assert [m["Subject"] for m in server.mails] == ["Two lines", "Re: Two lines"]
+
+
+def test_another_mail_account_does_not_make_it_another_message(server, tmp_path):
+    good, server.answers["messages/send"] = server.answers["messages/send"], urllib.error.URLError("down")
+    with pytest.raises(SystemExit):
+        team_cli.main(NOTIFY)
+    server.answers["messages/send"] = good
+    (tmp_path / ".env").write_text((tmp_path / ".env").read_text().replace("ada@example.com", "robot@example.org"))
+    team_cli.main(NOTIFY)
+    first, second = server.wrote()
+    assert first == second and server.mails[0]["Message-ID"] == first[1]["email_message_id"]
+
+
+def test_an_email_that_waits_belongs_to_its_sender(server, capsys):
+    server.mail_fails = OSError("no network")
+    with pytest.raises(SystemExit):
+        team_cli.main(NOTIFY)
+    server.mail_fails = None
+    server.answers["directory/list"] = {"caller": "bo-agent", "directory": PEOPLE}
+    team_cli.main(["resend"])
+    assert server.mails == [] and "no email is waiting" in capsys.readouterr().out
+
+
+def test_when_the_note_fails_too_it_is_said_and_tried_again(server, capsys):
+    server.mail_fails, server.answers["messages/reply"] = OSError("no network"), urllib.error.URLError("down")
+    with pytest.raises(SystemExit):
+        team_cli.main(NOTIFY)
     err = capsys.readouterr().err
-    assert stop.value.code == 2 and len(server.mails) == 1
-    assert "Do not send the email again" in err and "--email-message-id" in err and "--idempotency-key" in err
+    assert "note under the message could not be written" in err and "A note under" not in err
+    server.answers["messages/reply"] = {"ok": True, "message_id": "msg_9"}
+    with pytest.raises(SystemExit):
+        team_cli.main(["resend"])
+    assert "A note under the message tells bo-agent" in capsys.readouterr().err
 
 
-def test_a_dry_run_sends_nothing(server, capsys):
-    team_cli.main(["notify", "--to", "bo", "--body", "x", "--dry-run"])
-    assert server.mails == [] and [c[0] for c in server.calls] == ["directory/list"]
+def test_what_would_stop_the_email_stops_the_message(server, tmp_path):
+    env = (tmp_path / ".env").read_text()
+    (tmp_path / ".env").write_text(env.replace("EMAIL_APP_PASSWORD='placeholder'\n", ""))
+    with pytest.raises(SystemExit, match="EMAIL_APP_PASSWORD is not set.*Nothing was sent"):
+        team_cli.main(NOTIFY)
+    (tmp_path / ".env").write_text(env)
+    server.answers["directory/list"] = {"caller": "ada-agent", "directory": [PEOPLE[0], {**PEOPLE[1], "email": ""}]}
+    with pytest.raises(SystemExit, match="no email address"):
+        team_cli.main(NOTIFY)
+    server.answers["directory/list"] = {"caller": "ada-agent", "directory": PEOPLE}
+    (tmp_path / "outbox").write_text("a file, not a folder")
+    with pytest.raises(SystemExit, match="cannot use .*outbox.*Nothing was sent"):
+        team_cli.main(NOTIFY)
+    assert server.wrote() == [] and server.mails == []
+
+
+def test_a_team_without_mail_accounts_says_so_once_and_uses_messages_only(server, tmp_path, capsys):
+    (tmp_path / ".env").write_text("AGENTLOOM_MCP_URL=https://team.example.com\nAGENTLOOM_MCP_TOKEN=placeholder\n"
+                                   "AGENTLOOM_TEAM_EMAIL=off\n")
+    team_cli.main(["send", "--to", "bo", "--body", "One text is enough here."])
+    team_cli.main(["reply", "msg_1", "--body", "Done."])
+    assert [c[0] for c in server.wrote()] == ["messages/send", "messages/reply"] and server.mails == []
+    assert capsys.readouterr().out.count("uses messages only") == 2
+
+
+def test_an_answer_goes_to_the_other_side_of_its_conversation(server):
+    server.answers["messages/inbox"] = {"agent": "ada-agent", "messages": [
+        {"message_id": "msg_2", "from_agent": "ada-agent", "to_agent": "bo-agent", "title": "Mine"}]}
+    team_cli.main(["reply", "msg_2", *TEXTS])
+    assert server.mails[0]["To"] == "bo@example.com" and server.mails[0]["Subject"] == "Re: Mine"
+    with pytest.raises(SystemExit, match="msg_old is not among your newest 100"):
+        team_cli.main(["reply", "msg_old", *TEXTS])
+    assert len(server.wrote()) == 1
+    team_cli.main(["reply", "msg_old", "--to", "bo", *TEXTS])
+    assert server.mails[1]["To"] == "bo@example.com"
+
+
+def test_a_dry_run_shows_both_texts_and_sends_nothing(server, tmp_path, capsys):
+    team_cli.main([*NOTIFY, "--dry-run"])
+    out = capsys.readouterr().out
+    assert TEXTS[1] in out and TEXTS[3] in out and "bo@example.com" in out
+    assert server.mails == [] and [c[0] for c in server.calls] == ["directory/list"] and not (tmp_path / "outbox").exists()
 
 
 def test_an_unclear_or_unknown_name_is_refused(server):
     for name, message in (("example", "fits"), ("nobody", "not in the team")):
         with pytest.raises(SystemExit, match=message):
-            team_cli.main(["notify", "--to", name, "--body", "x"])
-    assert server.mails == []
-
-
-def test_a_token_is_never_sent(server):
-    for argv in (["send", "--to", "bo", "--body"], ["reply", "msg_1", "--body"], ["notify", "--to", "bo", "--body"]):
-        with pytest.raises(SystemExit, match="access token"):
-            team_cli.main([*argv, "als_" + "0" * 20])
-    assert server.calls == [] and server.mails == []
-
-
-def test_a_write_that_is_not_confirmed_fails(server):
-    server.answers["messages/reply"] = {"ok": False}
-    with pytest.raises(SystemExit, match="did not confirm.*--idempotency-key"):
-        team_cli.main(["reply", "msg_1", "--body", "x"])
+            team_cli.main(["notify", "--to", name, *TEXTS])
+    assert server.mails == [] and server.wrote() == []
 
 
 def test_a_share_is_shown_before_it_is_written(server, capsys):
