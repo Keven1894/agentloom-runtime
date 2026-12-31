@@ -250,9 +250,11 @@ class Messages:
             Tool("messages/send", self.send, "write", per_person=True, scopes=SCOPE,
                  input_schema=schema(("to", "body"), to=text, title=text, body=text, category=text, severity=text,
                                      email_message_id=text, idempotency_key=key),
-                 description="Send a message to a teammate's agent. The sender is always you."),
+                 description="Write to a teammate's agent inbox only; the teammate gets no email. Use the command "
+                             "`agentloom-team notify`, which does both. The sender is always you."),
             Tool("messages/reply", self.reply, "write", per_person=True, scopes=SCOPE,
                  input_schema=schema(("message_id", "body"), message_id=text, body=text, status=status,
                                      idempotency_key=key),
-                 description="Reply in a thread you are part of; status can also close it."),
+                 description="Reply in a thread you are part of; status can also close it. The teammate gets no "
+                             "email: use the command `agentloom-team reply`, which does both."),
         ]

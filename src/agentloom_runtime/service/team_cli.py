@@ -4,8 +4,9 @@
     agentloom-team seen KEY...                        mark what check showed, after the person was told
     agentloom-team inbox [--box B] [--status S]       one box, one status
     agentloom-team directory                          the team
-    agentloom-team send|reply ...                     a teammate's agent inbox
-    agentloom-team notify --to NAME --title T --body B   email to the person, then the same text to their agent
+    agentloom-team notify --to NAME --title T --context C --summary S   write to a teammate and their agent
+    agentloom-team reply MESSAGE_ID --context C --summary S              answer them, the same way
+    agentloom-team resend                             emails that did not go out; never a message twice
 
     agentloom-team share list                         your groups, what you share, what is shared with you
     agentloom-team share give ID... --to company | person:<id> | "group:<name>" [--days N] [--yes]
@@ -13,6 +14,11 @@
     agentloom-team share group-create NAME --with ID...  |  group-members NAME [--add] [--remove] [--yes]
     agentloom-team share group-archive NAME           |  share log
     agentloom-team share domain ID... --to DOMAIN [--yes]   on servers that classify an owner's items
+
+``--context`` is the complete hand-off, for the teammate's agent; ``--summary`` is the short email for the teammate. Both
+are required (or ``--context-file``, ``--summary-file``). The message is written first and the email carries its id; without
+a message there is no email. When the email fails, a note under the message says so. Running a command again does not send
+anything twice. A team whose computers have no mail account sets ``AGENTLOOM_TEAM_EMAIL=off``: messages only.
 
 A share is shown first and written only with ``--yes``. The address and token (``AGENTLOOM_MCP_URL``,
 ``AGENTLOOM_MCP_TOKEN``) and the mail account (``EMAIL_ACCOUNT``, ``EMAIL_APP_PASSWORD``, ``SMTP_SERVER``,
@@ -32,6 +38,7 @@ import sys
 import urllib.error
 import urllib.request
 import uuid
+from datetime import date
 from email.message import EmailMessage
 from email.utils import formatdate, make_msgid
 from pathlib import Path
@@ -41,6 +48,7 @@ from agentloom_runtime.console import PYTHON, use_utf8
 
 _TOKEN = re.compile(r"\bals_[A-Za-z0-9_-]{8,}\b")
 MAIL_KEYS = ("EMAIL_ACCOUNT", "EMAIL_APP_PASSWORD", "SMTP_SERVER", "SMTP_PORT")
+MAX_SUMMARY = 2000  # characters; a longer one is a second hand-off, not a summary
 
 
 # --- settings ---------------------------------------------------------------------------------------
@@ -84,8 +92,9 @@ class Client:
             linked = arguments.get("email_message_id")
             event = arguments.get("idempotency_key") or (
                 str(uuid.uuid5(uuid.NAMESPACE_URL, "team-email:" + linked)) if linked else str(uuid.uuid4()))
+            hint = ("; run the same command again, it does not write twice" if arguments.get("idempotency_key") else
+                    f"; to try again, use idempotency_key {event}")
             arguments["idempotency_key"] = str(uuid.UUID(event))
-            hint = f"; to try again, add --idempotency-key {arguments['idempotency_key']}"
         url, token = self.setting("AGENTLOOM_MCP_URL").rstrip("/"), self.setting("AGENTLOOM_MCP_TOKEN")
         if not url or not token:
             raise SystemExit(f"error: AGENTLOOM_MCP_URL or AGENTLOOM_MCP_TOKEN is not set (looked in {self.root}/.env)")
@@ -137,18 +146,19 @@ class Client:
         extra = read_env(Path(os.environ["EMAIL_ENV_FILE"])) if os.environ.get("EMAIL_ENV_FILE") else {}
         got = {k: extra.get(k) or self.setting(k) for k in MAIL_KEYS}
         if not got["EMAIL_ACCOUNT"] or not got["EMAIL_APP_PASSWORD"]:
-            raise SystemExit("error: EMAIL_ACCOUNT or EMAIL_APP_PASSWORD is not set; `send` reaches the agent inbox only")
+            raise SystemExit("error: EMAIL_ACCOUNT or EMAIL_APP_PASSWORD is not set, so the person would not get the email. "
+                             "Nothing was sent. (A team that uses messages only sets AGENTLOOM_TEAM_EMAIL=off.)")
         got["SMTP_SERVER"] = got["SMTP_SERVER"] or "smtp.gmail.com"
         got["SMTP_PORT"] = got["SMTP_PORT"] or "587"
         return got
 
-    def send_mail(self, to: str, subject: str, body: str) -> str:
+    def send_mail(self, to: str, subject: str, body: str, message_id: str = "") -> str:
         """Returns the Message-ID, after the mail server took the message for this recipient."""
         account = self.mail_account()
         sender = account["EMAIL_ACCOUNT"]
         msg = EmailMessage()
         msg["From"], msg["To"], msg["Subject"], msg["Date"] = sender, to, subject, formatdate(localtime=True)
-        msg["Message-ID"] = make_msgid(domain=sender.rpartition("@")[2] or None)
+        msg["Message-ID"] = message_id or make_msgid(domain=sender.rpartition("@")[2] or None)
         msg.set_content(body)
         with smtplib.SMTP(account["SMTP_SERVER"], int(account["SMTP_PORT"]), timeout=30) as smtp:
             smtp.starttls(context=ssl.create_default_context())
@@ -178,30 +188,189 @@ def find_person(entries: list[dict[str, Any]], wanted: str) -> dict[str, Any]:
     raise SystemExit(f"error: {wanted!r} is not in the team: {', '.join(e['agent_id'] for e in entries)}")
 
 
-def notify(client: Client, a: argparse.Namespace) -> dict[str, Any]:
-    body = a.body.strip()
-    if not body:
-        raise SystemExit("error: --body is empty")
-    title = a.title.strip() or body.splitlines()[0][:80]
-    no_token(title, body)
-    person = find_person(client.call("directory/list", {}).get("directory") or [], a.to)
+class Outbox:
+    """How far each message of this computer got, one small file per message. The text of an email is kept until the mail
+    server has taken it, so ``resend`` can finish it; after that only the ids and the date stay."""
+
+    def __init__(self) -> None:
+        self.folder = Path(os.environ.get("AGENTLOOM_TEAM_OUTBOX") or Path.home() / ".agentloom" / "team-mail").expanduser()
+
+    def get(self, key: str) -> dict[str, Any]:
+        try:
+            return json.loads((self.folder / f"{key}.json").read_text(encoding="utf-8"))
+        except (FileNotFoundError, json.JSONDecodeError):
+            return {}
+
+    def put(self, key: str, entry: dict[str, Any]) -> None:
+        self.folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+        part = self.folder / f"{key}.{os.getpid()}.part"
+        with open(os.open(part, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8") as out:
+            json.dump(dict(entry, key=key), out, ensure_ascii=False)
+        os.replace(part, self.folder / f"{key}.json")
+
+    def waiting(self, sender: str) -> list[dict[str, Any]]:
+        """Emails of this sender whose message is written, and which the mail server has not taken."""
+        entries = [self.get(p.stem) for p in sorted(self.folder.glob("*.json"))]
+        return [e for e in entries if e.get("state") == "email" and e.get("sender") == sender]
+
+
+def text_of(a: argparse.Namespace, name: str) -> str:
+    text, file = getattr(a, name), getattr(a, name + "_file")
+    if text and file:
+        raise SystemExit(f"error: give --{name} or --{name}-file, not both")
+    if file:
+        try:
+            text = Path(file).expanduser().read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            raise SystemExit(f"error: cannot read {file}: {exc}") from None
+    return (text or "").strip()
+
+
+def two_texts(a: argparse.Namespace, email: bool) -> tuple[str, str]:
+    """The hand-off for the agent and the summary for the person; refuses when one is missing."""
+    context, summary = text_of(a, "context"), text_of(a, "summary")
+    if not context:
+        raise SystemExit("error: --context is missing: the complete hand-off, for the teammate's agent. Nothing was sent.")
+    if email and not summary:
+        raise SystemExit("error: --summary is missing: the short email that the teammate reads. Nothing was sent.")
+    if email and summary == context:
+        raise SystemExit("error: --context and --summary are the same text. Write the complete hand-off for the agent and a "
+                         "short summary for the person. Nothing was sent.")
+    if email and len(summary) > MAX_SUMMARY:
+        raise SystemExit(f"error: --summary has {len(summary)} characters, more than {MAX_SUMMARY}. Shorten it; the details "
+                         "belong in --context. Nothing was sent.")
+    no_token(getattr(a, "title", ""), context, summary)
+    return context, summary
+
+
+def email_text(summary: str, sender: str, message_id: str) -> str:
+    return (f"{summary}\n\n-- \nThis is a summary, sent for {sender}. Your agent has the full message in its team inbox:\n"
+            f"{message_id}\nTo answer, ask your agent to reply to that message. Please do not answer this email: "
+            f"{sender} would not see it in the team inbox.\n")
+
+
+def deliver(client: Client, a: argparse.Namespace) -> dict[str, Any]:
+    """``notify`` and ``reply``: the message, then the email that names it."""
+    email = client.setting("AGENTLOOM_TEAM_EMAIL").lower() not in ("off", "no", "false", "0")
+    context, summary = two_texts(a, email)
+    listed = client.call("directory/list", {})
+    people, me = listed.get("directory") or [], str(listed.get("caller") or "")
+    if a.cmd == "reply":
+        person, title = other_side(client, people, a)
+        tool, args = "messages/reply", {"message_id": a.message_id, "body": context, "status": a.status}
+    else:
+        title = " ".join(a.title.split()) or (summary or context).splitlines()[0][:80]  # one line: it is an email's subject
+        person = find_person(people, a.to)
+        tool, args = "messages/send", {"to": str(person["agent_id"]), "title": title, "body": context,
+                                       "category": a.category, "severity": a.severity}
     agent, address = str(person["agent_id"]), str(person.get("email") or "").strip()
+    args = {k: v for k, v in args.items() if v}
+    # The id comes from the content, so the same command again is the same message.
+    key = str(uuid.uuid5(uuid.NAMESPACE_URL, json.dumps(["team-message", me, agent, tool, args], sort_keys=True)))
+    out = {"ok": True, "to_agent": agent, "to_email": address, "title": title}
+    if not email:
+        if a.dry_run:
+            return dict(out, dry_run=True, to_email=None, context=context)
+        return dict(out, to_email=None, message_id=client.call(tool, dict(args, idempotency_key=key))["message_id"])
+
     if not address:
-        raise SystemExit(f"error: {agent} has no email address in the directory")
+        raise SystemExit(f"error: {agent} has no email address in the directory. Nothing was sent.")
+    account = client.mail_account()["EMAIL_ACCOUNT"]
+    sender = next((str(p.get("manager_name") or "") for p in people if p["agent_id"] == me), "") or me or "a teammate"
     if a.dry_run:
-        return {"dry_run": True, "to_agent": agent, "to_email": address, "title": title,
-                "from": client.mail_account()["EMAIL_ACCOUNT"]}
-    mail_id = client.send_mail(address, title, body)
+        return dict(out, dry_run=True, context=context, email=email_text(summary, sender, "<message id>"), **{"from": account})
+    outbox = Outbox()
+    unusable = f"error: cannot use {outbox.folder}, the record of what was sent. Nothing was sent. "
     try:
-        inbox = client.call("messages/send", {"to": agent, "title": title, "body": body, "category": a.category,
-                                              "severity": a.severity, "email_message_id": mail_id})
-    except SystemExit as exc:
-        print(f"HALF DONE: the email went out ({mail_id}); the agent inbox did not get it ({exc}).\n"
-              f"Do not send the email again. Finish with:\n  agentloom-team send --to {agent} --title {json.dumps(title)} "
-              f"--body <the same text> --email-message-id {json.dumps(mail_id)}", file=sys.stderr)
-        raise SystemExit(2) from None
-    return {"ok": True, "to_agent": agent, "to_email": address, "title": title, "email_message_id": mail_id,
-            "message_id": inbox["message_id"]}
+        entry = outbox.get(key)
+    except OSError as exc:
+        raise SystemExit(f"{unusable}({exc})") from None
+    if entry.get("state") == "sent":
+        return dict(out, already=entry["on"], message_id=entry["message_id"], email_message_id=entry["email_message_id"])
+    mail_id = entry.get("email_message_id") or f"<{key}@{account.rpartition('@')[2]}>"
+    entry = {"noted": False, **entry, "state": "message", "sender": me, "to_agent": agent, "to_email": address,
+             "to_name": person.get("manager_name") or agent, "title": title, "email_message_id": mail_id}
+    try:
+        outbox.put(key, entry)
+    except OSError as exc:
+        raise SystemExit(f"{unusable}({exc})") from None
+    if a.cmd != "reply":
+        args["email_message_id"] = mail_id
+    written = client.call(tool, dict(args, idempotency_key=key))  # fails: no email
+    entry.update(state="email", message_id=written["message_id"], text=email_text(summary, sender, written["message_id"]))
+    outbox.put(key, entry)
+    if not finish(client, outbox, dict(entry, key=key)):
+        raise SystemExit(2)
+    return dict(out, email_message_id=mail_id, message_id=written["message_id"])
+
+
+def other_side(client: Client, people: list[dict[str, Any]], a: argparse.Namespace) -> tuple[dict[str, Any], str]:
+    """Who gets the answer, and the subject of its email."""
+    found = client.call("messages/inbox", {"box": "all", "status": "all", "limit": 100})
+    for m in found.get("messages") or []:
+        if m.get("message_id") == a.message_id:
+            other = m["from_agent"] if m["from_agent"] != found.get("agent") else m["to_agent"]
+            return find_person(people, str(other)), "Re: " + " ".join(str(m.get("title") or a.message_id).split())
+    if a.to:  # an old thread: the server lists the newest 100
+        return find_person(people, a.to), "Re: " + a.message_id
+    raise SystemExit(f"error: {a.message_id} is not among your newest 100 conversations. If the id is right, add --to NAME. "
+                     "Nothing was sent.")
+
+
+def finish(client: Client, outbox: Outbox, entry: dict[str, Any]) -> bool:
+    """Send the email of a message that is written. When that fails, a note under the message tells the other side."""
+    key, who = entry["key"], entry["to_name"]
+
+    def note(name: str, text: str) -> bool:
+        try:
+            client.call("messages/reply", {"message_id": entry["message_id"], "body": text, "idempotency_key": str(
+                uuid.uuid5(uuid.UUID(key), name))})
+            return True
+        except SystemExit as exc:
+            print(f"The note under the message could not be written ({exc}).", file=sys.stderr)
+            return False
+
+    try:
+        client.send_mail(entry["to_email"], entry["title"], entry["text"], entry["email_message_id"])
+    except (smtplib.SMTPException, OSError, ValueError, SystemExit) as exc:
+        noted = entry["noted"] or note("not-sent", f"[email not sent] {who} did not get the email that goes with the message above. "
+                                                   f"Please tell {who} what it says.")
+        outbox.put(key, dict(entry, noted=noted))
+        print(f"HALF DONE: the message is in the inbox of {entry['to_agent']} ({entry['message_id']}); the email to {who} did not "
+              f"go out ({type(exc).__name__}: {exc}).\n"
+              + (f"A note under the message tells {entry['to_agent']}.\n" if noted else "")
+              + "Do not write the message again. Send the email later with:  agentloom-team resend", file=sys.stderr)
+        return False
+    # first of all: this email is out, and must not go out again
+    outbox.put(key, {"state": "sent", "on": date.today().isoformat(), "message_id": entry["message_id"],
+                     "email_message_id": entry["email_message_id"]})
+    if entry["noted"]:
+        note("sent", f"[email sent] The email that goes with the message above has now gone out to {who}.")
+    return True
+
+
+def resend(client: Client) -> dict[str, Any]:
+    outbox = Outbox()
+    waiting = outbox.waiting(str(client.call("directory/list", {}).get("caller") or ""))
+    done = [e for e in waiting if finish(client, outbox, e)]
+    if len(done) < len(waiting):
+        raise SystemExit(2)
+    return {"ok": True, "sent": [{k: e[k] for k in ("message_id", "to_agent", "title")} for e in done]}
+
+
+def show_delivered(d: dict[str, Any]) -> None:
+    to = f"{d['to_agent']}: {d['title']}"
+    if d.get("dry_run"):
+        print(f"[DRY RUN] nothing was sent. First the message to {to}\n\n{d['context']}\n")
+        if d["to_email"]:
+            print(f"=== then the email to {d['to_email']}, from {d['from']} ===\n\n{d['email']}")
+    elif d.get("already"):
+        print(f"already delivered on {d['already']}, nothing was sent again: {to}\n  message  {d['message_id']}\n"
+              "To say something new, change the text.")
+    elif d["to_email"]:
+        print(f"both delivered to {to}\n  message  {d['message_id']}\n  email    {d['to_email']}  {d['email_message_id']}")
+    else:
+        print(f"message delivered to {to}\n  message  {d['message_id']}\n  no email: this team uses messages only")
 
 
 def show_check(d: dict[str, Any]) -> None:
@@ -223,8 +392,11 @@ def show_check(d: dict[str, Any]) -> None:
     for key, label in (("waiting_on_me", "WAITING ON YOU"), ("waiting_on_them", "WAITING ON THEM")):
         for t in d[key]:
             print(f"\n[{label}] {t['with']} | {t['title']} | {t['message_id']} | last activity {t['last_at']}")
+    for e in d.get("emails_not_sent") or []:
+        print(f"\n!!! The email to {e['to_agent']} for \"{e['title']}\" ({e['message_id']}) did not go out. "
+              "Send it:  agentloom-team resend")
     if d["waiting_on_me"]:
-        print("\nTo answer:  agentloom-team reply MESSAGE_ID --body \"...\"\n"
+        print("\nTo answer:  agentloom-team reply MESSAGE_ID --context \"...\" --summary \"...\"\n"
               "To end it, when nothing is left to do, add:  --status resolved")
     if d["new"]:
         print("\nAfter the person has been told about the items above:\n  agentloom-team seen "
@@ -251,7 +423,9 @@ def run_messages(client: Client, a: argparse.Namespace) -> tuple[dict[str, Any],
     """``(the answer, how to show it)``."""
     if a.cmd == "check":
         try:
-            return client.call("messages/check", {}), show_check
+            found = client.call("messages/check", {})
+            unsent = [{k: e[k] for k in ("message_id", "to_agent", "title")} for e in Outbox().waiting(str(found.get("agent") or ""))]
+            return (dict(found, emails_not_sent=unsent) if unsent else found), show_check
         except NoSuchTool:  # not a problem: agents run this at the start of every session
             return {"messages": False}, lambda d: print("This server has no messages; there is nothing to check.")
     if a.cmd == "seen":
@@ -261,20 +435,10 @@ def run_messages(client: Client, a: argparse.Namespace) -> tuple[dict[str, Any],
             print(f"  {e.get('agent_id'):<18} {e.get('manager_name') or '':<26} {e.get('email') or ''}") for e in d["directory"]]
     if a.cmd == "inbox":
         return client.call("messages/inbox", {"box": a.box, "status": a.status, "limit": a.limit}), show_inbox
-    if a.cmd == "notify":
-        return notify(client, a), lambda d: print(
-            f"[DRY RUN] would write to {d['to_email']} from {d['from']}, then to {d['to_agent']}: {d['title']}"
-            if d.get("dry_run") else
-            f"both delivered to {d['to_agent']}: {d['title']}\n  email  {d['email_message_id']}\n  inbox  {d['message_id']}")
-    no_token(getattr(a, "title", ""), a.body)
-    if a.cmd == "send":
-        args = {"to": a.to, "body": a.body, "category": a.category, "severity": a.severity, "title": a.title,
-                "email_message_id": a.email_message_id, "idempotency_key": a.idempotency_key}
-        return client.call("messages/send", {k: v for k, v in args.items() if v}), lambda d: print(
-            f"sent [{d['message_id']}] to {d.get('to_agent')}: {d.get('title')}")
-    args = {"message_id": a.message_id, "body": a.body, "status": a.status, "idempotency_key": a.idempotency_key}
-    return client.call("messages/reply", {k: v for k, v in args.items() if v}), lambda d: print(
-        f"replied #{d.get('reply_id')} on [{d['message_id']}] (status={d.get('status')})")
+    if a.cmd == "resend":
+        return resend(client), lambda d: print("\n".join(
+            f"email sent to {e['to_agent']}: {e['title']} ({e['message_id']})" for e in d["sent"]) or "no email is waiting")
+    return deliver(client, a), show_delivered
 
 
 # --- shares ---------------------------------------------------------------------------------------------
@@ -347,23 +511,23 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--box", choices=("inbox", "sent", "all"), default="inbox")
     p.add_argument("--status", default="open", help="open, resolved, in_progress, closed, or all")
     p.add_argument("--limit", type=int, default=20)
-    for name in ("send", "notify"):
+    sub.add_parser("resend", help="send the emails that did not go out")
+    for name in ("notify", "send", "reply"):  # `send` is the older name of `notify`
         p = sub.add_parser(name)
-        p.add_argument("--to", required=True, help="name, username, email or agent id")
-        p.add_argument("--title", default="")
-        p.add_argument("--body", required=True)
-        p.add_argument("--category", default="team_message")
-        p.add_argument("--severity", default="normal")
-        if name == "send":
-            p.add_argument("--email-message-id", default="")
-            p.add_argument("--idempotency-key", help="from an earlier attempt whose answer was lost")
+        if name == "reply":
+            p.add_argument("message_id")
+            p.add_argument("--status", choices=("", "open", "in_progress", "resolved", "closed"), default="")
+            p.add_argument("--to", default="", help="only for an old conversation that the server no longer lists")
         else:
-            p.add_argument("--dry-run", action="store_true", help="check the recipient and the mail account, send nothing")
-    p = sub.add_parser("reply")
-    p.add_argument("message_id")
-    p.add_argument("--body", required=True)
-    p.add_argument("--status", choices=("", "open", "in_progress", "resolved", "closed"), default="")
-    p.add_argument("--idempotency-key", help="from an earlier attempt whose answer was lost")
+            p.add_argument("--to", required=True, help="name, username, email or agent id")
+            p.add_argument("--title", default="")
+            p.add_argument("--category", default="team_message")
+            p.add_argument("--severity", default="normal")
+        p.add_argument("--context", "--body", default="", help="the complete hand-off, for the teammate's agent")
+        p.add_argument("--context-file", metavar="FILE")
+        p.add_argument("--summary", default="", help=f"the email for the teammate, at most {MAX_SUMMARY} characters")
+        p.add_argument("--summary-file", metavar="FILE")
+        p.add_argument("--dry-run", action="store_true", help="show both texts and check the recipient, send nothing")
 
     share = sub.add_parser("share").add_subparsers(dest="what", required=True)
     share.add_parser("list")
