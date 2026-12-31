@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.14.0 — 2026-12-30
 
 ### Changed
 - **`agentloom-team notify` and `reply` take two texts and send both a message and an email.** `--context` is the complete
